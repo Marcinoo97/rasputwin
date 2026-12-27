@@ -1,6 +1,6 @@
 # Image Showcase
 
-🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](FAQ.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)** · 💖 **[Sponsor](SPONSOR.md)**
+**[Overview](../README.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Performance Benchmarks](BENCHMARKS.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[FAQ](FAQ.md)** · **[Developer Guide](DEVELOPMENT.md)** · **[Sponsor](SPONSOR.md)**
 
 Unedited 1080p screenshots and zero-overhead external 60 fps HDMI captures of retail Windows 11 26H2 ARM64 running on Raspberry Pi 5. See the [Installation & Setup Guide](INSTALL_GUIDE.md) to try it on your own board or [Performance Benchmarks](BENCHMARKS.md) for full throughput results.
 

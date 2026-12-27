@@ -1,6 +1,6 @@
 # Developer & Build Guide
 
-🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](FAQ.md)** · 💖 **[Sponsor](SPONSOR.md)**
+**[Overview](../README.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Image Showcase](SHOWCASE.md)** · **[Performance Benchmarks](BENCHMARKS.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[FAQ](FAQ.md)** · **[Sponsor](SPONSOR.md)**
 
 This guide covers the RasPutWin repository layout, driver and firmware component map, automated native ARM64 GitHub Actions CI/CD pipelines, and local source build instructions.
 

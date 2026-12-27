@@ -1,6 +1,6 @@
 # Windows 11 Driver Performance Benchmarks
 
-🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](FAQ.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)** · 🔬 **[Detailed Tables](BENCHMARKS_DETAILED.md)** · 💖 **[Sponsor](SPONSOR.md)**
+**[Overview](../README.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Image Showcase](SHOWCASE.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[FAQ](FAQ.md)** · **[Developer Guide](DEVELOPMENT.md)** · **[Detailed Tables](BENCHMARKS_DETAILED.md)** · **[Sponsor](SPONSOR.md)**
 
 *Measured bare-metal performance of today's RasPutWin Windows 11 ARM64 drivers compared side by side with Official Raspberry Pi OS on the same Raspberry Pi 5.*
 

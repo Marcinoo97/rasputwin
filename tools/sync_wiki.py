@@ -215,21 +215,9 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
         "### RasPutWin Wiki",
         "",
     ]
-    icons = {
-        "Home": "🏠",
-        "Installation-and-Setup-Guide": "📖",
-        "Image-Showcase": "🖼️",
-        "Performance-Benchmarks": "📊",
-        "Detailed-Benchmarks": "🔬",
-        "Dual-Boot-Guide": "🔀",
-        "FAQ": "❓",
-        "Developer-and-Build-Guide": "🛠️",
-        "Sponsor": "💖",
-    }
     for _, (slug, title) in pages.items():
-        icon = icons.get(slug, "📄")
         url = wiki_base if slug == "Home" else f"{wiki_base}/{slug}"
-        lines.append(f"- {icon} **[{title}]({url})**")
+        lines.append(f"- **[{title}]({url})**")
 
     lines.extend(
         [
@@ -238,9 +226,9 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
             "",
             "### Project Links",
             "",
-            f"- 📦 **[GitHub Releases](https://github.com/{repo_slug}/releases)**",
-            f"- ⚙️ **[CI Workflows](https://github.com/{repo_slug}/actions)**",
-            f"- ⚖️ **[License](https://github.com/{repo_slug}/blob/{branch}/LICENSE)**",
+            f"- **[GitHub Releases](https://github.com/{repo_slug}/releases)**",
+            f"- **[CI Workflows](https://github.com/{repo_slug}/actions)**",
+            f"- **[License](https://github.com/{repo_slug}/blob/{branch}/LICENSE)**",
             "",
         ]
     )
@@ -249,7 +237,7 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
 
 def build_footer(repo_slug: str, branch: str) -> str:
     return (
-        f"💖 **[Sponsor RasPutWin](https://github.com/{repo_slug}/wiki/Sponsor)** · "
+        f"**[Sponsor RasPutWin](https://github.com/{repo_slug}/wiki/Sponsor)** · "
         f"*Synced automatically from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}).*\n"
     )
 

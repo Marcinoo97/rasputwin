@@ -12,7 +12,7 @@
 - **Onboard WiFi and Ethernet** Network connectivity during install and on first boot.
 - **Safe & reversible:** UEFI settings and TPM state live in onboard SPI flash with zero permanent OTP fuse changes.
 
-📖 **[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](docs/SHOWCASE.md)** · 📊 **[Performance Benchmarks](docs/BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](docs/FAQ.md)** · 💖 **[Sponsor](docs/SPONSOR.md)**
+**[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** · **[Image Showcase](docs/SHOWCASE.md)** · **[Performance Benchmarks](docs/BENCHMARKS.md)** · **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** · **[FAQ](docs/FAQ.md)** · **[Sponsor](docs/SPONSOR.md)**
 
 ---
 

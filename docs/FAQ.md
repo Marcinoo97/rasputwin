@@ -1,6 +1,6 @@
 # RasPutWin Frequently Asked Questions
 
-🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)** · 💖 **[Sponsor](SPONSOR.md)**
+**[Overview](../README.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Image Showcase](SHOWCASE.md)** · **[Performance Benchmarks](BENCHMARKS.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[Developer Guide](DEVELOPMENT.md)** · **[Sponsor](SPONSOR.md)**
 
 Welcome to the RasPutWin FAQ. If you are looking for step-by-step setup instructions, start with the [Installation & Setup Guide](INSTALL_GUIDE.md).
 

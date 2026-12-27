@@ -2,7 +2,7 @@
 
 *Companion technical deep-dive to **[Performance Benchmarks](BENCHMARKS.md)**.*
 
-🏠 **[Overview](../README.md)** · 📊 **[Benchmark Summary](BENCHMARKS.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](FAQ.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)** · 💖 **[Sponsor](SPONSOR.md)**
+**[Overview](../README.md)** · **[Benchmark Summary](BENCHMARKS.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Image Showcase](SHOWCASE.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[FAQ](FAQ.md)** · **[Developer Guide](DEVELOPMENT.md)** · **[Sponsor](SPONSOR.md)**
 
 ---
 
