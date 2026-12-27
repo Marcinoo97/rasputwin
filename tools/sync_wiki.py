@@ -119,7 +119,7 @@ def inject_visible_wiki_heading_anchors(md_text: str) -> str:
                 cnt = seen_counts.get(base_slug, 0)
                 seen_counts[base_slug] = cnt + 1
                 slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
-                new_lines.append(f'{hashes} <a id="toc-{slug}">&#8203;</a>{heading_body}')
+                new_lines.append(f'{hashes} <a id="toc-{slug}">{heading_body}</a>')
             else:
                 new_lines.append(line)
         out.append("\n".join(new_lines))
