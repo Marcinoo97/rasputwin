@@ -178,6 +178,9 @@ jobs:
         run: |
           if ($env:PFX_B64) {
               Write-Host "Importing persistent RasPutWin Kernel Driver Signing CA from repository secret..." -ForegroundColor Cyan
+              Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } |
+                  Remove-Item -Force -ErrorAction SilentlyContinue
               $pfxPath = Join-Path $env:RUNNER_TEMP "rasputwin_signing.pfx"
               [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
               try {
