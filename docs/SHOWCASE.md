@@ -4,9 +4,6 @@
 
 Unedited 1080p screenshots and zero-overhead external 60 fps HDMI captures of retail Windows 11 26H2 ARM64 running on Raspberry Pi 5. See the [Installation & Setup Guide](INSTALL_GUIDE.md) to try it on your own board or [Performance Benchmarks](BENCHMARKS.md) for full throughput results.
 
-![Retail Windows 11 26H2 ARM64 running on Raspberry Pi 5](assets/showcase/desktop-overview.png)
-*Retail Windows 11 Pro 26H2 running on an 8 GB Raspberry Pi 5 with Task Manager, `winver`, and a 60 fps WebGL Aquarium in Google Chrome.*
-
 ---
 
 ## 3D Graphics & 60 fps Motion
