@@ -9,9 +9,9 @@ This guide walks through building a bootable **Retail GA Windows 11 ARM64 (`26H2
 ## 1. Prerequisites
 
 ### Raspberry Pi 5 Hardware
-- **Board:** Raspberry Pi 5 (`8 GB` or `16 GB` model strongly recommended for Windows 11 `26H2`; the `4 GB` model should boot and run, though it has not been formally tested yet — see the [FAQ](FAQ.md#what-hardware-should-i-use)).
-- **Power Supply:** Official Raspberry Pi **27W USB-C PD** (5V / 5A) power supply strongly recommended, especially when powering an M.2 NVMe SSD and USB peripherals.
-- **Active Cooler / Fan:** Official Raspberry Pi 5 Active Cooler or case fan connected to the 4-pin JST fan header (`rp1pwm.sys` automatically manages fan speed via hardware thermal sensors).
+- **Board:** Raspberry Pi 5 (`8 GB` or `16 GB` model strongly recommended; the `4 GB` model should boot and run, though it has not been tested yet — see the [FAQ](FAQ.md#what-hardware-should-i-use)).
+- **Power Supply:** Official Raspberry Pi **27W USB-C PD** (5V / 5A) power supply recommended, especially when powering an M.2 NVMe SSD and USB peripherals.
+- **Active Cooler / Fan:** Active Cooler or case fan connected to the 4-pin JST fan header (`rp1pwm.sys` automatically manages fan speed via hardware thermal sensors).
 - **Target OS Drive:**
   - **Recommended:** M.2 2230/2242/2280 **NVMe SSD** on an M.2 HAT+ (`brcmnvme.sys` supports PCIe Gen 2 default and Gen 3 via **RasPutWin Config**), *or*
   - **Supported:** External USB 3.2 SSD (`AllowExternalUSBDeployment` is enabled in Setup).
@@ -20,7 +20,6 @@ This guide walks through building a bootable **Retail GA Windows 11 ARM64 (`26H2
 
 ### Windows Build PC (to create the USB stick)
 - Any **Windows 10 or Windows 11** PC (x64 or ARM64) with Administrator rights, an Internet connection, and **~25 GB of free disk space**.
-- **No third-party package managers required:** You do **not** need Chocolatey, Scoop, WDK, or Visual Studio just to build a USB installer from a release bundle — `build_rasputwin_media.ps1` uses inbox Windows `dism.exe`, `diskpart.exe`, and `curl.exe`, and automatically bootstraps standalone `aria2c.exe` (`v1.37.0`, SHA-256 verified) if not already in `PATH`.
 
 ---
 
@@ -89,7 +88,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasput
 ## 4. Step 3 — Install Windows 11 on Raspberry Pi 5
 
 1. **Boot from USB:**
-   - Insert the SanDisk/USB installer into one of the **blue USB 3.0 ports** on your Raspberry Pi 5.
+   - Insert the USB installer into one of the **blue USB 3.0 ports** on your Raspberry Pi 5.
    - Connect HDMI (`HDMI0`, and optionally a second display on `HDMI1`), keyboard/mouse, and Ethernet (optional — Wi-Fi is also supported during OOBE), then power on.
    - RasPutWin UEFI automatically prioritizes an attached RasPutWin USB installer on both USB 2.0 and blue RP1 USB 3.0 ports (you can also press **`F12`** at the `ESC (setup), F12 (boot menu), F1 (shell), ENTER (boot)` splash bar for a direct one-key PC Boot Menu).
    - When you see:
