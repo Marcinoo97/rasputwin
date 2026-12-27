@@ -101,9 +101,7 @@ function Quote-Cmd([string]$p) {
     return "`"$p`""
 }
 
-$clangResInc = Join-Path ((& $clang -print-resource-dir).Trim()) "include"
 $sysInc = @(
-    "-isystem", (Quote-Cmd $clangResInc),
     "-isystem", (Quote-Cmd "$msvcRoot\include"),
     "-isystem", (Quote-Cmd "$kitInc\ucrt"),
     "-isystem", (Quote-Cmd "$kitInc\um"),
@@ -355,7 +353,7 @@ if ($RebuildMesa -or -not (Test-Path $mesaLib)) {
         "-DWIN32", "-D_WIN32", "-D_WINDOWS", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE",
         "-DNOMINMAX", "-DWIN32_LEAN_AND_MEAN",
         "-DPACKAGE_VERSION=\`"26.3.2\`"", "-DPACKAGE_BUGREPORT=\`"rasputwin\`"",
-        "-DMESA_DEBUG=0", "-DUSE_V3D_SIMULATOR=0", "-DV3D_BUILD_NEON",
+        "-DMESA_DEBUG=0", "-DUSE_V3D_SIMULATOR=0", "-DV3D_BUILD_NEON", "-DNO_FORMAT_ASM=1",
         "-DHAVE_STRUCT_TIMESPEC", "-DHAVE_WINDOWS_PLATFORM", "-DDETECT_OS_WINDOWS=1",
         "-D__STDC_CONSTANT_MACROS", "-D__STDC_FORMAT_MACROS", "-D__STDC_LIMIT_MACROS",
         "-D_USE_MATH_DEFINES", "-UHAVE_ENDIAN_H", "-UHAVE_SYS_SYSMACROS_H",
