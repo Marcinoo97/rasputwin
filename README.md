@@ -2,7 +2,7 @@
 
 [![CI — ARM64 Firmware & Drivers](https://github.com/jay0lee/RasPutWin/actions/workflows/ci.yml/badge.svg)](https://github.com/jay0lee/RasPutWin/actions/workflows/ci.yml)
 [![Releases](docs/assets/release-badge.svg)](https://github.com/jay0lee/RasPutWin/releases/latest)
-[![License: BSD-2-Clause-Patent](https://img.shields.io/badge/License-BSD--2--Clause--Patent-blue.svg)](LICENSE)
+[![License: BSD-2-Clause-Patent](docs/assets/license-badge.svg)](LICENSE)
 
 *Retail Windows 11 ARM64 on Raspberry Pi 5 with a standard PC install experience and full hardware support.*
 

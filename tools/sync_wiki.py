@@ -91,6 +91,50 @@ def strip_leading_h1(md_text: str) -> str:
     return "\n".join(lines) + "\n"
 
 
+def inject_visible_wiki_heading_anchors(md_text: str) -> str:
+    """
+    GitHub Wiki renders heading permalinks as <a id="user-content-<slug>" class="anchor">
+    which are CSS-hidden (display:none / zero layout box) until hovered, and GitHub Wiki's
+    client-side hash-scroll script currently fails to scroll to hidden anchors.
+    Emitting a visible block <div id="<slug>"></div> (which GitHub sanitizes to
+    id="user-content-<slug>" with a non-null layout box) before each heading makes
+    #user-content-<slug> links scroll natively in all browsers without needing JS.
+    """
+    segments = re.split(r"(```.*?```)", md_text, flags=re.S)
+    out: list[str] = []
+    seen_counts: dict[str, int] = {}
+
+    for i, seg in enumerate(segments):
+        if i % 2 == 1:
+            out.append(seg)
+            continue
+
+        new_lines: list[str] = []
+        for line in seg.splitlines():
+            m = re.match(r"^(#{2,6})\s+(.*)$", line)
+            if m:
+                base_slug = heading_slug(m.group(2))
+                cnt = seen_counts.get(base_slug, 0)
+                seen_counts[base_slug] = cnt + 1
+                slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
+                new_lines.append(f'<div id="{slug}"></div>')
+                new_lines.append("")
+            new_lines.append(line)
+        out.append("\n".join(new_lines))
+
+    res = "".join(out)
+    if not res.endswith("\n"):
+        res += "\n"
+    return res
+
+
+def wiki_fragment(frag: str | None) -> str:
+    if not frag:
+        return ""
+    clean = frag[len("user-content-") :] if frag.startswith("user-content-") else frag
+    return f"#user-content-{clean}"
+
+
 def rewrite_markdown(
     md_text: str,
     src_rel: str,
@@ -118,8 +162,9 @@ def rewrite_markdown(
 
         if rel_part == "":
             cur_slug = pages[src_rel][0]
-            local_Verify_collector.append((src_rel, cur_slug, frag))
-            return f"#{frag}" if frag else url
+            norm_frag = frag[len("user-content-") :] if (frag and frag.startswith("user-content-")) else frag
+            local_Verify_collector.append((src_rel, cur_slug, norm_frag))
+            return wiki_fragment(norm_frag) if norm_frag else url
 
         target_abs = Path(os.path.normpath(src_dir / rel_part))
         try:
@@ -142,9 +187,10 @@ def rewrite_markdown(
         # 2. Mapped Wiki page (README.md or docs/*.md)
         if target_rel in pages:
             wiki_slug = pages[target_rel][0]
-            local_Verify_collector.append((src_rel, wiki_slug, frag))
+            norm_frag = frag[len("user-content-") :] if (frag and frag.startswith("user-content-")) else frag
+            local_Verify_collector.append((src_rel, wiki_slug, norm_frag))
             page_url = wiki_base if wiki_slug == "Home" else f"{wiki_base}/{wiki_slug}"
-            return f"{page_url}#{frag}" if frag else page_url
+            return f"{page_url}{wiki_fragment(norm_frag)}" if norm_frag else page_url
 
         # 3. Other repository directory or file -> link to GitHub tree/blob on branch
         full_target = repo_root / target_rel
@@ -280,6 +326,7 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
             branch=branch,
             local_Verify_collector=verify_targets,
         )
+        converted = inject_visible_wiki_heading_anchors(converted)
         out_file = out_dir / f"{wiki_slug}.md"
         out_file.write_text(converted, encoding="utf-8")
 

@@ -70,13 +70,15 @@ def render_badge_svg(label: str, message: str, color: str = "#0969da") -> str:
 
 def main() -> None:
     if len(sys.argv) < 3:
-        print(f"Usage: {sys.argv[0]} <tag> <output-svg-path>", file=sys.stderr)
+        print(f"Usage: {sys.argv[0]} <message> <output-svg-path> [label] [color]", file=sys.stderr)
         sys.exit(1)
-    tag = sys.argv[1].strip()
+    msg = sys.argv[1].strip()
     out_path = Path(sys.argv[2])
+    label = sys.argv[3].strip() if len(sys.argv) >= 4 else "Release"
+    color = sys.argv[4].strip() if len(sys.argv) >= 5 else "#0969da"
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(render_badge_svg("Release", tag), encoding="utf-8")
-    print(f"Wrote release badge ({tag}) -> {out_path}")
+    out_path.write_text(render_badge_svg(label, msg, color), encoding="utf-8")
+    print(f"Wrote badge ({label}: {msg}) -> {out_path}")
 
 
 if __name__ == "__main__":
