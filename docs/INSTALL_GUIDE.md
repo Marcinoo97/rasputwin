@@ -1,6 +1,6 @@
 # RasPutWin End-User Installation & Setup Guide
 
-🏠 **[Overview (`README.md`)](../README.md)** · 🖼️ **[Screenshots & GIF Showcase](SHOWCASE.md)** · ❓ **[FAQ](FAQ.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)**
+🏠 **[Overview](../README.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](FAQ.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)**
 
 This guide walks through building a bootable **Retail GA Windows 11 ARM64 (`26H2`)** USB installer on a standard Windows PC and performing a clean bare-metal installation on **Raspberry Pi 5**.
 

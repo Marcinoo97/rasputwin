@@ -1,6 +1,6 @@
 # RasPutWin Frequently Asked Questions
 
-🏠 **[Overview (`README.md`)](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Screenshots & GIF Showcase](SHOWCASE.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)**
+🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)**
 
 Welcome to the RasPutWin FAQ. If you are looking for step-by-step setup instructions, start with the [Installation & Setup Guide](INSTALL_GUIDE.md).
 
@@ -226,7 +226,7 @@ With an NVMe SSD, 8 GB or more of RAM, and active cooling, Windows 11 on Raspber
 - **Fast storage and networking** via native PCIe NVMe, Gigabit Ethernet, and 802.11ac Wi-Fi.
 - **Hardware tinkering** via native Windows 11 WinRT GPIO, I2C, and SPI APIs plus COM3 through COM7 UARTs on the 40-pin header.
 
-See real captures and 60 fps HDMI GIFs in the **[Hero Screenshots & GIF Showcase](SHOWCASE.md)**, or dive into full head-to-head numbers in **[Performance Benchmarks vs. Raspberry Pi OS](BENCHMARKS.md)**.
+See real captures and 60 fps HDMI GIFs in the **[Image Showcase](SHOWCASE.md)**, or dive into full head-to-head numbers in **[Performance Benchmarks](BENCHMARKS.md)**.
 
 Keep expectations realistic: it is still a quad-core 2.4 GHz ARM Cortex-A76 SBC with a mobile-class VideoCore VII GPU. It is great for web browsing, office productivity, remote desktop or thin-client use, light development, GPIO projects, and light or retro Direct3D 11 titles — not modern AAA PC gaming or heavy 4K video editing.
 

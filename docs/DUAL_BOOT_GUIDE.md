@@ -1,6 +1,6 @@
 # Dual-Booting Windows 11 and Raspberry Pi OS on One NVMe Drive
 
-🏠 **[Overview (`README.md`)](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Screenshots & GIF Showcase](SHOWCASE.md)** · ❓ **[FAQ](FAQ.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)**
+🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · ❓ **[FAQ](FAQ.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)**
 
 This guide explains how to install Raspberry Pi OS onto free space on the same NVMe SSD as Windows 11 without wiping the drive or overwriting Windows.
 
