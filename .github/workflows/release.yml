@@ -16,11 +16,12 @@ on:
           - create-release
         default: create-prerelease
       tag:
-        description: "Release tag (e.g. v1.0.0 or v1.0.0-rc1)"
-        required: true
+        description: "Release tag in vYYYY.MM.DD-HHMM UTC format (leave blank on create-* to auto-generate; required for promote-to-latest)"
+        required: false
         type: string
+        default: ""
       release_title:
-        description: "Optional custom release title (leave blank for default 'RasPutWin <tag>')"
+        description: "Optional custom release title (leave blank for default)"
         required: false
         type: string
         default: ""
@@ -30,20 +31,90 @@ permissions:
 
 jobs:
   # ---------------------------------------------------------------------------
-  # Path A: Build & Test from Source (runs on tag pushes and create-* dispatches)
+  # Step 1: Resolve & validate UTC datetime release tag (vYYYY.MM.DD-HHMM)
+  # ---------------------------------------------------------------------------
+  prepare-version:
+    name: Resolve UTC Datetime Release Tag
+    if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
+    runs-on: ubuntu-24.04-arm
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+      firmware_version: ${{ steps.ver.outputs.firmware_version }}
+      is_prerelease: ${{ steps.ver.outputs.is_prerelease }}
+      title: ${{ steps.ver.outputs.title }}
+    steps:
+      - name: Determine release tag & metadata
+        id: ver
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_TITLE: ${{ inputs.release_title }}
+        run: |
+          set -euo pipefail
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            if [[ "${TAG}" =~ -(rc|alpha|beta|preview) ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            if [ -n "${INPUT_TAG}" ]; then
+              TAG="${INPUT_TAG}"
+            else
+              UTC_STAMP="$(date -u +%Y.%m.%d-%H%M)"
+              if [ "${INPUT_ACTION}" = "create-prerelease" ]; then
+                TAG="v${UTC_STAMP}-rc"
+              else
+                TAG="v${UTC_STAMP}"
+              fi
+            fi
+
+            if [ "${INPUT_ACTION}" = "create-prerelease" ]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          if [[ ! "${TAG}" =~ ^v20[0-9]{2}\.(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])(-[0-9]{4})?(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "ERROR: Tag '${TAG}' must use UTC datetime format vYYYY.MM.DD-HHMM (e.g. v2026.12.27-1845 or v2026.12.27-1845-rc)" >&2
+            exit 1
+          fi
+
+          FW_VER="RasPutWin-${TAG}"
+          TITLE="${INPUT_TITLE:-RasPutWin ${TAG} — Retail Windows 11 26H2 ARM64 for Raspberry Pi 5}"
+
+          echo "Resolved release tag: ${TAG} (firmware_version=${FW_VER}, prerelease=${IS_PRERELEASE})"
+          {
+            echo "tag=${TAG}"
+            echo "firmware_version=${FW_VER}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "title=${TITLE}"
+          } >> "${GITHUB_OUTPUT}"
+
+  # ---------------------------------------------------------------------------
+  # Step 2: Build & Test Firmware + All 22 ARM64 Drivers from Source
   # ---------------------------------------------------------------------------
   build-and-test:
     if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
+    needs: prepare-version
     uses: ./.github/workflows/ci.yml
     with:
-      firmware_version: "RasPutWin-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+      firmware_version: ${{ needs.prepare-version.outputs.firmware_version }}
       analyze: false
     secrets: inherit
 
+  # ---------------------------------------------------------------------------
+  # Step 3: Package Assets, Attest SLSA Provenance & Publish GitHub Release
+  # ---------------------------------------------------------------------------
   publish-release:
     name: Package Assets, Attest Provenance & Publish GitHub Release
     if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
-    needs: build-and-test
+    needs:
+      - prepare-version
+      - build-and-test
     runs-on: ubuntu-24.04-arm
     permissions:
       contents: write
@@ -74,39 +145,15 @@ jobs:
           path: dist/symbols
 
       - name: Assemble release archives & SHA256SUMS.txt
-        id: pkg
         env:
-          INPUT_TAG: ${{ inputs.tag }}
-          INPUT_ACTION: ${{ inputs.action }}
-          INPUT_TITLE: ${{ inputs.release_title }}
+          TAG: ${{ needs.prepare-version.outputs.tag }}
         run: |
           set -euo pipefail
           sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zip jq
 
-          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
-            TAG="${GITHUB_REF_NAME}"
-            # Pre-release tags (-rc, -beta, -alpha, -preview) stage as Pre-release; clean vX.Y.Z tags publish as Latest
-            if [[ "${TAG}" =~ -(rc|alpha|beta|preview) ]]; then
-              IS_PRERELEASE="true"
-            else
-              IS_PRERELEASE="false"
-            fi
-          else
-            TAG="${INPUT_TAG}"
-            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
-              echo "ERROR: Tag '${TAG}' must start with vMAJOR.MINOR.PATCH (e.g. v1.0.0)" >&2
-              exit 1
-            fi
-            if [ "${INPUT_ACTION}" = "create-prerelease" ]; then
-              IS_PRERELEASE="true"
-            else
-              IS_PRERELEASE="false"
-            fi
-          fi
-
           mkdir -p release_out
 
-          # 1. Standalone RasPutWin-Bundle-ARM64.zip (matches INSTALL_GUIDE.md instructions verbatim)
+          # 1. Standalone RasPutWin-Bundle-ARM64.zip
           cp -f dist/bundle/RasPutWin-Bundle-ARM64.zip release_out/RasPutWin-Bundle-ARM64.zip
           cp -f dist/bundle/bundle_manifest.json       "release_out/bundle_manifest-${TAG}.json"
 
@@ -131,45 +178,32 @@ jobs:
           (cd release_out && sha256sum *.zip *.json > SHA256SUMS.txt)
           cat release_out/SHA256SUMS.txt
 
-          TITLE="${INPUT_TITLE:-RasPutWin ${TAG} — Retail Windows 11 26H2 ARM64 for Raspberry Pi 5}"
-          {
-            echo "tag=${TAG}"
-            echo "is_prerelease=${IS_PRERELEASE}"
-            echo "title=${TITLE}"
-          } >> "${GITHUB_OUTPUT}"
-
       - name: Attest SLSA build provenance for release artifacts
         uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release_out/RasPutWin-Bundle-ARM64.zip
-            release_out/RasPutWin-Installer-Kit-${{ steps.pkg.outputs.tag }}.zip
-            release_out/RasPutWin-UEFI-Firmware-${{ steps.pkg.outputs.tag }}.zip
+            release_out/RasPutWin-Installer-Kit-${{ needs.prepare-version.outputs.tag }}.zip
+            release_out/RasPutWin-UEFI-Firmware-${{ needs.prepare-version.outputs.tag }}.zip
 
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ steps.pkg.outputs.tag }}
-          TITLE: ${{ steps.pkg.outputs.title }}
-          IS_PRERELEASE: ${{ steps.pkg.outputs.is_prerelease }}
+          TAG: ${{ needs.prepare-version.outputs.tag }}
+          TITLE: ${{ needs.prepare-version.outputs.title }}
+          IS_PRERELEASE: ${{ needs.prepare-version.outputs.is_prerelease }}
         run: |
           set -euo pipefail
-
-          # Ensure tag exists on origin if triggered via workflow_dispatch
-          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
-            git tag "${TAG}" "${GITHUB_SHA}"
-            git push origin "${TAG}"
-          fi
 
           cat << EOF > release_notes_header.md
           ## Quick Start (Windows 10 / 11 PC + Raspberry Pi 5)
 
-          1. **Fastest All-in-One Download:** Extract **\`RasPutWin-Installer-Kit-${TAG}.zip\`** on any Windows 10/11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **PowerShell (Admin)**:
+          1. **All-in-One Installer Kit:** Download and extract **\`RasPutWin-Installer-Kit-${TAG}.zip\`** on any Windows 10 or Windows 11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **Administrator PowerShell**:
              \`\`\`powershell
              powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasputwin_media.ps1
              \`\`\`
-             *(Or if you already cloned the repo, place **\`RasPutWin-Bundle-ARM64.zip\`** in \`tools\windows\\\` and run the same command — see the [Installation & Setup Guide](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/INSTALL_GUIDE.md).)*
-          2. **In-Place Firmware Upgrade Only:** Extract **\`RasPutWin-UEFI-Firmware-${TAG}.zip\`** onto your Raspberry Pi 5's FAT32 EFI System Partition *(suspend BitLocker first if enabled — see the [FAQ](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/FAQ.md))*.
+             See the **[Installation & Setup Guide](https://github.com/${GITHUB_REPOSITORY}/wiki/Installation-and-Setup-Guide)** for full walkthrough details.
+          2. **In-Place UEFI Firmware Upgrade Only:** Extract **\`RasPutWin-UEFI-Firmware-${TAG}.zip\`** onto your Raspberry Pi 5's FAT32 EFI System Partition — suspend BitLocker first if enabled (see the **[FAQ](https://github.com/${GITHUB_REPOSITORY}/wiki/FAQ)**).
 
           ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
           \`\`\`text
@@ -188,7 +222,7 @@ jobs:
               gh release edit "${TAG}" --title "${TITLE}" --prerelease=false --draft=false --latest
             fi
           else
-            CREATE_FLAGS=(--title "${TITLE}" --notes-file release_notes_header.md --generate-notes)
+            CREATE_FLAGS=(--target "${GITHUB_SHA}" --title "${TITLE}" --notes-file release_notes_header.md --generate-notes)
             if [ "${IS_PRERELEASE}" = "true" ]; then
               CREATE_FLAGS+=(--prerelease)
             else
@@ -218,6 +252,10 @@ jobs:
           CUSTOM_TITLE: ${{ inputs.release_title }}
         run: |
           set -euo pipefail
+          if [ -z "${TAG}" ]; then
+            echo "FATAL: 'tag' input is required when running promote-to-latest." >&2
+            exit 1
+          fi
           echo "=== Verifying release '${TAG}' before promoting to Latest GA ==="
           gh release view "${TAG}" --json tagName,isDraft,isPrerelease,assets
 
