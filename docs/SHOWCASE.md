@@ -12,6 +12,7 @@ Unedited 1080p screenshots and zero-overhead external 60 fps HDMI captures of re
 ## 3D Graphics & 60 fps Motion
 
 ![60 fps WebGL 1,000-Fish Aquarium in Chrome on Raspberry Pi 5](assets/showcase/gif-webgl-aquarium-60fps.gif)
+
 *External 60 fps HDMI capture of the Khronos 1,000-Fish WebGL Aquarium running locked at 60 fps in stock Google Chrome — see [3D Graphics Benchmarks](BENCHMARKS.md#24-2d-desktop--3d-graphics-in-chrome-159).*
 
 | Real-Time 3D PBR Reflections at 60 fps | 60 fps Desktop Fluidity & Mica UI |
