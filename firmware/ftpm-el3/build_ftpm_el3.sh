@@ -23,9 +23,12 @@ CFLAGS=(
     -Os
     -mgeneral-regs-only
     -mstrict-align
+    -mno-outline-atomics
     -fno-stack-protector
     -fno-pic
     -fno-pie
+    -U_FORTIFY_SOURCE
+    -D_FORTIFY_SOURCE=0
     -ffunction-sections
     -fdata-sections
     -DNDEBUG
@@ -99,4 +102,7 @@ rm -f "${ROOT}/libftpm_el3.a"
 "${AR}" rcs "${ROOT}/libftpm_el3.a" "${ROOT}"/obj/*.o
 ls -lh "${ROOT}/libftpm_el3.a"
 echo "=== Undefined symbols in libftpm_el3.a ==="
-nm -u "${ROOT}/libftpm_el3.a" | grep -v "^$" | grep -v "\.o:" | sort -u
+if nm -u "${ROOT}/libftpm_el3.a" | grep -E "__(memset|memcpy|memmove|strcpy|snprintf|vsnprintf)_chk" >/dev/null; then
+    echo "FATAL: glibc fortify symbols leaked into bare-metal libftpm_el3.a!" >&2
+    exit 1
+fi
