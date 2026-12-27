@@ -61,6 +61,7 @@ Tested wireless-only 10–15 feet from a TP-Link Omada EAP773 Wi-Fi 7 access poi
 - **2.4 GHz WPA3 & WPA2:** Outperforms Raspberry Pi OS on `2.4 GHz WPA3-SAE` in Chrome OpenSpeedTest at **`37.1 Mbps` Down / `35.6 Mbps` Up** vs `30.7 / 33.1 Mbps`, and edges out Linux on hidden `2.4 GHz WPA2-PSK` 1-stream RX at **`38.69` vs `37.80 Mbps`** with `7.5×` lower ping latency.
 - **5 GHz 802.11ac VHT80:** Reaches **`216.1 Mbps`** 4-stream TCP TX, **`213.9 Mbps`** Chrome upload, and **`182.7 Mbps`** 4-stream TCP RX with `1 ms` average LAN ping vs `4.9 ms` on Raspberry Pi OS.
 - **Encrypted Enhanced Open:** Connects natively with `CCMP-128 + BIP-CMAC-128` encryption on both `5 GHz` and `2.4 GHz` guest OWE networks where Official Raspberry Pi OS fails association on both bands.
+- **Unreliable-airspace resilience:** At long range under the M.2 NVMe HAT+ groundplane (`-61` to `-67 dBm` congested `2.4 GHz`), `brcmfmac.sys` (`1.0.54.0`) matches Raspberry Pi OS hop reliability (`13 / 15`) at **`2.4×` faster median connect time** (`8.95 s` vs `21.80 s`) and completes **`200 / 200` (`100%`)** rapid TCP socket cycles in `6.08 s` vs `192 / 200` (`13.11 s`) on Linux.
 
 ### 2.4 2D Desktop & 3D Graphics in Chrome 159
 

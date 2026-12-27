@@ -196,10 +196,11 @@ void __cdecl operator delete[](void* Ptr, size_t) noexcept
 #define BRCM_MAX_FAILED_BSSIDS      8U
 #define BRCM_FAILED_BSSID_COOLDOWN_MS 30000ULL
 #define BRCM_CONNECT_WATCHDOG_MS    6000L
-#define BRCM_SAE_WATCHDOG_MS        2200L
+#define BRCM_SAE_WATCHDOG_MS        3800L
+#define BRCM_SAE_STEP_RETRY_MS      1150L
 #define BRCM_SCAN_WATCHDOG_MS       8500L
-#define BRCM_SAE_COMMIT_DWELL_MS    500U
-#define BRCM_SAE_CONFIRM_DWELL_MS   500U
+#define BRCM_SAE_COMMIT_DWELL_MS    420U
+#define BRCM_SAE_CONFIRM_DWELL_MS   420U
 #define BRCM_TRACE_REC_CAP          128U
 #define IOCTL_BRCMFMAC_WIFI_GET_TRACE \
     CTL_CODE(FILE_DEVICE_RASPUTWIN_BRCMWIFI, 0x801, METHOD_BUFFERED, FILE_READ_ACCESS)
@@ -406,6 +407,8 @@ typedef struct _BRCM_BSS_CACHE_ENTRY {
     UCHAR     Channel;
     WDI_BAND_ID BandId;
     SHORT     Rssi;
+    CHAR      PhyNoise;
+    UCHAR     ChanUtil;
     ULONGLONG LastSeenTickMs;
     ULONG     BeaconFrameLen;
     UCHAR     BeaconFrame[BRCM_BSS_FRAME_CAP];
@@ -535,6 +538,12 @@ typedef struct _BRCM_WIFI_DEVICE_CONTEXT {
     ULONGLONG            LastSaeAbortTickMs;
     UCHAR                LastSaeAbortBssid[6];
     BOOLEAN              PskSameBssidRetried;
+    BOOLEAN              SaeExtAuthStarted;
+    BOOLEAN              SaeReceivedCommit;
+    UCHAR                LastSaeAbortSsid[32];
+    ULONG                LastSaeAbortSsidLen;
+    BOOLEAN              AuthSucceededOnTarget;
+    BOOLEAN              WeakAssocSameBssidRetried;
     ULONG                OweJoinStage;
     BOOLEAN              ScanDidOweFollowup;
     WDI_AUTH_ALGORITHM   LastFailedAuthAlgo;
@@ -1631,6 +1640,8 @@ static VOID BrcmCacheBssInfo(
     ULONG maxIeCap = BRCM_BSS_FRAME_CAP - fixedLen;
     ULONG ieLen = 0;
     BOOLEAN hasRealSsid = FALSE;
+    UCHAR chanUtil = 0U;
+    BOOLEAN hasChanUtil = FALSE;
     if (Bss->IeLength > 0) {
         ULONG scanPos = 0;
         while (scanPos + 2U <= Bss->IeLength) {
@@ -1648,6 +1659,10 @@ static VOID BrcmCacheBssInfo(
                             break;
                         }
                     }
+                } else if (tid == 11U && tlen >= 3U) {
+                    // IEEE 802.11 BSS Load Element (11): byte 2 = Channel Utilization (0..255)
+                    chanUtil = rawIes[scanPos + 4U];
+                    hasChanUtil = TRUE;
                 }
             } else {
                 break;
@@ -1716,6 +1731,12 @@ static VOID BrcmCacheBssInfo(
     slot->Channel = chan;
     slot->BandId = bandId;
     slot->Rssi = Bss->Rssi;
+    if (Bss->PhyNoise != 0) {
+        slot->PhyNoise = Bss->PhyNoise;
+    }
+    if (hasChanUtil) {
+        slot->ChanUtil = chanUtil;
+    }
     if (slot->Rssi > -10) slot->Rssi = -10;
     if (slot->Rssi < -100) slot->Rssi = -100;
 
@@ -1877,13 +1898,31 @@ static VOID BrcmFlushScanResultsToOs(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
                     e.Optional.ProbeResponseFrame_IsPresent = FALSE;
                 }
                 e.SignalInfo.RSSI = Ctx->BssCache[i].Rssi;
-                LONG q = (Ctx->BssCache[i].Rssi + 100) * 2;
+                LONG airPen = 0;
+                if (Ctx->BssCache[i].PhyNoise < -20 && Ctx->BssCache[i].PhyNoise > -90) {
+                    airPen += (LONG)(Ctx->BssCache[i].PhyNoise + 90);
+                }
+                if (Ctx->BssCache[i].ChanUtil > 38U) {
+                    airPen += (LONG)(Ctx->BssCache[i].ChanUtil - 38U) / 5L;
+                }
+                ULONGLONG qNowMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+                for (ULONG fi = 0; fi < BRCM_MAX_FAILED_BSSIDS; fi++) {
+                    if (Ctx->FailedBssids[fi].FailCount > 0 &&
+                        RtlCompareMemory(Ctx->FailedBssids[fi].Bssid, Ctx->BssCache[i].Bssid, 6) == 6) {
+                        if (qNowMs >= Ctx->FailedBssids[fi].FailTickMs &&
+                            (qNowMs - Ctx->FailedBssids[fi].FailTickMs) <= BRCM_FAILED_BSSID_COOLDOWN_MS) {
+                            airPen += 20L * (LONG)Ctx->FailedBssids[fi].FailCount;
+                        }
+                        break;
+                    }
+                }
+                LONG q = (Ctx->BssCache[i].Rssi + 100 - airPen) * 2;
                 if (Ctx->BandPreference == 0U && Ctx->BssCache[i].Channel > 14U && Ctx->BssCache[i].Rssi < -54) {
                     // Conservatively weight marginal 5 GHz links (< -54 dBm) in Dual-Band Auto mode so
                     // Windows wlansvc prefers strong 2.4 GHz APs over M.2-HAT-attenuated 5 GHz uplinks.
                     q = (Ctx->BssCache[i].Rssi + 100) / 3;
                 }
-                if (q < 0) q = 0;
+                if (q < 1) q = 1;
                 if (q > 100) q = 100;
                 e.SignalInfo.LinkQuality = (UINT32)q;
                 e.ChannelInfo.ChannelNumber = Ctx->BssCache[i].Channel;
@@ -2068,22 +2107,13 @@ static BOOLEAN BrcmFindOweTransitionTargetsLocked(
     return (*OutChanCount > 0U);
 }
 
-static VOID BrcmDisassocAndSettle(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
-{
-    InterlockedExchange64(&Ctx->SaeDwellEndTickMs, 0LL);
-    (VOID)BrcmBcdcCmd(Ctx, BRCMF_C_DISASSOC, TRUE, NULL, 0, NULL);
-    LARGE_INTEGER settle;
-    settle.QuadPart = -35LL * 10000LL;
-    KeDelayExecutionThread(KernelMode, FALSE, &settle);
-}
-
 static VOID BrcmWaitSaeDwellIdle(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
 {
     LONGLONG initialEnd = InterlockedCompareExchange64(&Ctx->SaeDwellEndTickMs, 0LL, 0LL);
     if (initialEnd == 0LL) {
         return;
     }
-    for (ULONG w = 0; w < 100U; w++) {
+    for (ULONG w = 0; w < 200U; w++) {
         LONGLONG endMs = InterlockedCompareExchange64(&Ctx->SaeDwellEndTickMs, 0LL, 0LL);
         LONGLONG nowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
         if (endMs == 0LL || nowMs >= endMs) {
@@ -2096,6 +2126,15 @@ static VOID BrcmWaitSaeDwellIdle(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
     InterlockedExchange64(&Ctx->SaeDwellEndTickMs, 0LL);
     LARGE_INTEGER settle;
     settle.QuadPart = -12LL * 10000LL;
+    KeDelayExecutionThread(KernelMode, FALSE, &settle);
+}
+
+static VOID BrcmDisassocAndSettle(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
+{
+    BrcmWaitSaeDwellIdle(Ctx);
+    (VOID)BrcmBcdcCmd(Ctx, BRCMF_C_DISASSOC, TRUE, NULL, 0, NULL);
+    LARGE_INTEGER settle;
+    settle.QuadPart = -35LL * 10000LL;
     KeDelayExecutionThread(KernelMode, FALSE, &settle);
 }
 
@@ -2250,7 +2289,7 @@ static LONG BrcmScoreCandidateBssLocked(
             // Dual-band auto: prefer 5 GHz VHT80 (+18) when 5 GHz RSSI is genuinely strong (>= -53 dBm,
             // i.e. close/mid range to AP), and demote attenuated long-range 5 GHz (< -53 dBm) so 2.4 GHz wins.
             if (Channel > 14U && nonDfs) {
-                bandBias = (Rssi >= -53L) ? 18L : -35L;
+                bandBias = (Rssi >= -53L) ? 18L : ((Rssi >= -61L) ? -30L : -85L);
             }
         }
     }
@@ -2262,14 +2301,30 @@ static LONG BrcmScoreCandidateBssLocked(
             RtlCompareMemory(Ctx->FailedBssids[i].Bssid, Bssid, 6) == 6) {
             if (nowMs >= Ctx->FailedBssids[i].FailTickMs &&
                 (nowMs - Ctx->FailedBssids[i].FailTickMs) <= BRCM_FAILED_BSSID_COOLDOWN_MS) {
-                failPenalty = -60L * (LONG)Ctx->FailedBssids[i].FailCount;
+                failPenalty = -35L * (LONG)Ctx->FailedBssids[i].FailCount;
             }
             break;
         }
     }
 
+    LONG airPenalty = 0;
+    if (Ctx->BssCache != NULL) {
+        for (ULONG ci = 0; ci < BRCMF_MAX_BSS_CACHE; ci++) {
+            if (Ctx->BssCache[ci].Valid &&
+                RtlCompareMemory(Ctx->BssCache[ci].Bssid, Bssid, 6) == 6) {
+                if (Ctx->BssCache[ci].PhyNoise < -20 && Ctx->BssCache[ci].PhyNoise > -90) {
+                    airPenalty += (LONG)(Ctx->BssCache[ci].PhyNoise + 90);
+                }
+                if (Ctx->BssCache[ci].ChanUtil > 38U) {
+                    airPenalty += (LONG)(Ctx->BssCache[ci].ChanUtil - 38U) / 5L;
+                }
+                break;
+            }
+        }
+    }
+
     LONG weakPenalty = (Rssi < -74L) ? -45L : 0L;
-    return Rssi + (nonDfs ? 20L : 0L) + bandBias + weakPenalty + failPenalty;
+    return Rssi - airPenalty + (nonDfs ? 20L : 0L) + bandBias + weakPenalty + failPenalty;
 }
 
 static VOID BrcmSendAssocAndConnectIndications(
@@ -2628,6 +2683,15 @@ static VOID BrcmSendAssocAndConnectIndications(
         }
     } else {
         Ctx->LastFailedAuthAlgo = Ctx->ConnectAuthAlgo;
+        if (Ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE) {
+            Ctx->LastSaeAbortTickMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+            RtlCopyMemory(Ctx->LastSaeAbortBssid, Ctx->ConnectTargetBssid, 6);
+            Ctx->LastSaeAbortSsidLen = Ctx->ConnectSsidLen;
+            RtlZeroMemory(Ctx->LastSaeAbortSsid, sizeof(Ctx->LastSaeAbortSsid));
+            if (Ctx->ConnectSsidLen > 0U && Ctx->ConnectSsidLen <= sizeof(Ctx->LastSaeAbortSsid)) {
+                RtlCopyMemory(Ctx->LastSaeAbortSsid, Ctx->ConnectSsid, Ctx->ConnectSsidLen);
+            }
+        }
         BrcmRecordFailedBssid(Ctx, Ctx->ConnectTargetBssid);
         BOOLEAN hasTarget = (Ctx->ConnectTargetBssid[0] | Ctx->ConnectTargetBssid[1] |
                              Ctx->ConnectTargetBssid[2] | Ctx->ConnectTargetBssid[3] |
@@ -2953,8 +3017,33 @@ static BOOLEAN BrcmTryFailoverNextBssid(_In_ PBRCM_WIFI_DEVICE_CONTEXT Ctx)
     Ctx->ConnectChanspec = nextSpec;
     Ctx->LastRssi = nextRssi;
     Ctx->OweJoinStage = 0U;
+    Ctx->AuthSucceededOnTarget = FALSE;
+    Ctx->WeakAssocSameBssidRetried = FALSE;
+    Ctx->LastSaeTxBodyLen = 0U;
+    Ctx->SaeTxRetries = 0U;
+    BrcmWaitSaeDwellIdle(Ctx);
 
-    if (Ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_OWE) {
+    if (Ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE) {
+        BOOLEAN nextMfpc = FALSE;
+        BOOLEAN nextMfpr = FALSE;
+        BOOLEAN nextH2e = FALSE;
+        UCHAR nextGrp = 0U;
+        WdfWaitLockAcquire(Ctx->BssCacheLock, NULL);
+        for (ULONG ci = 0; ci < BRCMF_MAX_BSS_CACHE; ci++) {
+            if (Ctx->BssCache[ci].Valid &&
+                RtlCompareMemory(Ctx->BssCache[ci].Bssid, nextBssid, 6) == 6) {
+                BrcmParseBeaconRsn(&Ctx->BssCache[ci], &nextMfpc, &nextMfpr, &nextH2e, &nextGrp);
+                break;
+            }
+        }
+        WdfWaitLockRelease(Ctx->BssCacheLock);
+        if (Ctx->LastRsnIeLen >= 22U) {
+            Ctx->LastRsnIe[20] = nextMfpr ? 0xC0U : 0x80U;
+            (VOID)BrcmSetBsscfgData(Ctx, "wpaie", Ctx->LastRsnIe, Ctx->LastRsnIeLen);
+        }
+        (VOID)BrcmSetBsscfgInt(Ctx, "mfp", nextMfpr ? 2UL : 1UL);
+        (VOID)BrcmSetBsscfgInt(Ctx, "extsae_pwe", nextH2e ? 2UL : 0UL);
+    } else if (Ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_OWE) {
         (VOID)BrcmSetBsscfgInt(Ctx, "wpa_auth", 0x100000UL);
     }
 
@@ -3077,6 +3166,11 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
                     NDIS_STATUS_SUCCESS
                     );
             }
+        } else if (item.EventType == BRCMF_E_AUTH &&
+                   item.Status == BRCMF_E_STATUS_SUCCESS &&
+                   InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
+                   RtlCompareMemory(item.Addr, ctx->ConnectTargetBssid, 6) == 6) {
+            ctx->AuthSucceededOnTarget = TRUE;
         } else if ((item.EventType == BRCMF_E_ASSOC || item.EventType == BRCMF_E_REASSOC_IND) &&
                    item.Status == BRCMF_E_STATUS_SUCCESS &&
                    item.Data != NULL && item.DataLen > 6U) {
@@ -3090,7 +3184,7 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
                 InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
                 ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE &&
                 ctx->LastSaeTxBodyLen > 0) {
-                if (ctx->SaeTxRetries < 2U) {
+                if (ctx->SaeTxRetries < 3U) {
                     ctx->SaeTxRetries++;
                     BrcmWaitSaeDwellIdle(ctx);
                     LONGLONG nowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
@@ -3185,47 +3279,148 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
                 !ctx->PskSameBssidRetried &&
                 ctx->LastSaeAbortTickMs != 0ULL &&
                 InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
-                RtlCompareMemory(ctx->ConnectTargetBssid, ctx->LastSaeAbortBssid, 6) == 6) {
+                (RtlCompareMemory(ctx->ConnectTargetBssid, ctx->LastSaeAbortBssid, 6) == 6 ||
+                 (ctx->ConnectSsidLen > 0U &&
+                  ctx->ConnectSsidLen == ctx->LastSaeAbortSsidLen &&
+                  RtlCompareMemory(ctx->ConnectSsid, ctx->LastSaeAbortSsid, ctx->ConnectSsidLen) == ctx->ConnectSsidLen))) {
                 ULONGLONG nowMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
-                if (nowMs >= ctx->LastSaeAbortTickMs && (nowMs - ctx->LastSaeAbortTickMs) <= 25000ULL) {
+                if (nowMs >= ctx->LastSaeAbortTickMs && (nowMs - ctx->LastSaeAbortTickMs) <= 30000ULL) {
                     ctx->PskSameBssidRetried = TRUE;
+                    if (ctx->ConnectWatchdogTimer != NULL) {
+                        WdfTimerStop(ctx->ConnectWatchdogTimer, FALSE);
+                    }
                     // Allow AP hostapd SAE retransmit/anti-clogging window (~5-8s) to expire before retrying WPA2-PSK on primary BSSID
                     LARGE_INTEGER saeCooldown;
-                    saeCooldown.QuadPart = -3500LL * 10000LL;
+                    saeCooldown.QuadPart = -4200LL * 10000LL;
                     KeDelayExecutionThread(KernelMode, FALSE, &saeCooldown);
 
-                    BRCMF_EXT_JOIN_PARAMS_LE joinReq;
-                    RtlZeroMemory(&joinReq, sizeof(joinReq));
-                    joinReq.SsidLe.SsidLen = ctx->ConnectSsidLen;
-                    if (ctx->ConnectSsidLen > 0U) {
-                        RtlCopyMemory(joinReq.SsidLe.Ssid, ctx->ConnectSsid, ctx->ConnectSsidLen);
+                    if (InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
+                        BRCMF_EXT_JOIN_PARAMS_LE joinReq;
+                        RtlZeroMemory(&joinReq, sizeof(joinReq));
+                        joinReq.SsidLe.SsidLen = ctx->ConnectSsidLen;
+                        if (ctx->ConnectSsidLen > 0U) {
+                            RtlCopyMemory(joinReq.SsidLe.Ssid, ctx->ConnectSsid, ctx->ConnectSsidLen);
+                        }
+                        joinReq.ScanLe.ScanType = 0;
+                        joinReq.ScanLe.ActiveTime = 380;
+                        joinReq.ScanLe.PassiveTime = 380;
+                        joinReq.ScanLe.NProbes = 6;
+                        joinReq.ScanLe.HomeTime = -1;
+                        RtlCopyMemory(joinReq.AssocLe.Bssid, ctx->ConnectTargetBssid, 6);
+                        ULONG joinLen = FIELD_OFFSET(BRCMF_EXT_JOIN_PARAMS_LE, AssocLe) +
+                                        FIELD_OFFSET(BRCMF_ASSOC_PARAMS_LE, ChanspecList);
+                        if (ctx->ConnectChannel != 0U) {
+                            USHORT joinChanspec = (ctx->ConnectChanspec != 0U)
+                                                      ? ctx->ConnectChanspec
+                                                      : ((ctx->ConnectChannel <= 14U)
+                                                             ? (USHORT)(0x1000U | (ctx->ConnectChannel & 0xFFU))
+                                                             : (USHORT)(0xD000U | (ctx->ConnectChannel & 0xFFU)));
+                            joinReq.AssocLe.ChanspecNum = 1U;
+                            joinReq.AssocLe.ChanspecList[0] = joinChanspec;
+                            joinLen += sizeof(USHORT);
+                        }
+                        if (ctx->ConnectWatchdogTimer != NULL) {
+                            WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
+                        }
+                        NTSTATUS rjSt = BrcmSetIovarData(ctx, "join", &joinReq, joinLen);
+                        BrcmTraceRec(ctx, 'RP2W', item.Status, (ULONG)rjSt, ctx->ConnectChannel, 0, ctx->ConnectTargetBssid, ctx->ConnectChanspec);
+                        if (NT_SUCCESS(rjSt)) {
+                            handledOweRetry = TRUE;
+                        }
                     }
-                    joinReq.ScanLe.ScanType = 0;
-                    joinReq.ScanLe.ActiveTime = 200;
-                    joinReq.ScanLe.PassiveTime = 200;
-                    joinReq.ScanLe.NProbes = 5;
-                    joinReq.ScanLe.HomeTime = -1;
-                    RtlCopyMemory(joinReq.AssocLe.Bssid, ctx->ConnectTargetBssid, 6);
-                    ULONG joinLen = FIELD_OFFSET(BRCMF_EXT_JOIN_PARAMS_LE, AssocLe) +
-                                    FIELD_OFFSET(BRCMF_ASSOC_PARAMS_LE, ChanspecList);
-                    if (ctx->ConnectChannel != 0U) {
-                        USHORT joinChanspec = (ctx->ConnectChanspec != 0U)
-                                                  ? ctx->ConnectChanspec
-                                                  : ((ctx->ConnectChannel <= 14U)
-                                                         ? (USHORT)(0x1000U | (ctx->ConnectChannel & 0xFFU))
-                                                         : (USHORT)(0xD000U | (ctx->ConnectChannel & 0xFFU)));
-                        joinReq.AssocLe.ChanspecNum = 1U;
-                        joinReq.AssocLe.ChanspecList[0] = joinChanspec;
-                        joinLen += sizeof(USHORT);
+                }
+            }
+            if (!handledOweRetry &&
+                item.Status == BRCMF_E_STATUS_NO_NETWORKS &&
+                !ctx->WeakAssocSameBssidRetried &&
+                InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
+                (ctx->ConnectTargetBssid[0] | ctx->ConnectTargetBssid[1] |
+                 ctx->ConnectTargetBssid[2] | ctx->ConnectTargetBssid[3] |
+                 ctx->ConnectTargetBssid[4] | ctx->ConnectTargetBssid[5]) != 0) {
+                // Weak-RF 300-TU (307.2 ms) AP missed initial join ProbeResp/Beacon: retry once with 440 ms dwell.
+                ctx->WeakAssocSameBssidRetried = TRUE;
+                BRCMF_EXT_JOIN_PARAMS_LE joinReq;
+                RtlZeroMemory(&joinReq, sizeof(joinReq));
+                joinReq.SsidLe.SsidLen = ctx->ConnectSsidLen;
+                if (ctx->ConnectSsidLen > 0U) {
+                    RtlCopyMemory(joinReq.SsidLe.Ssid, ctx->ConnectSsid, ctx->ConnectSsidLen);
+                }
+                joinReq.ScanLe.ScanType = 0;
+                joinReq.ScanLe.ActiveTime = 440;
+                joinReq.ScanLe.PassiveTime = 440;
+                joinReq.ScanLe.NProbes = 8;
+                joinReq.ScanLe.HomeTime = -1;
+                RtlCopyMemory(joinReq.AssocLe.Bssid, ctx->ConnectTargetBssid, 6);
+                ULONG joinLen = FIELD_OFFSET(BRCMF_EXT_JOIN_PARAMS_LE, AssocLe) +
+                                FIELD_OFFSET(BRCMF_ASSOC_PARAMS_LE, ChanspecList);
+                if (ctx->ConnectChannel != 0U) {
+                    USHORT joinChanspec = (ctx->ConnectChanspec != 0U)
+                                              ? ctx->ConnectChanspec
+                                              : ((ctx->ConnectChannel <= 14U)
+                                                     ? (USHORT)(0x1000U | (ctx->ConnectChannel & 0xFFU))
+                                                     : (USHORT)(0xD000U | (ctx->ConnectChannel & 0xFFU)));
+                    joinReq.AssocLe.ChanspecNum = 1U;
+                    joinReq.AssocLe.ChanspecList[0] = joinChanspec;
+                    joinLen += sizeof(USHORT);
+                }
+                if (ctx->ConnectWatchdogTimer != NULL) {
+                    LONG wdMs = (ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE) ? BRCM_SAE_WATCHDOG_MS : BRCM_CONNECT_WATCHDOG_MS;
+                    WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(wdMs));
+                }
+                NTSTATUS rjSt = BrcmSetIovarData(ctx, "join", &joinReq, joinLen);
+                BrcmTraceRec(ctx, 'NONR', item.Status, (ULONG)rjSt, ctx->ConnectChannel, (ULONG)ctx->ConnectAuthAlgo, ctx->ConnectTargetBssid, ctx->ConnectChanspec);
+                if (NT_SUCCESS(rjSt)) {
+                    handledOweRetry = TRUE;
+                }
+            }
+            if (!handledOweRetry &&
+                item.Status != BRCMF_E_STATUS_SUCCESS &&
+                ctx->ConnectAuthAlgo != WDI_AUTH_ALGO_WPA3_SAE &&
+                ctx->AuthSucceededOnTarget &&
+                !ctx->WeakAssocSameBssidRetried &&
+                InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
+                (ctx->ConnectTargetBssid[0] | ctx->ConnectTargetBssid[1] |
+                 ctx->ConnectTargetBssid[2] | ctx->ConnectTargetBssid[3] |
+                 ctx->ConnectTargetBssid[4] | ctx->ConnectTargetBssid[5]) != 0) {
+                // 802.11 Auth succeeded on this BSSID, proving RF reachability, while AssocReq hit
+                // a transient collision or VHT80 SNR margin failure: retry once on the same BSSID
+                // (falling back to narrowband 20 MHz chanspec on weak 5 GHz links < -62 dBm).
+                ctx->WeakAssocSameBssidRetried = TRUE;
+                ctx->AuthSucceededOnTarget = FALSE;
+                BRCMF_EXT_JOIN_PARAMS_LE joinReq;
+                RtlZeroMemory(&joinReq, sizeof(joinReq));
+                joinReq.SsidLe.SsidLen = ctx->ConnectSsidLen;
+                if (ctx->ConnectSsidLen > 0U) {
+                    RtlCopyMemory(joinReq.SsidLe.Ssid, ctx->ConnectSsid, ctx->ConnectSsidLen);
+                }
+                joinReq.ScanLe.ScanType = 0;
+                joinReq.ScanLe.ActiveTime = 320;
+                joinReq.ScanLe.PassiveTime = 320;
+                joinReq.ScanLe.NProbes = 6;
+                joinReq.ScanLe.HomeTime = -1;
+                RtlCopyMemory(joinReq.AssocLe.Bssid, ctx->ConnectTargetBssid, 6);
+                ULONG joinLen = FIELD_OFFSET(BRCMF_EXT_JOIN_PARAMS_LE, AssocLe) +
+                                FIELD_OFFSET(BRCMF_ASSOC_PARAMS_LE, ChanspecList);
+                USHORT retrySpec = ctx->ConnectChanspec;
+                if (ctx->ConnectChannel != 0U) {
+                    if (ctx->ConnectChannel > 14U && ctx->LastRssi < -62L) {
+                        retrySpec = (USHORT)(0xD000U | (ctx->ConnectChannel & 0xFFU));
+                    } else if (retrySpec == 0U) {
+                        retrySpec = (ctx->ConnectChannel <= 14U)
+                                        ? (USHORT)(0x1000U | (ctx->ConnectChannel & 0xFFU))
+                                        : (USHORT)(0xD000U | (ctx->ConnectChannel & 0xFFU));
                     }
-                    if (ctx->ConnectWatchdogTimer != NULL) {
-                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
-                    }
-                    NTSTATUS rjSt = BrcmSetIovarData(ctx, "join", &joinReq, joinLen);
-                    BrcmTraceRec(ctx, 'RP2W', item.Status, (ULONG)rjSt, ctx->ConnectChannel, 0, ctx->ConnectTargetBssid, ctx->ConnectChanspec);
-                    if (NT_SUCCESS(rjSt)) {
-                        handledOweRetry = TRUE;
-                    }
+                    joinReq.AssocLe.ChanspecNum = 1U;
+                    joinReq.AssocLe.ChanspecList[0] = retrySpec;
+                    joinLen += sizeof(USHORT);
+                }
+                if (ctx->ConnectWatchdogTimer != NULL) {
+                    WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
+                }
+                NTSTATUS rjSt = BrcmSetIovarData(ctx, "join", &joinReq, joinLen);
+                BrcmTraceRec(ctx, 'RASC', item.Status, (ULONG)rjSt, ctx->ConnectChannel, (ULONG)ctx->LastRssi, ctx->ConnectTargetBssid, retrySpec);
+                if (NT_SUCCESS(rjSt)) {
+                    handledOweRetry = TRUE;
                 }
             }
             if (!handledOweRetry) {
@@ -3254,43 +3449,69 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
             if (InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1 &&
                 item.Data != NULL && item.DataLen >= FIELD_OFFSET(BRCMF_AUTH_REQ_STATUS_LE, Pmkid)) {
                 const BRCMF_AUTH_REQ_STATUS_LE* req = (const BRCMF_AUTH_REQ_STATUS_LE*)item.Data;
-                BrcmTraceRec(ctx, 'QAEF', req->Flags, req->SsidLen, item.DataLen, 0, req->PeerMac, 0);
-                RtlCopyMemory(ctx->SaePeerMac, req->PeerMac, 6);
-                BOOLEAN bssidZero = TRUE;
-                for (ULONG bi = 0; bi < 6; bi++) {
-                    if (ctx->ConnectTargetBssid[bi] != 0) {
-                        bssidZero = FALSE;
-                        break;
+                BrcmTraceRec(ctx, 'QAEF', req->Flags, req->SsidLen, item.DataLen, ctx->SaeExtAuthStarted ? 1UL : 0UL, req->PeerMac, 0);
+                if (!ctx->SaeExtAuthStarted) {
+                    ctx->SaeExtAuthStarted = TRUE;
+                    RtlCopyMemory(ctx->SaePeerMac, req->PeerMac, 6);
+                    BOOLEAN bssidZero = TRUE;
+                    for (ULONG bi = 0; bi < 6; bi++) {
+                        if (ctx->ConnectTargetBssid[bi] != 0) {
+                            bssidZero = FALSE;
+                            break;
+                        }
                     }
-                }
-                if (bssidZero) {
-                    RtlCopyMemory(ctx->ConnectTargetBssid, req->PeerMac, 6);
-                }
-                if (ctx->ConnectWatchdogTimer != NULL &&
-                    InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
-                    WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
-                }
+                    if (bssidZero) {
+                        RtlCopyMemory(ctx->ConnectTargetBssid, req->PeerMac, 6);
+                    }
+                    if (ctx->ConnectWatchdogTimer != NULL &&
+                        InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
+                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
+                    }
 
-                WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED_PARAMETERS saeInd;
-                RtlCopyMemory(saeInd.BssId.Address, req->PeerMac, 6);
-                saeInd.SAEIndicationType = WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED;
+                    WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED_PARAMETERS saeInd;
+                    RtlCopyMemory(saeInd.BssId.Address, req->PeerMac, 6);
+                    saeInd.SAEIndicationType = WDI_SAE_INDICATION_TYPE_COMMIT_REQUEST_PARAMS_NEEDED;
 
-                TLV_CONTEXT tlvCtx;
-                tlvCtx.AllocationContext = (ULONG_PTR)BRCM_TLV_TAG;
-                tlvCtx.PeerVersion = ctx->PeerWdiVersion;
-                ULONG outLen = 0;
-                UINT8* outBuf = NULL;
-                if (GenerateWdiIndicationSaeAuthParamsNeededFromIhv(&saeInd, sizeof(WDI_MESSAGE_HEADER), &tlvCtx, &outLen, &outBuf) == NDIS_STATUS_SUCCESS) {
-                    BrcmIndicateTlvMessage(
+                    TLV_CONTEXT tlvCtx;
+                    tlvCtx.AllocationContext = (ULONG_PTR)BRCM_TLV_TAG;
+                    tlvCtx.PeerVersion = ctx->PeerWdiVersion;
+                    ULONG outLen = 0;
+                    UINT8* outBuf = NULL;
+                    if (GenerateWdiIndicationSaeAuthParamsNeededFromIhv(&saeInd, sizeof(WDI_MESSAGE_HEADER), &tlvCtx, &outLen, &outBuf) == NDIS_STATUS_SUCCESS) {
+                        BrcmIndicateTlvMessage(
+                            ctx,
+                            WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED,
+                            (WDI_PORT_ID)ctx->ConnectPortId,
+                            0,
+                            NDIS_STATUS_SUCCESS,
+                            outBuf,
+                            outLen
+                            );
+                        FreeGenerated(outBuf);
+                    }
+                } else if (!ctx->SaeReceivedCommit && ctx->LastSaeTxBodyLen > 0U && ctx->SaeTxRetries < 3U) {
+                    // Firmware re-requested external auth (~700 ms) while AP reply is still pending:
+                    // retransmit the in-flight SAE frame without resetting Windows wlansec state!
+                    ctx->SaeTxRetries++;
+                    BrcmWaitSaeDwellIdle(ctx);
+                    if (ctx->ConnectWatchdogTimer != NULL &&
+                        InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
+                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_STEP_RETRY_MS));
+                    }
+                    LONGLONG nowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
+                    InterlockedExchange64(&ctx->SaeDwellEndTickMs, nowMs + (LONGLONG)BRCM_SAE_COMMIT_DWELL_MS);
+                    NTSTATUS rtSt = BrcmSendSaeMgmtFrame(
                         ctx,
-                        WDI_INDICATION_SAE_AUTH_PARAMS_NEEDED,
-                        (WDI_PORT_ID)ctx->ConnectPortId,
-                        0,
-                        NDIS_STATUS_SUCCESS,
-                        outBuf,
-                        outLen
+                        ctx->LastSaeTxPeer,
+                        ctx->LastSaeTxChannel,
+                        ctx->LastSaeTxBody,
+                        ctx->LastSaeTxBodyLen,
+                        BRCM_SAE_COMMIT_DWELL_MS
                         );
-                    FreeGenerated(outBuf);
+                    if (!NT_SUCCESS(rtSt)) {
+                        InterlockedExchange64(&ctx->SaeDwellEndTickMs, 0LL);
+                    }
+                    BrcmTraceRec(ctx, 'RSAQ', ctx->SaeTxRetries, ctx->LastSaeTxChannel, ctx->LastSaeTxBodyLen, (ULONG)rtSt, ctx->LastSaeTxPeer, 0);
                 }
             }
         } else if (item.EventType == BRCMF_E_EXT_AUTH_FRAME_RX) {
@@ -3322,6 +3543,12 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
                 }
                 if (authBody != NULL && authBodyLen >= 6U && authBodyLen <= 1024U) {
                     USHORT authSeq = (USHORT)(authBody[2] | ((USHORT)authBody[3] << 8));
+                    if (authSeq == 1U) {
+                        ctx->SaeReceivedCommit = TRUE;
+                    }
+                    if (ctx->LastSaeTxBodyLen >= 4U && ctx->LastSaeTxBody[2] == (UCHAR)(authSeq & 0xFFU)) {
+                        ctx->LastSaeTxBodyLen = 0U;
+                    }
                     if (ctx->ConnectWatchdogTimer != NULL &&
                         InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
                         WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_CONNECT_WATCHDOG_MS));
@@ -3436,13 +3663,43 @@ VOID BrcmEvtWdiEventWorkItem(_In_ WDFWORKITEM WorkItem)
             }
         } else if (item.EventType == BRCMF_E_INTERNAL_CONNECT_TIMEOUT) {
             if (item.Reason == ctx->ConnectTransactionId &&
-                InterlockedExchange(&ctx->ConnectInProgress, 0) == 1) {
-                if (ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE) {
-                    ctx->LastSaeAbortTickMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
-                    RtlCopyMemory(ctx->LastSaeAbortBssid, ctx->ConnectTargetBssid, 6);
+                InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
+                BOOLEAN handledSaeTimeout = FALSE;
+                if (ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE && ctx->LastSaeTxBodyLen > 0U) {
+                    if (ctx->SaeTxRetries < 3U) {
+                        ctx->SaeTxRetries++;
+                        BrcmWaitSaeDwellIdle(ctx);
+                        if (ctx->ConnectWatchdogTimer != NULL &&
+                            InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
+                            WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_STEP_RETRY_MS));
+                        }
+                        LONGLONG nowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
+                        InterlockedExchange64(&ctx->SaeDwellEndTickMs, nowMs + (LONGLONG)BRCM_SAE_COMMIT_DWELL_MS);
+                        NTSTATUS rtSt = BrcmSendSaeMgmtFrame(
+                            ctx,
+                            ctx->LastSaeTxPeer,
+                            ctx->LastSaeTxChannel,
+                            ctx->LastSaeTxBody,
+                            ctx->LastSaeTxBodyLen,
+                            BRCM_SAE_COMMIT_DWELL_MS
+                            );
+                        if (!NT_SUCCESS(rtSt)) {
+                            InterlockedExchange64(&ctx->SaeDwellEndTickMs, 0LL);
+                        }
+                        BrcmTraceRec(ctx, 'RSAR', ctx->SaeTxRetries, ctx->LastSaeTxChannel, ctx->LastSaeTxBodyLen, (ULONG)rtSt, ctx->LastSaeTxPeer, 0);
+                        handledSaeTimeout = TRUE;
+                    } else {
+                        ctx->LastSaeTxBodyLen = 0U;
+                    }
                 }
-                BrcmDisassocAndSettle(ctx);
-                BrcmSendAssocAndConnectIndications(ctx, FALSE);
+                if (!handledSaeTimeout && InterlockedExchange(&ctx->ConnectInProgress, 0) == 1) {
+                    if (ctx->ConnectAuthAlgo == WDI_AUTH_ALGO_WPA3_SAE) {
+                        ctx->LastSaeAbortTickMs = (ULONGLONG)(KeQueryInterruptTime() / 10000ULL);
+                        RtlCopyMemory(ctx->LastSaeAbortBssid, ctx->ConnectTargetBssid, 6);
+                    }
+                    BrcmDisassocAndSettle(ctx);
+                    BrcmSendAssocAndConnectIndications(ctx, FALSE);
+                }
             }
         }
 
@@ -4468,9 +4725,15 @@ VOID BrcmEvtSendCommand(
         ULONG escanLen = baseEscanLen;
         if (ctx->Associated) {
             escan->ParamsLe.NProbes = 2;
-            escan->ParamsLe.ActiveTime = 20;
-            escan->ParamsLe.PassiveTime = 30;
-            escan->ParamsLe.HomeTime = 120;
+            if (ctx->LastRssi < -56L) {
+                escan->ParamsLe.ActiveTime = 18;
+                escan->ParamsLe.PassiveTime = 24;
+                escan->ParamsLe.HomeTime = 160;
+            } else {
+                escan->ParamsLe.ActiveTime = 20;
+                escan->ParamsLe.PassiveTime = 30;
+                escan->ParamsLe.HomeTime = 120;
+            }
         } else if (oweChanCount > 0U && oweChanCount <= ARRAYSIZE(oweChanspecs)) {
             escan->ParamsLe.SsidLe.SsidLen = 0U;
             escan->ParamsLe.ScanType = 1;
@@ -4633,8 +4896,12 @@ VOID BrcmEvtSendCommand(
         ctx->LastAssocRespLen = 0U;
         ctx->LastSaeTxBodyLen = 0U;
         ctx->SaeTxRetries = 0U;
-        InterlockedExchange64(&ctx->SaeDwellEndTickMs, 0LL);
+        BrcmWaitSaeDwellIdle(ctx);
         ctx->PskSameBssidRetried = FALSE;
+        ctx->SaeExtAuthStarted = FALSE;
+        ctx->SaeReceivedCommit = FALSE;
+        ctx->AuthSucceededOnTarget = FALSE;
+        ctx->WeakAssocSameBssidRetried = FALSE;
         ctx->OweJoinStage = 0U;
         ctx->OweDhIeLen = 0U;
         if (cp.PreferredBSSEntryList.ElementCount > 0) {
@@ -4980,6 +5247,11 @@ VOID BrcmEvtSendCommand(
                     joinReq.ScanLe.ActiveTime = 420;
                     joinReq.ScanLe.PassiveTime = 420;
                     joinReq.ScanLe.NProbes = 8;
+                } else if (ctx->LastRssi < -56L) {
+                    joinReq.ScanLe.ScanType = 0;
+                    joinReq.ScanLe.ActiveTime = 380;
+                    joinReq.ScanLe.PassiveTime = 380;
+                    joinReq.ScanLe.NProbes = 6;
                 } else {
                     joinReq.ScanLe.ScanType = 0;
                     joinReq.ScanLe.ActiveTime = 160;
@@ -5130,7 +5402,7 @@ VOID BrcmEvtSendCommand(
                     BrcmWaitSaeDwellIdle(ctx);
                     if (ctx->ConnectWatchdogTimer != NULL &&
                         InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
-                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_WATCHDOG_MS));
+                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_STEP_RETRY_MS));
                     }
                     LONGLONG commitNowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
                     InterlockedExchange64(&ctx->SaeDwellEndTickMs, commitNowMs + (LONGLONG)BRCM_SAE_COMMIT_DWELL_MS);
@@ -5190,7 +5462,7 @@ VOID BrcmEvtSendCommand(
                     BrcmWaitSaeDwellIdle(ctx);
                     if (ctx->ConnectWatchdogTimer != NULL &&
                         InterlockedCompareExchange(&ctx->ConnectInProgress, 0, 0) == 1) {
-                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_WATCHDOG_MS));
+                        WdfTimerStart(ctx->ConnectWatchdogTimer, WDF_REL_TIMEOUT_IN_MS(BRCM_SAE_STEP_RETRY_MS));
                     }
                     LONGLONG confNowMs = (LONGLONG)(KeQueryInterruptTime() / 10000ULL);
                     InterlockedExchange64(&ctx->SaeDwellEndTickMs, confNowMs + (LONGLONG)BRCM_SAE_CONFIRM_DWELL_MS);
