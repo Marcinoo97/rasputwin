@@ -133,7 +133,7 @@ This queries all 18 hardware subsystems (`bcm2712mbox`, `rp1core`, `rp1clk`, `rp
 ## 6. Quick Troubleshooting
 
 > [!TIP]
-> Have more questions about hardware compatibility (Pi 4 / Pi 500 / CM5), Windows Update, BitLocker, x86/x64 Prism app emulation, dual-booting, or unsupported peripherals? Check the full **[Frequently Asked Questions (`FAQ.md`)](FAQ.md)**.
+> Have more questions about hardware compatibility (Pi 4 / Pi 500 / CM5), Windows Update, BitLocker, x86/x64 Prism app emulation, dual-booting, or unsupported peripherals? Check the **[Frequently Asked Questions](FAQ.md)**, ask setup questions in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**, or report reproducible bugs in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues)**.
 
 ### Why does the bottom-right corner say `Test Mode` and `Build 26100.ge_release`?
 1. **Why `Test Mode` is enabled (Working as Intended):**

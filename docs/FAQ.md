@@ -2,7 +2,7 @@
 
 **[Overview](../README.md)** · **[Installation & Setup Guide](INSTALL_GUIDE.md)** · **[Image Showcase](SHOWCASE.md)** · **[Performance Benchmarks](BENCHMARKS.md)** · **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · **[Developer Guide](DEVELOPMENT.md)** · **[Sponsor](SPONSOR.md)**
 
-Welcome to the RasPutWin FAQ. If you are looking for step-by-step setup instructions, start with the [Installation & Setup Guide](INSTALL_GUIDE.md).
+Welcome to the RasPutWin FAQ. If you are looking for step-by-step setup instructions, start with the [Installation & Setup Guide](INSTALL_GUIDE.md). Have a question not covered here? Ask in [GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions), or report confirmed bugs in the [Issue Tracker](https://github.com/jay0lee/rasputwin/issues).
 
 ---
 
@@ -38,7 +38,7 @@ Yes, RasPutWin is open source and built with strict attention to license compati
 - **Third-Party Components:** Every third-party open-source dependency and redistributable firmware blob is documented with full license texts and pinned upstream revisions in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md) and [umd/THIRD_PARTY_NOTICES.md](../umd/THIRD_PARTY_NOTICES.md). The standalone EL3 Secure Monitor BL31 embedded in RPI_EFI.fd links [wolfCrypt](https://github.com/wolfSSL/wolfssl) under GPL-3.0-or-later, and 100% of its Complete Corresponding Source is included directly in the repository under [firmware/](../firmware). Onboard Cypress/Infineon CYW43455 Wi-Fi and Bluetooth firmware blobs are redistributed under Infineon/Cypress's LICENCE.cypress.
 - **Windows 11 Is Never Redistributed:** You either supply your own official [Microsoft Windows 11 ARM64 ISO](https://www.microsoft.com/software-download/windows11), or the installer builder downloads Retail GA Windows 11 files directly from Microsoft servers onto your PC.
 - **Trademarks:** Raspberry Pi is a trademark of Raspberry Pi Ltd. Windows, DirectX, and BitLocker are trademarks of Microsoft Corporation. Broadcom and VideoCore are trademarks of Broadcom Inc. RasPutWin is an independent community project and is not affiliated with, sponsored by, or endorsed by Raspberry Pi Ltd, Microsoft, or Broadcom.
-- **Questions or Concerns?** If you believe there is any licensing, attribution, copyright, or trademark issue anywhere in this repository, please open a GitHub Issue or email Jay directly at [jay0lee@gmail.com](mailto:jay0lee@gmail.com) and it will be addressed promptly.
+- **Questions or Concerns?** If you believe there is any licensing, attribution, copyright, or trademark issue anywhere in this repository, please open an issue in the [Issue Tracker](https://github.com/jay0lee/rasputwin/issues) or email Jay directly at [jay0lee@gmail.com](mailto:jay0lee@gmail.com) and it will be addressed promptly.
 
 ### How is RasPutWin different from older Windows-on-Pi guides?
 
@@ -64,7 +64,7 @@ RasPutWin aims for a standard Windows 11 installation experience, just like inst
 
 For the best experience, use:
 
-- **Board:** Raspberry Pi 5 with 8 GB or 16 GB of RAM strongly recommended. The 4 GB model *should* boot and run, but it has not been tested yet — please open a GitHub Issue to report success or failure if you try it. Modern Windows 11 and web browsers benefit heavily from 8 GB or more.
+- **Board:** Raspberry Pi 5 with 8 GB or 16 GB of RAM strongly recommended. The 4 GB model *should* boot and run, but it has not been tested yet — please share your results in [GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions) or report bugs in the [Issue Tracker](https://github.com/jay0lee/rasputwin/issues) if you try it. Modern Windows 11 and web browsers benefit heavily from 8 GB or more.
 - **Cooling:** An active cooling fan, such as the official Raspberry Pi 5 Active Cooler or a case with a 4-pin JST PWM fan. Our fan driver automatically runs a closed-loop thermal fan curve directly from the SoC temperature sensor.
 - **Storage:** An M.2 NVMe SSD on an M.2 HAT+. An external USB 3.2 SSD also works if you don't have an M.2 HAT+, though NVMe is cleaner and faster.
 - **Power Supply:** The official Raspberry Pi 27W 5V/5A USB-C PD power supply. Phone chargers and weaker 5V/3A supplies frequently cause brownouts or NVMe and USB instability under load.
@@ -235,13 +235,15 @@ Display turn-off via DPMS works cleanly — monitors power down on idle and wake
 
 ### Something isn't working — how do I diagnose or report a bug?
 
+For general questions or setup help, post in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**. To diagnose and report a reproducible driver or firmware bug:
+
 1. Open **Terminal (Admin)** or **PowerShell (Admin)** and run the built-in 18-subsystem diagnostic tool:
    ```powershell
    C:\Windows\RasPutWin\rasputwin_diag.exe
    ```
 2. Open **RasPutWin Config** to check your board revision, RAM size, bootloader EEPROM date, live SoC temperature, and power-supply health.
 3. Check **Device Manager** for any warnings and **Event Viewer -> Windows Logs -> System** for errors.
-4. Open a GitHub Issue and include:
+4. Open a report in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues)** and include:
    - Your Raspberry Pi 5 RAM variant — 4 GB, 8 GB, or 16 GB — and cooling setup
    - Power supply model and wattage
    - NVMe HAT and SSD model, or USB SSD model

@@ -59,6 +59,14 @@ Follow the **[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** for full prer
 - **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** — Running Windows 11 and Raspberry Pi OS side by side on one NVMe SSD
 - **[Frequently Asked Questions](docs/FAQ.md)** — Compatibility, Windows Update, BitLocker, x86/x64 app emulation, licensing, and known limits
 - **[Developer & Build Guide](docs/DEVELOPMENT.md)** — Repository layout, driver architecture, native ARM64 CI/CD, and building from source
+- **[Sponsor](docs/SPONSOR.md)** — Support RasPutWin via GitHub Sponsors, Ko-fi, or hardware links
+
+---
+
+## Help & Bug Reports
+
+- **Questions & setup help:** Ask in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**.
+- **Driver or firmware bugs:** Report reproducible issues in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues)**.
 
 ---
 

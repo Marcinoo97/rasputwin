@@ -224,6 +224,13 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
             "",
             "---",
             "",
+            "### Help & Bugs",
+            "",
+            "- **[Discussions](https://github.com/jay0lee/rasputwin/discussions)** — Questions & help",
+            f"- **[Issue Tracker](https://github.com/{repo_slug}/issues)** — Bug reports",
+            "",
+            "---",
+            "",
             "### Project Links",
             "",
             f"- **[GitHub Releases](https://github.com/{repo_slug}/releases)**",
@@ -237,6 +244,8 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
 
 def build_footer(repo_slug: str, branch: str) -> str:
     return (
+        "**[Discussions](https://github.com/jay0lee/rasputwin/discussions)** · "
+        f"**[Issue Tracker](https://github.com/{repo_slug}/issues)** · "
         f"**[Sponsor RasPutWin](https://github.com/{repo_slug}/wiki/Sponsor)** · "
         f"*Synced automatically from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}).*\n"
     )
