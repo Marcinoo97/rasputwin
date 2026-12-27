@@ -32,40 +32,8 @@ CANONICAL_WIKI_SLUGS: dict[str, tuple[str, str]] = {
     "docs/DUAL_BOOT_GUIDE.md": ("Dual-Boot-Guide", "Dual-Boot Guide"),
     "docs/FAQ.md": ("FAQ", "FAQ"),
     "docs/DEVELOPMENT.md": ("Developer-and-Build-Guide", "Developer & Build Guide"),
+    "docs/SPONSOR.md": ("Sponsor", "Sponsor"),
 }
-
-SPONSOR_GH_URL = "https://github.com/sponsors/jay0lee?frequency=one-time&sponsor=jay0lee"
-SPONSOR_KOFI_URL = "https://ko-fi.com/jay0lee"
-AMZN_PI5_URL = (
-    "https://www.amazon.com/RasTech-Raspberry-Pi-16GB-Readers/dp/B0DSP2FVY8"
-    "?crid=3NII1O2ISZU1B&dib=eyJ2IjoiMSJ9.2HYV3HrA64NwuonC5PSqC0GSiecTK8rO2Rl5g4EO7UobDDGzFWO6Cxua6-WDH9oIvHRLWzAvuPOc22xjMSKwQyM2gHHFFsbjVWvgU82OXn2BPgf1xSsrNE4MKizJMksiVHNLdscVImfQatTAS2xQJwwaJLFPnKRjXqJAYujYcYZIYMPm_67c5AlTv1P1yFAjUpOrgEg4GbVTxkYoRjifcJkYPKaDgbllyAWFkJ7yUc53RVoN_sglNs2kgP3vWFc9_Pgf4NAoJR9bAX4myimUd9v7iIFnWYheZ2pBHAnen_g.g8xTVpa2omX9lBmG71PQQ8u1WL6SUJ9qaXp83M7cywc"
-    "&dib_tag=se&keywords=raspberry+pi+5+16gb+kit&qid=1798401827&s=electronics"
-    "&sprefix=raspberry+pi+5+16gb+kit%2Celectronics%2C122&sr=1-1&linkCode=ll2&tag=rasputwin-20"
-    "&linkId=5a806601b4d7e3373a722f0a4aeb01a2&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
-)
-AMZN_HAT_URL = (
-    "https://www.amazon.com/Geekworm-X1001-Key-M-Peripheral-Raspberry/dp/B0CPPGGDQT"
-    "?crid=1H40VKUCBF1BP&dib=eyJ2IjoiMSJ9.jrm5BVV8ox0IQwDBQ8IM4ogI56Smrl3bqgHcznPYIunTZ_zNPQro_R3yzNdAEhnBZujDtQZABPD0ZMlR31rgiZ7CeQjEOEoIhgg_mi6dvxjZJrH1r3LXJ-ZdC7OEvfdEIXJD6bZySiXoZaUDYJlFfGM7atzT0k41nOEPI6zW8MiLEKhFcF6g0UjoCsDpe-sZkoQ7P87DKEK-7ljZeKXAc7fwwBXyVOwcEqaX2OOLGzINQM9EdS5tT1HGzB_hBB5cm-_hy4MsJMv5eOczBkWI_1sDtCeIJtx-1k9DoStRvh8.P5qk-cMY9dXosTK_2j48NMHGu1O4_blmOxI4Cycnwiw"
-    "&dib_tag=se&keywords=raspberry+pi+nvme+hat&qid=1798401899&s=electronics"
-    "&sprefix=raspberry+pi+nvme+hat%2Celectronics%2C125&sr=1-1&linkCode=ll2&tag=rasputwin-20"
-    "&linkId=fdb3a6e10201bf86d227e863321eb738&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
-)
-AMZN_SSD_URL = (
-    "https://www.amazon.com/Samsung-Collectors-Archivists-MZ-V9V1T0B-AM/dp/B0H1NH99GX"
-    "?crid=3S75EYH1BOIZS&dib=eyJ2IjoiMSJ9.qh6mOaAOZYpLA6RrxzQ_IgXwxrSeB3idX_9L8A9oE-NQHfMNSbCci1oaefTG2mRhuMFx9ZlRPhVZfH2GqvVK61fYr_e7orLNvEvmhcirnEQbstKCw9xEwWxcANKELq32sXGk-I2-HO-kwgJZKINOBXfactfG1Z5oQZiE7Bnoc7D877j0EnJu-SHkSMbrpZEEf8Zv7zfB9Q-MqcUMEuQ_IcP86Th0IRmZpCGjPw2uQGfXxmd0WDIQrYUcbc7VgVv2A5DuI3i9aQcZlDQloqon8z2RoXbOndq5RCDfCDvCHhU.3LSM5ccEt7jeszU25WhqIMrWeY6ccMROBK2z8NceKeY"
-    "&dib_tag=se&keywords=nvme%2Bssd%2B1tb&qid=1798401936&s=electronics"
-    "&sprefix=nvme%2Bssd%2B1tb%2Celectronics%2C132&sr=1-3&th=1&linkCode=ll2&tag=rasputwin-20"
-    "&linkId=cdf7d5091d051403950c823be1e8bcd1&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
-)
-
-SPONSOR_INLINE_BAR = (
-    f"💖 **[Sponsor]({SPONSOR_GH_URL})** · "
-    f"☕ **[Ko-fi]({SPONSOR_KOFI_URL})** · "
-    f"🍓 **[Pi 5 16GB]({AMZN_PI5_URL})** · "
-    f"🔌 **[NVMe HAT]({AMZN_HAT_URL})** · "
-    f"💾 **[1TB NVMe]({AMZN_SSD_URL})**"
-)
-AMAZON_DISCLOSURE = "*As an Amazon Associate I earn from qualifying purchases.*"
 
 
 def heading_slug(heading_text: str) -> str:
@@ -121,16 +89,6 @@ def strip_leading_h1(md_text: str) -> str:
             while idx < len(lines) and lines[idx].strip() == "":
                 del lines[idx]
         break
-    return "\n".join(lines) + "\n"
-
-
-def strip_trailing_disclosure(md_text: str) -> str:
-    """_Footer.md renders the Amazon disclosure once on every Wiki page; avoid duplicating it."""
-    lines = md_text.rstrip().splitlines()
-    if lines and lines[-1].strip() == AMAZON_DISCLOSURE:
-        lines.pop()
-        while lines and lines[-1].strip() in ("", "---"):
-            lines.pop()
     return "\n".join(lines) + "\n"
 
 
@@ -266,6 +224,7 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
         "Dual-Boot-Guide": "🔀",
         "FAQ": "❓",
         "Developer-and-Build-Guide": "🛠️",
+        "Sponsor": "💖",
     }
     for _, (slug, title) in pages.items():
         icon = icons.get(slug, "📄")
@@ -274,15 +233,6 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
 
     lines.extend(
         [
-            "",
-            "---",
-            "",
-            "### Sponsor",
-            "",
-            f"- 💖 **[Sponsor]({SPONSOR_GH_URL})** · ☕ **[Ko-fi]({SPONSOR_KOFI_URL})**",
-            f"- 🍓 **[Pi 5 16GB]({AMZN_PI5_URL})**",
-            f"- 🔌 **[NVMe HAT]({AMZN_HAT_URL})**",
-            f"- 💾 **[1TB NVMe]({AMZN_SSD_URL})**",
             "",
             "---",
             "",
@@ -299,9 +249,8 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
 
 def build_footer(repo_slug: str, branch: str) -> str:
     return (
-        f"{SPONSOR_INLINE_BAR}\n\n"
-        f"{AMAZON_DISCLOSURE} "
-        f"*Synced from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}).*\n"
+        f"💖 **[Sponsor RasPutWin](https://github.com/{repo_slug}/wiki/Sponsor)** · "
+        f"*Synced automatically from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}).*\n"
     )
 
 
@@ -323,7 +272,6 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
         raw_md = (repo_root / src_rel).read_text(encoding="utf-8")
         if wiki_slug != "Home":
             raw_md = strip_leading_h1(raw_md)
-        raw_md = strip_trailing_disclosure(raw_md)
 
         converted = rewrite_markdown(
             raw_md,
