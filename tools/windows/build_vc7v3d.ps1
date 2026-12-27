@@ -18,12 +18,14 @@ if (-not (Test-Path (Join-Path $DepsRoot "out_arm64\libmesa_v3d71_arm64.lib"))) 
     if ($LASTEXITCODE -ne 0) { throw "build_vc7_shader_deps.ps1 failed ($LASTEXITCODE)" }
 }
 
-$clang     = "C:\Program Files\LLVM\bin\clang.exe"
-$clangxx   = "C:\Program Files\LLVM\bin\clang++.exe"
-$msvcRoot  = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" | Sort-Object Name -Descending | Select-Object -First 1).FullName
-$libExe    = "$msvcRoot\bin\Hostx64\arm64\lib.exe"
-$dumpbin   = "$msvcRoot\bin\Hostx64\arm64\dumpbin.exe"
-$kitInc    = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc        = Resolve-RasPutWinToolchain -RequireClang
+$clang     = $tc.ClangExe
+$clangxx   = $tc.ClangxxExe
+$msvcRoot  = $tc.MsvcRoot
+$libExe    = $tc.LibExe
+$dumpbin   = $tc.DumpBin
+$kitInc    = $tc.KitInc
 
 $srcDir    = Join-Path $RepoRoot "umd\vc7v3d"
 $outDir    = Join-Path $srcDir "out\arm64"

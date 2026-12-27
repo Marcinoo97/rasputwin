@@ -24,16 +24,18 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } | Select-Object -First 1
 if (-not $cert) { throw "RasPutWin Kernel Driver Signing CA not found in LocalMachine\My" }
 
-$msvcRoot  = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" | Sort-Object Name -Descending | Select-Object -First 1).FullName
-$clExe     = "$msvcRoot\bin\Hostx64\arm64\cl.exe"
-$linkExe   = "$msvcRoot\bin\Hostx64\arm64\link.exe"
-$kitInc    = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
-$kitLib    = "C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0"
-$inf2Cat   = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x86\Inf2Cat.exe"
-$infVerif  = "C:\Program Files (x86)\Windows Kits\10\Tools\10.0.26100.0\x64\infverif.exe"
-$signTool  = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
-$symStore  = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symstore.exe"
-$espDll    = Get-ChildItem "$msvcRoot\bin\Hostx64\arm64" -Filter "*EspXEngine.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc        = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre
+$msvcRoot  = $tc.MsvcRoot
+$clExe     = $tc.ClExe
+$linkExe   = $tc.LinkExe
+$kitInc    = $tc.KitInc
+$kitLib    = $tc.KitLib
+$inf2Cat   = $tc.Inf2Cat
+$infVerif  = $tc.InfVerif
+$signTool  = $tc.SignTool
+$symStore  = $tc.SymStore
+$espDll    = $tc.EspDll
 
 $cFiles = Get-ChildItem -Path $SrcDir -File | Where-Object { $_.Extension -in @(".c", ".cpp") } | Select-Object -ExpandProperty FullName
 if (-not $cFiles) { throw "No .c/.cpp files found in $SrcDir" }

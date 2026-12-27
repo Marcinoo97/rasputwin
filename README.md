@@ -1,5 +1,9 @@
 # RasPutWin
 
+[![CI — ARM64 Firmware & Drivers](https://github.com/jay0lee/RasPutWin/actions/workflows/ci.yml/badge.svg)](https://github.com/jay0lee/RasPutWin/actions/workflows/ci.yml)
+[![Releases](https://img.shields.io/github/v/release/jay0lee/RasPutWin?include_prereleases&label=Release)](https://github.com/jay0lee/RasPutWin/releases)
+[![License: BSD-2-Clause-Patent](https://img.shields.io/badge/License-BSD--2--Clause--Patent-blue.svg)](LICENSE)
+
 *Installing Retail Windows 11 ARM64 (`26H2`) on Raspberry Pi 5 with official Microsoft x86_64 PC ISO parity.*
 
 RasPutWin brings a standard, uncompromised **Retail GA Windows 11 (`26H2` / `26300.xxxx`)** installation experience to **Raspberry Pi 5 (`BCM2712` + `RP1`)** — complete with interactive edition selection, unmodified Microsoft Windows Setup and OOBE, full 8 GB / 16 GB RAM addressing, hardware-accelerated Direct3D 11 desktop graphics, and **zero irreversible OTP fuse writes**.
@@ -79,16 +83,26 @@ See [docs/INSTALL_GUIDE.md](docs/INSTALL_GUIDE.md) for full details, screenshots
 
 ---
 
-## Building Drivers & Bundle From Source
+## Automated Native ARM64 CI/CD & Building From Source
 
-On a Windows 10/11 build machine with **Visual Studio 2022** (MSVC ARM64 C/C++ build tools + Spectre-mitigated ARM64 libs), **Windows Driver Kit (WDK) `10.0.26100.0`**, **LLVM (`clang`/`clang++`)**, **Ninja**, and **Python 3**:
+All RasPutWin UEFI/EL3 firmware, Windows kernel-mode drivers, Direct3D 11 user-mode libraries, and utilities compile and run automated verification natively on ARM64 GitHub Actions runners:
+
+- **[`.github/workflows/ci.yml`](.github/workflows/ci.yml):**
+  - **`firmware-arm64` (`ubuntu-24.04-arm`):** Natively compiles `ftpm-el3` (`libftpm_el3.a`), `TF-A BL31`, and pinned `EDK2` / `edk2-platforms` into `RPI_EFI.fd`, verifies Firmware Volume & FDT invariants, and runs the portable SPI EEPROM / NVRAM / `config.txt` unit suite.
+  - **`drivers-windows-arm64` (`windows-11-arm`):** Natively compiles all 22 ARM64 driver packages (`/W4 /WX /Qspectre` + `InfVerif` + `Inf2Cat` + Authenticode), Mesa `26.3.2` NIR/V3D 7.1 + `dxbc-spirv` (`vc7v3d.lib` + `vc7umd11.dll`), UEFI shims, and userland tools; runs native ARM64 unit tests (`test_portable_core.exe`) and offline D3D11 UMD / V3D 7.1.6 QPU shader compiler verification (`vc7_d3d11_test.exe --ci-offline`); and publishes `RasPutWin-Bundle-ARM64.zip`.
+- **[`.github/workflows/release.yml`](.github/workflows/release.yml):** Builds and tests from source, packages `RasPutWin-Installer-Kit-<tag>.zip`, `RasPutWin-Bundle-ARM64.zip`, `RasPutWin-UEFI-Firmware-<tag>.zip`, PDB symbols, and `SHA256SUMS.txt` with SLSA build provenance attestations, and supports staging **Pre-releases** and one-click `promote-to-latest` GA release promotion.
+
+To build locally on a Windows 11 ARM64 (native `Hostarm64`) or x64 machine with **Visual Studio 2022 / 2026** (MSVC ARM64 C/C++ + Spectre-mitigated ARM64 libs), **Windows Driver Kit (WDK) `10.0.26100.0`**, **LLVM (`clang`/`clang++`)**, **Ninja**, and **Python 3** (`pip install mako pyyaml`):
 
 ```powershell
 # 1. Create or export local driver-signing CA certificate (Administrator PowerShell)
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\New-DriverSigningCert.ps1 -InstallLocalTrust
 
-# 2. Build all 21 ARM64 drivers, UMD, UEFI shims, and userland tools, and package RasPutWin-Bundle-ARM64.zip
-powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_all.ps1 -Analyze -SyncBundle -CreateZip
+# 2. Build all ARM64 drivers, UMD, UEFI shims, userland tools & tests, and package RasPutWin-Bundle-ARM64.zip
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_all.ps1 -BuildTests -SyncBundle -CreateZip
+
+# 3. Run offline unit, D3D11/V3D71 QPU shader, PE 0xAA64, and Authenticode verification gates
+powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\Test-RasPutWinBuild.ps1
 ```
 
 ---

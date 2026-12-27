@@ -57,7 +57,13 @@ elif [ ${MACHINE_TYPE} == 'amd64' ]; then
     MACHINE_TYPE='x86_64'
 fi
 
-export CROSS_COMPILE="${CROSS_COMPILE:-aarch64-linux-gnu-}"
+if [ -z "${CROSS_COMPILE+x}" ]; then
+    if [ "${MACHINE_TYPE}" == "aarch64" ] && ! command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+        export CROSS_COMPILE=""
+    else
+        export CROSS_COMPILE="aarch64-linux-gnu-"
+    fi
+fi
 
 #
 # Build TF-A
@@ -91,7 +97,7 @@ popd || exit
 #
 # Build EDK2 final image
 #
-GIT_COMMIT="RasPutWin-v0.4-ftpm-cppc-sb"
+GIT_COMMIT="${RASPUTWIN_FW_VERSION:-RasPutWin-v0.4-ftpm-cppc-sb}"
 
 if [ ${DEBUG} == 1 ]; then
     RELEASE_TYPE="DEBUG"

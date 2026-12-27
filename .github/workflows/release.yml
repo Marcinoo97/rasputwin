@@ -1,0 +1,253 @@
+name: Release — Build, Package & Promote
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      action:
+        description: "Release action: stage a Pre-release, promote an existing Pre-release to Latest GA, or publish directly as Latest"
+        required: true
+        type: choice
+        options:
+          - create-prerelease
+          - promote-to-latest
+          - create-release
+        default: create-prerelease
+      tag:
+        description: "Release tag (e.g. v1.0.0 or v1.0.0-rc1)"
+        required: true
+        type: string
+      release_title:
+        description: "Optional custom release title (leave blank for default 'RasPutWin <tag>')"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Path A: Build & Test from Source (runs on tag pushes and create-* dispatches)
+  # ---------------------------------------------------------------------------
+  build-and-test:
+    if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
+    uses: ./.github/workflows/ci.yml
+    with:
+      firmware_version: "RasPutWin-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}"
+      analyze: false
+    secrets: inherit
+
+  publish-release:
+    name: Package Assets, Attest Provenance & Publish GitHub Release
+    if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
+    needs: build-and-test
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout repository at target ref
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Download built RasPutWin-Bundle-ARM64
+        uses: actions/download-artifact@v4
+        with:
+          name: RasPutWin-Bundle-ARM64
+          path: dist/bundle
+
+      - name: Download built UEFI firmware
+        uses: actions/download-artifact@v4
+        with:
+          name: rasputwin-uefi-firmware-arm64
+          path: dist/firmware
+
+      - name: Download built PDB symbols
+        uses: actions/download-artifact@v4
+        with:
+          name: RasPutWin-Symbols-ARM64
+          path: dist/symbols
+
+      - name: Assemble release archives & SHA256SUMS.txt
+        id: pkg
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ACTION: ${{ inputs.action }}
+          INPUT_TITLE: ${{ inputs.release_title }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends zip jq
+
+          if [ "${GITHUB_EVENT_NAME}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            # Pre-release tags (-rc, -beta, -alpha, -preview) stage as Pre-release; clean vX.Y.Z tags publish as Latest
+            if [[ "${TAG}" =~ -(rc|alpha|beta|preview) ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          else
+            TAG="${INPUT_TAG}"
+            if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+ ]]; then
+              echo "ERROR: Tag '${TAG}' must start with vMAJOR.MINOR.PATCH (e.g. v1.0.0)" >&2
+              exit 1
+            fi
+            if [ "${INPUT_ACTION}" = "create-prerelease" ]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          mkdir -p release_out
+
+          # 1. Standalone RasPutWin-Bundle-ARM64.zip (matches INSTALL_GUIDE.md instructions verbatim)
+          cp -f dist/bundle/RasPutWin-Bundle-ARM64.zip release_out/RasPutWin-Bundle-ARM64.zip
+          cp -f dist/bundle/bundle_manifest.json       "release_out/bundle_manifest-${TAG}.json"
+
+          # 2. All-in-one End-User Installer Kit (unzip + run build_rasputwin_media.ps1 without cloning git repo)
+          KIT_DIR="RasPutWin-Installer-Kit-${TAG}"
+          mkdir -p "stage_kit/${KIT_DIR}/tools/windows" "stage_kit/${KIT_DIR}/docs"
+          cp -f tools/windows/build_rasputwin_media.ps1 "stage_kit/${KIT_DIR}/tools/windows/"
+          cp -f dist/bundle/RasPutWin-Bundle-ARM64.zip  "stage_kit/${KIT_DIR}/tools/windows/"
+          cp -f LICENSE THIRD_PARTY_NOTICES.md README.md "stage_kit/${KIT_DIR}/"
+          cp -f docs/INSTALL_GUIDE.md docs/FAQ.md docs/DUAL_BOOT_GUIDE.md "stage_kit/${KIT_DIR}/docs/"
+          (cd stage_kit && zip -rq "../release_out/${KIT_DIR}.zip" "${KIT_DIR}")
+
+          # 3. Standalone UEFI + EL3 fTPM 2.0 Firmware Archive (for in-place ESP upgrades)
+          (cd dist/firmware && zip -rq "../../release_out/RasPutWin-UEFI-Firmware-${TAG}.zip" .)
+
+          # 4. ARM64 PDB Symbol Store Archive
+          if [ -d dist/symbols ] && [ -n "$(ls -A dist/symbols 2>/dev/null)" ]; then
+            (cd dist/symbols && zip -rq "../../release_out/RasPutWin-Symbols-ARM64-${TAG}.zip" .)
+          fi
+
+          # 5. SHA256SUMS.txt
+          (cd release_out && sha256sum *.zip *.json > SHA256SUMS.txt)
+          cat release_out/SHA256SUMS.txt
+
+          TITLE="${INPUT_TITLE:-RasPutWin ${TAG} — Retail Windows 11 26H2 ARM64 for Raspberry Pi 5}"
+          {
+            echo "tag=${TAG}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "title=${TITLE}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Attest SLSA build provenance for release artifacts
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            release_out/RasPutWin-Bundle-ARM64.zip
+            release_out/RasPutWin-Installer-Kit-${{ steps.pkg.outputs.tag }}.zip
+            release_out/RasPutWin-UEFI-Firmware-${{ steps.pkg.outputs.tag }}.zip
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.pkg.outputs.tag }}
+          TITLE: ${{ steps.pkg.outputs.title }}
+          IS_PRERELEASE: ${{ steps.pkg.outputs.is_prerelease }}
+        run: |
+          set -euo pipefail
+
+          # Ensure tag exists on origin if triggered via workflow_dispatch
+          if ! git rev-parse "${TAG}" >/dev/null 2>&1; then
+            git tag "${TAG}" "${GITHUB_SHA}"
+            git push origin "${TAG}"
+          fi
+
+          cat << EOF > release_notes_header.md
+          ## Quick Start (Windows 10 / 11 PC + Raspberry Pi 5)
+
+          1. **Fastest All-in-One Download:** Extract **\`RasPutWin-Installer-Kit-${TAG}.zip\`** on any Windows 10/11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **PowerShell (Admin)**:
+             \`\`\`powershell
+             powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasputwin_media.ps1
+             \`\`\`
+             *(Or if you already cloned the repo, place **\`RasPutWin-Bundle-ARM64.zip\`** in \`tools\windows\\\` and run the same command — see the [Installation & Setup Guide](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/INSTALL_GUIDE.md).)*
+          2. **In-Place Firmware Upgrade Only:** Extract **\`RasPutWin-UEFI-Firmware-${TAG}.zip\`** onto your Raspberry Pi 5's FAT32 EFI System Partition *(suspend BitLocker first if enabled — see the [FAQ](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/docs/FAQ.md))*.
+
+          ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
+          \`\`\`text
+          $(cat release_out/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          sed -i 's/^          //' release_notes_header.md
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "Updating existing release ${TAG}..."
+            gh release upload "${TAG}" release_out/* --clobber
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              gh release edit "${TAG}" --title "${TITLE}" --prerelease
+            else
+              gh release edit "${TAG}" --title "${TITLE}" --prerelease=false --draft=false --latest
+            fi
+          else
+            CREATE_FLAGS=(--title "${TITLE}" --notes-file release_notes_header.md --generate-notes)
+            if [ "${IS_PRERELEASE}" = "true" ]; then
+              CREATE_FLAGS+=(--prerelease)
+            else
+              CREATE_FLAGS+=(--latest)
+            fi
+            gh release create "${TAG}" release_out/* "${CREATE_FLAGS[@]}"
+          fi
+
+          REL_URL="$(gh release view "${TAG}" --json url --jq .url)"
+          echo "Published release: ${REL_URL} (prerelease=${IS_PRERELEASE})"
+          echo "### Published Release: [${TAG}](${REL_URL}) (\`prerelease=${IS_PRERELEASE}\`)" >> "${GITHUB_STEP_SUMMARY}"
+
+  # ---------------------------------------------------------------------------
+  # Path B: Promote Verified Pre-Release -> Official Latest GA Release
+  # ---------------------------------------------------------------------------
+  promote-release:
+    name: Promote Pre-Release to Latest GA Release
+    if: github.event_name == 'workflow_dispatch' && inputs.action == 'promote-to-latest'
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: write
+    steps:
+      - name: Verify release assets, validate SHA256SUMS, and promote to Latest
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag }}
+          CUSTOM_TITLE: ${{ inputs.release_title }}
+        run: |
+          set -euo pipefail
+          echo "=== Verifying release '${TAG}' before promoting to Latest GA ==="
+          gh release view "${TAG}" --json tagName,isDraft,isPrerelease,assets
+
+          mkdir -p verify_rel
+          gh release download "${TAG}" --dir verify_rel
+
+          for req in \
+            "verify_rel/RasPutWin-Bundle-ARM64.zip" \
+            "verify_rel/RasPutWin-Installer-Kit-${TAG}.zip" \
+            "verify_rel/RasPutWin-UEFI-Firmware-${TAG}.zip" \
+            "verify_rel/SHA256SUMS.txt"; do
+            if [ ! -s "${req}" ]; then
+              echo "FATAL: Required release asset missing or empty: ${req}" >&2
+              exit 1
+            fi
+          done
+
+          echo "=== Verifying cryptographic SHA-256 integrity of all release assets ==="
+          (cd verify_rel && sha256sum -c SHA256SUMS.txt)
+
+          EDIT_ARGS=(--draft=false --prerelease=false --latest)
+          if [ -n "${CUSTOM_TITLE}" ]; then
+            EDIT_ARGS+=(--title "${CUSTOM_TITLE}")
+          fi
+
+          gh release edit "${TAG}" "${EDIT_ARGS[@]}"
+          REL_URL="$(gh release view "${TAG}" --json url --jq .url)"
+          echo "Successfully promoted ${TAG} -> Latest GA Release (${REL_URL})"
+          {
+            echo "### Promoted Release to Latest GA: [${TAG}](${REL_URL})"
+            echo ""
+            echo "All release archives passed \`SHA256SUMS.txt\` verification prior to promotion."
+          } >> "${GITHUB_STEP_SUMMARY}"

@@ -35,16 +35,17 @@ $cert = Get-ChildItem Cert:\LocalMachine\My |
     Select-Object -First 1
 if (-not $cert) { throw "RasPutWin Kernel Driver Signing CA not found in LocalMachine\My" }
 
-$msvcRoot = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" |
-    Sort-Object Name -Descending | Select-Object -First 1).FullName
-$clExe    = "$msvcRoot\bin\Hostx64\arm64\cl.exe"
-$linkExe  = "$msvcRoot\bin\Hostx64\arm64\link.exe"
-$dumpbin  = "$msvcRoot\bin\Hostx64\arm64\dumpbin.exe"
-$kitInc   = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
-$kitLib   = "C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0"
-$fxcExe   = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
-$signTool = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
-$symStore = "C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\symstore.exe"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain -RequireWdk
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$dumpbin  = $tc.DumpBin
+$kitInc   = $tc.KitInc
+$kitLib   = $tc.KitLib
+$fxcExe   = $tc.FxcExe
+$signTool = $tc.SignTool
+$symStore = $tc.SymStore
 
 # =============================================================================
 # 0. Compile built-in GPU Blit / Clear HLSL shaders via WDK fxc.exe

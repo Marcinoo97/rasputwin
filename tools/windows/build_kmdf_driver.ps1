@@ -29,38 +29,20 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } | Select-Object -First 1
 if (-not $cert) { throw "RasPutWin Kernel Driver Signing CA not found in LocalMachine\My (run tools\windows\New-DriverSigningCert.ps1 first)" }
 
-$vsRoots = @(
-    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
-)
-$msvcRoot = $null
-foreach ($r in $vsRoots) {
-    if (Test-Path $r) {
-        $cand = Get-ChildItem $r | Sort-Object Name -Descending | Select-Object -First 1
-        if ($cand) { $msvcRoot = $cand.FullName; break }
-    }
-}
-if (-not $msvcRoot) { throw "Visual Studio 2022 MSVC ARM64 toolchain not found." }
-
-$hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "Hostarm64" } else { "Hostx64" }
-$clExe    = "$msvcRoot\bin\$hostArch\arm64\cl.exe"
-$linkExe  = "$msvcRoot\bin\$hostArch\arm64\link.exe"
-$kitBase  = "C:\Program Files (x86)\Windows Kits\10"
-$kitVer   = (Get-ChildItem "$kitBase\Include" | Where-Object { $_.Name -match '^10\.' -and (Test-Path "$($_.FullName)\km\ntddk.h") } | Sort-Object Name -Descending | Select-Object -First 1).Name
-if (-not $kitVer) { throw "WDK 10 Include\10.0.*\km\ntddk.h not found under $kitBase" }
-$kitInc   = "$kitBase\Include\$kitVer"
-$kitLib   = "$kitBase\Lib\$kitVer"
-$wdfInc   = "$kitBase\Include\wdf\kmdf\1.33"
-$wdfLib   = "$kitBase\Lib\wdf\kmdf\arm64\1.33"
-$inf2Cat  = "$kitBase\bin\$kitVer\x86\Inf2Cat.exe"
-$infVerif = "$kitBase\Tools\$kitVer\x64\infverif.exe"
-if (-not (Test-Path $infVerif)) { $infVerif = "$kitBase\Tools\$kitVer\arm64\infverif.exe" }
-$signTool = "$kitBase\bin\$kitVer\x64\signtool.exe"
-if (-not (Test-Path $signTool)) { $signTool = "$kitBase\bin\$kitVer\arm64\signtool.exe" }
-$symStore = "$kitBase\Debuggers\x64\symstore.exe"
-$espDll   = Get-ChildItem "$msvcRoot\bin\$hostArch\arm64" -Filter "*EspXEngine.dll" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty FullName
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$kitInc   = $tc.KitInc
+$kitLib   = $tc.KitLib
+$wdfInc   = $tc.WdfInc
+$wdfLib   = $tc.WdfLib
+$inf2Cat  = $tc.Inf2Cat
+$infVerif = $tc.InfVerif
+$signTool = $tc.SignTool
+$symStore = $tc.SymStore
+$espDll   = $tc.EspDll
 
 $cFiles = Get-ChildItem -Path $SrcDir -File | Where-Object { $_.Extension -in @(".c", ".cpp") } | Select-Object -ExpandProperty FullName
 if (-not $cFiles) { throw "No .c/.cpp files found in $SrcDir" }

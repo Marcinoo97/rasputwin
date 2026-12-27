@@ -14,13 +14,15 @@ if (-not $DepsRoot) {
     }
 }
 
-$clang     = "C:\Program Files\LLVM\bin\clang.exe"
-$clangxx   = "C:\Program Files\LLVM\bin\clang++.exe"
-$ninja     = (Get-Command ninja.exe).Source
-$python    = (Get-Command python.exe).Source
-$msvcRoot  = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" | Sort-Object Name -Descending | Select-Object -First 1).FullName
-$libExe    = "$msvcRoot\bin\Hostx64\arm64\lib.exe"
-$kitInc    = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc        = Resolve-RasPutWinToolchain -RequireClang -RequireNinja
+$clang     = $tc.ClangExe
+$clangxx   = $tc.ClangxxExe
+$ninja     = $tc.NinjaExe
+$python    = $tc.PythonExe
+$msvcRoot  = $tc.MsvcRoot
+$libExe    = $tc.LibExe
+$kitInc    = $tc.KitInc
 
 $outDir    = Join-Path $DepsRoot "out_arm64"
 $dxbcSrc   = Join-Path $DepsRoot "dxbc-spirv"

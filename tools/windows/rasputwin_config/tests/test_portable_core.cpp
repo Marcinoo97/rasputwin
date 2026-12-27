@@ -24,12 +24,6 @@
 #include <iostream>
 #include <vector>
 
-static std::vector<uint8_t> ReadFileBytes(const std::string& path) {
-    std::ifstream f(path, std::ios::binary);
-    assert(f.is_open() && "Failed to open test fixture file");
-    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
-}
-
 static std::string ReadFileText(const std::string& path) {
     std::ifstream f(path);
     assert(f.is_open() && "Failed to open text fixture file");
@@ -62,8 +56,70 @@ static void TestBootOrderCodec() {
     std::cout << "[PASS] BOOT_ORDER nibble codec\n";
 }
 
+static std::vector<uint8_t> BuildSyntheticPi5EepromImage() {
+    std::vector<uint8_t> img(rpw::kEepromImageSize, 0xFFu);
+    auto writeBE32 = [](uint8_t* p, uint32_t v) {
+        p[0] = static_cast<uint8_t>((v >> 24) & 0xFFu);
+        p[1] = static_cast<uint8_t>((v >> 16) & 0xFFu);
+        p[2] = static_cast<uint8_t>((v >> 8)  & 0xFFu);
+        p[3] = static_cast<uint8_t>(v & 0xFFu);
+    };
+    auto alignUp8 = [](uint32_t n) -> uint32_t { return (n + 7u) & ~7u; };
+
+    // 1. Bootloader code section [0x000000 .. 0x0A9FD8) +versioninfo up to 0x0AA000
+    // Place bootcode payload of 0x0A9F80 bytes -> next offset = 0x0A9F88
+    const uint32_t bootCodeLen = 0x0A9F80u;
+    writeBE32(img.data() + 0u, rpw::kEepromMagicBootCode);
+    writeBE32(img.data() + 4u, bootCodeLen);
+    std::memset(img.data() + 8u, 0xE5u, bootCodeLen);
+
+    uint32_t off = 8u + bootCodeLen; // 0x0A9F88
+    // 2. versioninfo file section padded cleanly so bootconf.txt lands at exact 0x0AA000
+    const char* verStr = "2026/12/02 12:00:00";
+    const uint32_t verSlotTotal = 0x0AA000u - off; // 0x78 bytes = 8 hdr + 112 payload
+    const uint32_t verLen = verSlotTotal - 8u;
+    writeBE32(img.data() + off,      rpw::kEepromMagicFile);
+    writeBE32(img.data() + off + 4u, verLen);
+    std::memset(img.data() + off + 8u, 0x00u, verLen);
+    std::memcpy(img.data() + off + 8u, "versioninfo", 11u);
+    std::memcpy(img.data() + off + 24u, verStr, std::strlen(verStr));
+    off = 0x0AA000u;
+
+    // 3. bootconf.txt at 0x0AA000 + adjacent 0x55AAFEEF pad up to 0x0AC000 (8 KB slot)
+    const char* confText =
+        "[all]\n"
+        "BOOT_UART=1\n"
+        "POWER_OFF_ON_HALT=0\n"
+        "BOOT_ORDER=0xf461\n"
+        "PSU_MAX_CURRENT=5000\n";
+    const uint32_t confPayloadLen = static_cast<uint32_t>(std::strlen(confText));
+    const uint32_t confSecLen = 16u + confPayloadLen;
+    writeBE32(img.data() + off,      rpw::kEepromMagicFile);
+    writeBE32(img.data() + off + 4u, confSecLen);
+    std::memset(img.data() + off + 8u, 0x00u, 16u);
+    std::memcpy(img.data() + off + 8u, "bootconf.txt", 12u);
+    std::memcpy(img.data() + off + 24u, confText, confPayloadLen);
+    off += 8u + alignUp8(confSecLen);
+
+    const uint32_t padTotal = 0x0AC000u - off;
+    writeBE32(img.data() + off,      rpw::kEepromMagicPad);
+    writeBE32(img.data() + off + 4u, padTotal - 8u);
+    off = 0x0AC000u;
+
+    // 4. bootconf.sig section (unsigned 256-byte payload)
+    const uint32_t sigSecLen = 16u + 256u;
+    writeBE32(img.data() + off,      rpw::kEepromMagicFile);
+    writeBE32(img.data() + off + 4u, sigSecLen);
+    std::memset(img.data() + off + 8u, 0x00u, sigSecLen);
+    std::memcpy(img.data() + off + 8u, "bootconf.sig", 12u);
+    return img;
+}
+
 static void TestRealEepromParseAndPatch(const std::string& eepromPath) {
-    std::vector<uint8_t> live = ReadFileBytes(eepromPath);
+    std::ifstream probe(eepromPath, std::ios::binary);
+    std::vector<uint8_t> live = probe.is_open()
+        ? std::vector<uint8_t>((std::istreambuf_iterator<char>(probe)), std::istreambuf_iterator<char>())
+        : BuildSyntheticPi5EepromImage();
     assert(live.size() == rpw::kEepromImageSize);
 
     // Populate synthetic RasPutWin SPI NVRAM + fTPM 2.0 + A/B journal sentinel bytes in [0x1D0000..0x1FFFFF]

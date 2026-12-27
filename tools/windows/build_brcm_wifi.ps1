@@ -4,7 +4,9 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-$kitRoot = "C:\Program Files (x86)\Windows Kits\10"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc      = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre
+$kitRoot = $tc.KitBase
 $netIncFile = Get-ChildItem "$kitRoot\Include" -Filter "netadaptercx.h" -Recurse |
     Sort-Object { if ($_.FullName -match '\\2\.1\\') { 0 } else { 1 } }, FullName |
     Select-Object -First 1

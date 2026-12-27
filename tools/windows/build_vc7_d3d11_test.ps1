@@ -13,14 +13,15 @@ if (-not $DepsRoot) {
     else { $DepsRoot = Join-Path (Split-Path $RepoRoot -Parent) "RasPutWin_deps" }
 }
 
-$msvcRoot = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" |
-    Sort-Object Name -Descending | Select-Object -First 1).FullName
-$clExe    = "$msvcRoot\bin\Hostx64\arm64\cl.exe"
-$linkExe  = "$msvcRoot\bin\Hostx64\arm64\link.exe"
-$dumpbin  = "$msvcRoot\bin\Hostx64\arm64\dumpbin.exe"
-$kitInc   = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
-$kitLib   = "C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0"
-$fxcExe   = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain -RequireWdk
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$dumpbin  = $tc.DumpBin
+$kitInc   = $tc.KitInc
+$kitLib   = $tc.KitLib
+$fxcExe   = $tc.FxcExe
 
 $outDir   = Join-Path $RepoRoot "tools\windows\out\arm64"
 $vc7Lib   = Join-Path $RepoRoot "umd\vc7v3d\out\arm64\vc7v3d.lib"

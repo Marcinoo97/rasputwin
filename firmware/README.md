@@ -22,29 +22,16 @@ Inside `firmware/out/RPI_EFI.fd`:
 - The **EL2 Non-Secure UEFI payload (`BL33` EDK2 @ `0x44000`)** is a separate standalone executable licensed under **`BSD-2-Clause-Patent`**.
 - **Zero** `wolfCrypt` or GPL code is linked into any Windows kernel-mode or user-mode driver (`drivers/*`, `umd/*`) or utility (`tools/*`).
 
-## Reproducible Cross-Build (Linux `aarch64-linux-gnu-gcc`)
+## Reproducible Native ARM64 Build (`ubuntu-24.04-arm` CI or Local Linux)
 
-1. **Prerequisites (Ubuntu 22.04/24.04 or Debian Bookworm):**
-   ```bash
-   sudo apt-get install -y build-essential gcc-aarch64-linux-gnu acpica-tools \
-       uuid-dev python3 python3-distutils git nasm device-tree-compiler
-   ```
-2. **Build `libftpm_el3.a` and `bl31.bin` completely offline from `firmware/third_party/`:**
-   ```bash
-   ./firmware/ftpm-el3/build_ftpm_el3.sh
-   make -C firmware/third_party/arm-trusted-firmware \
-       CROSS_COMPILE=aarch64-linux-gnu- \
-       PLAT=rpi5 PRELOADED_BL33_BASE=0x44000 RPI3_PRELOADED_DTB_BASE=0x1F0000 \
-       SUPPORT_VFP=1 SMC_PCI_SUPPORT=1 \
-       FTPM_EL3_LIB="$(pwd)/firmware/ftpm-el3/libftpm_el3.a" DEBUG=0 all
-   ```
-3. **Full `RPI_EFI.fd` Build (with pinned `edk2` + `edk2-platforms` + `edk2-non-osi` from `firmware/uefi-src/UPSTREAM_COMMITS.env`):**
-   ```bash
-   source firmware/uefi-src/UPSTREAM_COMMITS.env
-   mkdir -p /tmp/rpi5-uefi && cd /tmp/rpi5-uefi
-   git clone "$EDK2_REPO" edk2 && git -C edk2 checkout "$EDK2_COMMIT" && git -C edk2 submodule update --init
-   git clone "$EDK2_PLATFORMS_REPO" edk2-platforms && git -C edk2-platforms checkout "$EDK2_PLATFORMS_COMMIT"
-   git clone "$EDK2_NON_OSI_REPO" edk2-non-osi && git -C edk2-non-osi checkout "$EDK2_NON_OSI_COMMIT"
-   cp -a /path/to/RasPutWin/firmware/uefi-src/* .
-   ./build.sh --model 5
-   ```
+Official `RPI_EFI.fd` images are built and verified automatically on native ARM64 Linux (`ubuntu-24.04-arm`) in GitHub Actions via [`build_firmware_ci.sh`](build_firmware_ci.sh) (see [`.github/workflows/ci.yml`](../.github/workflows/ci.yml)):
+
+```bash
+sudo apt-get update && sudo apt-get install -y \
+    build-essential acpica-tools uuid-dev python3 git nasm device-tree-compiler rsync
+
+# Builds libftpm_el3.a + TF-A BL31 + pinned EDK2 RPi5 -> firmware/out/RPI_EFI.fd and verifies invariants
+./firmware/build_firmware_ci.sh
+```
+
+*(When cross-compiling on an `x86_64` Linux host instead of native `aarch64`, also install `gcc-aarch64-linux-gnu`; both `ftpm-el3/build_ftpm_el3.sh` and `uefi-src/build.sh` auto-detect native `aarch64` vs `aarch64-linux-gnu-`.)*

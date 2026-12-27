@@ -2166,6 +2166,205 @@ fail_adapter:
     return 1;
 }
 
+static HRESULT APIENTRY MockCiQueryAdapterInfoCb(
+    HANDLE hAdapter,
+    CONST D3DDDICB_QUERYADAPTERINFO *pData)
+{
+    (void)hAdapter;
+    if (!pData || !pData->pPrivateDriverData ||
+        pData->PrivateDriverDataSize < VC7_UMD_ADAPTER_INFO_V1_SIZE) {
+        return E_INVALIDARG;
+    }
+    VC7_UMD_ADAPTER_INFO info;
+    memset(&info, 0, sizeof(info));
+    info.Magic             = VC7_UMD_INFO_MAGIC;
+    info.Version           = VC7_UMD_INFO_VERSION_1;
+    info.WddmMode          = 1;
+    info.HvsVersion        = 0x53;
+    info.V3dHubIdent3      = 0x00000700u;
+    info.V3dCore0Ident0    = 0x07443356u;
+    info.V3dCore0Ident1    = 0x81001441u;
+    info.V3dClockHz        = 960000000u;
+    info.CleReadaheadBytes = 1024u;
+    info.MaxTextureDim     = 4096u;
+    info.LocalVramBytes    = 256ULL * 1024ULL * 1024ULL;
+    info.UserGpuVaLimit    = VC7_USER_GPU_VA_LIMIT;
+    info.AbiMinorVersion   = 2u;
+    info.FeatureFlags      = VC7_FEAT_V3D_71_TBDR | VC7_FEAT_V3D_71_CSD | VC7_FEAT_V3D_71_TFU | VC7_FEAT_ABI_V2_SEAMS;
+    info.ActiveNodeCount   = 1u;
+    info.DcacheLineBytes   = 64u;
+    info.DriverBuildNumber = 0x00030802u;
+    info.SysApertureBytes  = 3072ULL * 1024ULL * 1024ULL;
+    SIZE_T copySz = (pData->PrivateDriverDataSize < sizeof(info))
+        ? pData->PrivateDriverDataSize : sizeof(info);
+    memcpy(pData->pPrivateDriverData, &info, copySz);
+    return S_OK;
+}
+
+static int RunCiOfflineSmoke(LPCWSTR DllPath)
+{
+    printf("=== RasPutWin Native ARM64 CI Offline D3D11 UMD & V3D 7.1 Shader Gate ===\n");
+
+    if (!VerifyDllSignature(DllPath)) {
+        printf("FAIL: vc7umd11.dll Authenticode verification failed!\n");
+        return 1;
+    }
+
+    PROCESS_MITIGATION_DYNAMIC_CODE_POLICY acg;
+    memset(&acg, 0, sizeof(acg));
+    acg.ProhibitDynamicCode = 1;
+    BOOL acgOk = SetProcessMitigationPolicy(ProcessDynamicCodePolicy, &acg, sizeof(acg));
+    printf("[CI-1/4] ACG ProhibitDynamicCode=1: %s\n", acgOk ? "ENABLED" : "WARN");
+
+    HMODULE hUmd = LoadLibraryW(DllPath);
+    if (!hUmd) {
+        printf("FAIL: LoadLibraryW(%ls) failed (err=%lu)\n", DllPath, GetLastError());
+        return 1;
+    }
+    PFND3D10DDI_OPENADAPTER pfnOpenAdapter10_2 =
+        (PFND3D10DDI_OPENADAPTER)GetProcAddress(hUmd, "OpenAdapter10_2");
+    if (!pfnOpenAdapter10_2) {
+        printf("FAIL: GetProcAddress(OpenAdapter10_2) returned NULL!\n");
+        FreeLibrary(hUmd);
+        return 1;
+    }
+
+    D3DDDI_ADAPTERCALLBACKS adapterCbs;
+    memset(&adapterCbs, 0, sizeof(adapterCbs));
+    adapterCbs.pfnQueryAdapterInfoCb = MockCiQueryAdapterInfoCb;
+
+    D3D10_2DDI_ADAPTERFUNCS adapterFuncs;
+    memset(&adapterFuncs, 0, sizeof(adapterFuncs));
+
+    D3D10DDIARG_OPENADAPTER openArgs;
+    memset(&openArgs, 0, sizeof(openArgs));
+    openArgs.hRTAdapter.handle = (VOID *)(ULONG_PTR)0x7106u;
+    openArgs.Interface         = D3DWDDM2_2_DDI_INTERFACE_VERSION;
+    openArgs.Version           = D3DWDDM2_2_DDI_BUILD_VERSION;
+    openArgs.pAdapterCallbacks = &adapterCbs;
+    openArgs.pAdapterFuncs_2   = &adapterFuncs;
+
+    HRESULT hr = pfnOpenAdapter10_2(&openArgs);
+    if (FAILED(hr) || !openArgs.hAdapter.pDrvPrivate) {
+        printf("FAIL: OpenAdapter10_2 failed in CI offline mode (hr=0x%08lX)\n", (unsigned long)hr);
+        FreeLibrary(hUmd);
+        return 1;
+    }
+
+    UINT32 verCount = 0;
+    UINT64 versions[8] = { 0 };
+    if (FAILED(adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, NULL)) ||
+        verCount != 4 ||
+        FAILED(adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, versions)) ||
+        versions[0] != D3DWDDM2_2_DDI_SUPPORTED) {
+        printf("FAIL: GetSupportedVersions mismatch in CI offline mode!\n");
+        adapterFuncs.pfnCloseAdapter(openArgs.hAdapter);
+        FreeLibrary(hUmd);
+        return 1;
+    }
+
+    D3D11DDI_3DPIPELINESUPPORT_CAPS pipeCaps = { 0 };
+    D3D10_2DDIARG_GETCAPS gc = { D3D11DDICAPS_3DPIPELINESUPPORT, NULL, &pipeCaps, sizeof(pipeCaps) };
+    UINT expectedPipe =
+        D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_1) |
+        D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
+        D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3) |
+        D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
+        D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
+    if (FAILED(adapterFuncs.pfnGetCaps(openArgs.hAdapter, &gc)) || pipeCaps.Caps != expectedPipe) {
+        printf("FAIL: FL 10_1 pipeline caps mismatch in CI offline mode!\n");
+        adapterFuncs.pfnCloseAdapter(openArgs.hAdapter);
+        FreeLibrary(hUmd);
+        return 1;
+    }
+    adapterFuncs.pfnCloseAdapter(openArgs.hAdapter);
+    FreeLibrary(hUmd);
+    printf("[CI-2/4] vc7umd11.dll LoadLibrary + OpenAdapter10_2 + WDDM 2.2 / FL 10_1 Caps PASS\n");
+
+    VC7_UMD_ADAPTER_INFO synthInfo;
+    D3DDDICB_QUERYADAPTERINFO qai = { &synthInfo, sizeof(synthInfo) };
+    MockCiQueryAdapterInfoCb(NULL, &qai);
+    if (!RunShaderCacheRoundtripTest(&synthInfo)) {
+        return 1;
+    }
+
+    /* Compile full FL 10_1 shader suite (MSAA ld2dms, 8-MRT, Texture3D, Cube, DispatchThreadID, BC1..BC3) */
+    PVC7_V3D_COMPILER comp = NULL;
+    if (!Vc7V3dCompilerCreate(&synthInfo, &comp) || !comp) {
+        printf("FAIL: Vc7V3dCompilerCreate failed!\n");
+        return 1;
+    }
+    BOOL allShadersOk = TRUE;
+    char errBuf[256] = { 0 };
+    VC7_FS_COMPILE_KEY fsKey;
+    memset(&fsKey, 0, sizeof(fsKey));
+    fsKey.CbufMask     = 1;
+    fsKey.SamplerIs32b = 0xFFFFFFFFu;
+
+    const struct {
+        const char  *Name;
+        const UINT8 *Vs; UINT32 VsLen;
+        const UINT8 *Ps; UINT32 PsLen;
+        UINT32       RtMask;
+        BOOL         Msaa;
+    } gfxCases[] = {
+        { "FullColor", g_VsFullColorDxbc, (UINT32)sizeof(g_VsFullColorDxbc), g_PsFullColorDxbc, (UINT32)sizeof(g_PsFullColorDxbc), 0x01u, FALSE },
+        { "FullCube",  g_VsFullCubeDxbc,  (UINT32)sizeof(g_VsFullCubeDxbc),  g_PsFullCubeDxbc,  (UINT32)sizeof(g_PsFullCubeDxbc),  0x01u, FALSE },
+        { "Msaa4x",    g_VsFullTexDxbc,   (UINT32)sizeof(g_VsFullTexDxbc),   g_PsMsaaLoadDxbc,  (UINT32)sizeof(g_PsMsaaLoadDxbc),  0x01u, FALSE },
+        { "Mrt8",      g_VsFullTexDxbc,   (UINT32)sizeof(g_VsFullTexDxbc),   g_PsMrt8Dxbc,      (UINT32)sizeof(g_PsMrt8Dxbc),      0xFFu, FALSE },
+        { "Tex3D",     g_VsFullTexDxbc,   (UINT32)sizeof(g_VsFullTexDxbc),   g_PsTex3dDxbc,     (UINT32)sizeof(g_PsTex3dDxbc),     0x01u, FALSE },
+    };
+
+    for (size_t i = 0; i < sizeof(gfxCases) / sizeof(gfxCases[0]); ++i) {
+        VC7_FS_COMPILE_KEY k = fsKey;
+        k.CbufMask = (uint8_t)gfxCases[i].RtMask;
+        k.Msaa     = gfxCases[i].Msaa ? true : false;
+        VC7_COMPILED_GRAPHICS cg;
+        memset(&cg, 0, sizeof(cg));
+        if (!Vc7V3dCompileGraphicsDxbc(comp, gfxCases[i].Vs, gfxCases[i].VsLen,
+                                       gfxCases[i].Ps, gfxCases[i].PsLen,
+                                       &k, &cg, errBuf, sizeof(errBuf)) ||
+            cg.Vs.CodeBytes == 0 || cg.Fs.CodeBytes == 0) {
+            printf("FAIL: V3D 7.1 compile failed for %s: %s\n", gfxCases[i].Name, errBuf);
+            allShadersOk = FALSE;
+        } else {
+            printf("  [QPU OK] %-10s VS=%u B, FS=%u B\n", gfxCases[i].Name, cg.Vs.CodeBytes, cg.Fs.CodeBytes);
+        }
+        Vc7V3dFreeGraphics(&cg);
+    }
+
+    VC7_COMPILED_COMPUTE cc;
+    memset(&cc, 0, sizeof(cc));
+    if (!Vc7V3dCompileComputeDxbc(comp, g_CsDispatchTidDxbc, (UINT32)sizeof(g_CsDispatchTidDxbc),
+                                  &cc, errBuf, sizeof(errBuf)) || cc.Cs.CodeBytes == 0) {
+        printf("FAIL: SV_DispatchThreadID CS compile failed: %s\n", errBuf);
+        allShadersOk = FALSE;
+    } else {
+        printf("  [QPU OK] DispatchTid CS=%u B\n", cc.Cs.CodeBytes);
+    }
+    Vc7V3dFreeCompute(&cc);
+
+    for (UINT32 bcMode = 1; bcMode <= 3; ++bcMode) {
+        VC7_COMPILED_COMPUTE bc;
+        memset(&bc, 0, sizeof(bc));
+        if (!Vc7V3dCompileBuiltInBcDecodeCs(comp, (VC7_BC_FORMAT)bcMode, &bc, errBuf, sizeof(errBuf)) || bc.Cs.CodeBytes == 0) {
+            printf("FAIL: BC%u CSD shader compile failed: %s\n", bcMode, errBuf);
+            allShadersOk = FALSE;
+        } else {
+            printf("  [QPU OK] BC%u-CSD    CS=%u B\n", bcMode, bc.Cs.CodeBytes);
+        }
+        Vc7V3dFreeCompute(&bc);
+    }
+
+    Vc7V3dCompilerDestroy(comp);
+    if (!allShadersOk) {
+        return 1;
+    }
+    printf("[CI-4/4] All FL 10_1 Graphics + Compute + BC1..BC3 V3D 7.1.6 QPU Shaders PASS\n");
+    printf("CI_OFFLINE_SMOKE: PASS\n");
+    return 0;
+}
+
 extern int RunFullD3d11Mode(int argc, wchar_t **argv);
 
 int wmain(int argc, wchar_t **argv)
@@ -2173,13 +2372,16 @@ int wmain(int argc, wchar_t **argv)
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
 
-    LPCWSTR dllPath = L"C:\\RasPutWinTest\\vc7umd11.dll";
-    BOOL runSmoke = FALSE;
-    BOOL runFull  = FALSE;
+    LPCWSTR dllPath    = L"C:\\RasPutWinTest\\vc7umd11.dll";
+    BOOL runSmoke      = FALSE;
+    BOOL runCiOffline  = FALSE;
+    BOOL runFull       = FALSE;
 
     for (int i = 1; i < argc; ++i) {
         if (_wcsicmp(argv[i], L"--ddi-smoke") == 0) {
             runSmoke = TRUE;
+        } else if (_wcsicmp(argv[i], L"--ci-offline") == 0) {
+            runCiOffline = TRUE;
         } else if (_wcsicmp(argv[i], L"--full") == 0 ||
                    _wcsicmp(argv[i], L"--shared-child") == 0 ||
                    _wcsicmp(argv[i], L"--cache-child") == 0 ||
@@ -2191,12 +2393,16 @@ int wmain(int argc, wchar_t **argv)
         }
     }
 
+    if (runCiOffline) {
+        return RunCiOfflineSmoke(dllPath);
+    }
+
     if (runFull) {
         return RunFullD3d11Mode(argc, argv);
     }
 
     if (!runSmoke) {
-        printf("Usage: vc7_d3d11_test.exe [--ddi-smoke [--dll <path>]] | [--full] | [--multi-proc-stress <N>]\n");
+        printf("Usage: vc7_d3d11_test.exe [--ci-offline --dll <path>] | [--ddi-smoke [--dll <path>]] | [--full] | [--multi-proc-stress <N>]\n");
         return 2;
     }
 

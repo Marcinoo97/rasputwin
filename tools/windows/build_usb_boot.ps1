@@ -7,10 +7,12 @@ if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 }
 
-$msvcRoot = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" | Sort-Object Name -Descending | Select-Object -First 1).FullName
-$clExe    = "$msvcRoot\bin\Hostx64\arm64\cl.exe"
-$linkExe  = "$msvcRoot\bin\Hostx64\arm64\link.exe"
-$signTool = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\signtool.exe"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$signTool = $tc.SignTool
 
 $src    = Join-Path $RepoRoot "tools\windows\rasputwin_usb_boot.c"
 $outDir = Join-Path $RepoRoot "tools\windows\out\arm64"

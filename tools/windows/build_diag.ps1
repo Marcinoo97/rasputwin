@@ -16,31 +16,15 @@ if (-not $RepoRoot) {
     $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
 }
 
-$vsRoots = @(
-    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
-)
-$msvcRoot = $null
-foreach ($r in $vsRoots) {
-    if (Test-Path $r) {
-        $cand = Get-ChildItem $r | Sort-Object Name -Descending | Select-Object -First 1
-        if ($cand) { $msvcRoot = $cand.FullName; break }
-    }
-}
-if (-not $msvcRoot) { throw "Visual Studio 2022 MSVC ARM64 toolchain not found." }
-
-$hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "Hostarm64" } else { "Hostx64" }
-$clExe    = "$msvcRoot\bin\$hostArch\arm64\cl.exe"
-$linkExe  = "$msvcRoot\bin\$hostArch\arm64\link.exe"
-$dumpBin  = "$msvcRoot\bin\$hostArch\arm64\dumpbin.exe"
-$kitBase  = "C:\Program Files (x86)\Windows Kits\10"
-$kitVer   = (Get-ChildItem "$kitBase\Include" | Where-Object { $_.Name -match '^10\.' } | Sort-Object Name -Descending | Select-Object -First 1).Name
-$kitInc   = "$kitBase\Include\$kitVer"
-$kitLib   = "$kitBase\Lib\$kitVer"
-$signTool = "$kitBase\bin\$kitVer\x64\signtool.exe"
-if (-not (Test-Path $signTool)) { $signTool = "$kitBase\bin\$kitVer\arm64\signtool.exe" }
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$dumpBin  = $tc.DumpBin
+$kitInc   = $tc.KitInc
+$kitLib   = $tc.KitLib
+$signTool = $tc.SignTool
 
 $outDir = Join-Path $RepoRoot "tools\windows\out\arm64"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
@@ -69,6 +53,13 @@ $targets = @(
         Src  = Join-Path $RepoRoot "tools\windows\test_ftpm_windows_ops.c"
         Libs = @("kernel32.lib", "advapi32.lib", "bcrypt.lib", "ncrypt.lib", "tbs.lib")
         Sign = $false
+    },
+    @{
+        Name       = "test_rasputwin_hil"
+        Src        = Join-Path $RepoRoot "tools\windows\test_rasputwin_hil.c"
+        Libs       = @("kernel32.lib", "advapi32.lib", "cfgmgr32.lib", "setupapi.lib", "windowsapp.lib")
+        Cpp20WinRt = $true
+        Sign       = $false
     }
 )
 
@@ -78,22 +69,39 @@ $cert = Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
 
 foreach ($t in $targets) {
     if (-not (Test-Path $t.Src)) { continue }
+    if ($t.Cpp20WinRt -and -not (Test-Path "$kitInc\cppwinrt\winrt\Windows.Foundation.h")) {
+        Write-Warning "Skipping $($t.Name).exe (C++/WinRT headers not found at $kitInc\cppwinrt)"
+        continue
+    }
     $obj = Join-Path $outDir "$($t.Name).obj"
     $pdb = Join-Path $outDir "$($t.Name).pdb"
     $exe = Join-Path $outDir "$($t.Name).exe"
 
     Write-Host "=== Compiling $($t.Name).exe (ARM64 /O2 /MT /W4 /WX) ===" -ForegroundColor Cyan
-    & $clExe /nologo /c /TC /Zi /O2 /MT /W4 /WX /wd4201 /wd4996 /utf-8 `
-        /D_ARM64_ /DARM64 /D_WIN64 /D_CRT_SECURE_NO_WARNINGS `
-        /external:anglebrackets /external:W0 `
-        "/I$(Join-Path $RepoRoot 'drivers\include')" `
-        "/I$(Join-Path $RepoRoot 'drivers\vc7km')" `
-        "/I$(Join-Path $RepoRoot 'drivers\vc7aud')" `
-        "/external:I$msvcRoot\include" `
-        "/external:I$kitInc\um" `
-        "/external:I$kitInc\shared" `
-        "/external:I$kitInc\ucrt" `
-        "/Fo$obj" "/Fd$pdb" $t.Src
+    if ($t.Cpp20WinRt) {
+        & $clExe /nologo /c /TP /std:c++20 /EHsc /bigobj /Zi /O2 /MT /W4 /WX /wd4201 /wd4996 /utf-8 `
+            /D_ARM64_ /DARM64 /D_WIN64 /D_UNICODE /DUNICODE /D_CRT_SECURE_NO_WARNINGS `
+            /external:anglebrackets /external:W0 `
+            "/I$(Join-Path $RepoRoot 'drivers\include')" `
+            "/external:I$msvcRoot\include" `
+            "/external:I$kitInc\cppwinrt" `
+            "/external:I$kitInc\um" `
+            "/external:I$kitInc\shared" `
+            "/external:I$kitInc\ucrt" `
+            "/Fo$obj" "/Fd$pdb" $t.Src
+    } else {
+        & $clExe /nologo /c /TC /Zi /O2 /MT /W4 /WX /wd4201 /wd4996 /utf-8 `
+            /D_ARM64_ /DARM64 /D_WIN64 /D_CRT_SECURE_NO_WARNINGS `
+            /external:anglebrackets /external:W0 `
+            "/I$(Join-Path $RepoRoot 'drivers\include')" `
+            "/I$(Join-Path $RepoRoot 'drivers\vc7km')" `
+            "/I$(Join-Path $RepoRoot 'drivers\vc7aud')" `
+            "/external:I$msvcRoot\include" `
+            "/external:I$kitInc\um" `
+            "/external:I$kitInc\shared" `
+            "/external:I$kitInc\ucrt" `
+            "/Fo$obj" "/Fd$pdb" $t.Src
+    }
     if ($LASTEXITCODE -ne 0) { throw "cl.exe failed on $($t.Name) ($LASTEXITCODE)" }
 
     $linkArgs = @(

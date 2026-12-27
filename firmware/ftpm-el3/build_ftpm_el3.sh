@@ -5,8 +5,19 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="${ROOT:-${SCRIPT_DIR}}"
 TPM_ROOT="${TPM_ROOT:-${SCRIPT_DIR}/../third_party/ms-tpm-20-ref/TPMCmd}"
 WOLF_ROOT="${WOLF_ROOT:-${SCRIPT_DIR}/../third_party/wolfssl}"
-CC="${CROSS_COMPILE:-aarch64-linux-gnu-}gcc"
-AR="${CROSS_COMPILE:-aarch64-linux-gnu-}ar"
+if [ -z "${CROSS_COMPILE+x}" ]; then
+    if [ "$(uname -m)" = "aarch64" ] || [ "$(uname -m)" = "arm64" ]; then
+        if command -v aarch64-linux-gnu-gcc >/dev/null 2>&1; then
+            CROSS_COMPILE="aarch64-linux-gnu-"
+        else
+            CROSS_COMPILE=""
+        fi
+    else
+        CROSS_COMPILE="aarch64-linux-gnu-"
+    fi
+fi
+CC="${CROSS_COMPILE}gcc"
+AR="${CROSS_COMPILE}ar"
 
 CFLAGS=(
     -Os

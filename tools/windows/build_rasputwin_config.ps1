@@ -18,33 +18,15 @@ $ExePath = Join-Path $OutDir "rasputwin_config.exe"
 
 New-Item -ItemType Directory -Force -Path $OutDir, $ObjDir | Out-Null
 
-# Locate VS 2022 Build Tools / Visual Studio MSVC ARM64 cross-compiler & Windows 11 SDK
-$vsRoots = @(
-    "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Professional\VC\Tools\MSVC",
-    "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\VC\Tools\MSVC"
-)
-$msvcRoot = $null
-foreach ($r in $vsRoots) {
-    if (Test-Path $r) {
-        $cand = Get-ChildItem $r | Sort-Object Name -Descending | Select-Object -First 1
-        if ($cand) { $msvcRoot = $cand.FullName; break }
-    }
-}
-if (-not $msvcRoot) { throw "Visual Studio 2022 MSVC ARM64 toolchain not found." }
-
-$hostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "Hostarm64" } else { "Hostx64" }
-$clExe   = "$msvcRoot\bin\$hostArch\arm64\cl.exe"
-$linkExe = "$msvcRoot\bin\$hostArch\arm64\link.exe"
-
-$kitBase = "C:\Program Files (x86)\Windows Kits\10"
-$kitVer  = (Get-ChildItem "$kitBase\Include" | Where-Object { $_.Name -match '^10\.' } | Sort-Object Name -Descending | Select-Object -First 1).Name
-$kitInc  = "$kitBase\Include\$kitVer"
-$kitLib  = "$kitBase\Lib\$kitVer"
-$rcExe   = "$kitBase\bin\$kitVer\x64\rc.exe"
-if (-not (Test-Path $rcExe)) { $rcExe = "$kitBase\bin\$kitVer\arm64\rc.exe" }
-$signTool = "$kitBase\bin\$kitVer\x64\signtool.exe"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tc       = Resolve-RasPutWinToolchain
+$msvcRoot = $tc.MsvcRoot
+$clExe    = $tc.ClExe
+$linkExe  = $tc.LinkExe
+$kitInc   = $tc.KitInc
+$kitLib   = $tc.KitLib
+$rcExe    = $tc.RcExe
+$signTool = $tc.SignTool
 
 Write-Host "=== [1/3] Compiling resources (app.rc) ===" -ForegroundColor Cyan
 $resPath = Join-Path $ObjDir "app.res"
@@ -117,3 +99,23 @@ if ($Sign) {
 }
 
 Write-Host "SUCCESS: Built $ExePath ($((Get-Item $ExePath).Length) bytes)" -ForegroundColor Green
+
+# Also build portable EEPROM / config.txt unit test runner (test_portable_core.exe)
+$TestSrc = Join-Path $AppDir "tests\test_portable_core.cpp"
+if (Test-Path $TestSrc) {
+    $TestObj = Join-Path $ObjDir "tests_test_portable_core.cpp.obj"
+    $TestExe = Join-Path $OutDir "test_portable_core.exe"
+    & $clExe /nologo /c /std:c++17 /utf-8 /EHsc /MT /O2 /W4 /WX `
+        "/I$msvcRoot\include" "/I$kitInc\ucrt" "/I$kitInc\um" "/I$kitInc\shared" `
+        "/Fo$TestObj" $TestSrc
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed on test_portable_core.cpp (exit $LASTEXITCODE)" }
+    & $linkExe /nologo /MACHINE:ARM64 /SUBSYSTEM:CONSOLE `
+        "/LIBPATH:$msvcRoot\lib\arm64" "/LIBPATH:$kitLib\ucrt\arm64" "/LIBPATH:$kitLib\um\arm64" `
+        "/OUT:$TestExe" `
+        $TestObj `
+        (Join-Path $ObjDir "core_cfg_eeprom_codec.cpp.obj") `
+        (Join-Path $ObjDir "core_cfg_configtxt.cpp.obj") `
+        kernel32.lib
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed on test_portable_core.exe (exit $LASTEXITCODE)" }
+    Write-Host "SUCCESS: Built $TestExe ($((Get-Item $TestExe).Length) bytes)" -ForegroundColor Green
+}

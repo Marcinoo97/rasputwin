@@ -1,0 +1,281 @@
+name: CI — Build & Test ARM64 Firmware & Drivers
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      analyze:
+        description: "Run MSVC /analyze (PREfast) static code analysis on drivers"
+        required: false
+        type: boolean
+        default: false
+  workflow_call:
+    inputs:
+      firmware_version:
+        description: "Optional UEFI firmware version string (defaults to RasPutWin-v0.4-ftpm-cppc-sb)"
+        required: false
+        type: string
+        default: ""
+      analyze:
+        description: "Run MSVC /analyze static code analysis"
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      RASPUTWIN_DRIVER_PFX_BASE64:
+        required: false
+      RASPUTWIN_DRIVER_PFX_PASSWORD:
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  firmware-arm64:
+    name: UEFI + EL3 fTPM Firmware (Linux ARM64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate Markdown links, assets & anchors
+        run: |
+          python3 - << 'PY'
+          import os, re, sys
+          md_files = []
+          for root, dirs, files in os.walk("."):
+              dirs[:] = [d for d in dirs if d not in (".git", "third_party")]
+              for fn in sorted(files):
+                  if fn.endswith(".md"):
+                      md_files.append(os.path.relpath(os.path.join(root, fn), "."))
+          def slug(h):
+              s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", h)
+              s = re.sub(r"[`*~]", "", s).strip().lower()
+              s = re.sub(r"[^\w\s_-]", "", s)
+              return re.sub(r"\s", "-", s)
+          anchors = {
+              mf: {slug(m.group(1)) for line in open(mf, encoding="utf-8") if (m := re.match(r"^#{1,6}\s+(.*)$", line))}
+              for mf in md_files
+          }
+          errs = 0
+          checked = 0
+          for mf in md_files:
+              base = os.path.dirname(mf)
+              txt = re.sub(r"```.*?```", "", open(mf, encoding="utf-8").read(), flags=re.S)
+              for m in re.finditer(r"!?\[[^\]]*\]\(([^)]+)\)", txt):
+                  url = m.group(1).strip()
+                  if url.startswith(("http://", "https://", "mailto:")):
+                      continue
+                  checked += 1
+                  rel, frag = (url.split("#", 1) + [None])[:2] if "#" in url else (url, None)
+                  tgt = os.path.normpath(os.path.join(base, rel)) if rel else mf
+                  if not os.path.exists(tgt):
+                      print(f"ERROR: Broken path in {mf}: {url} -> {tgt}", file=sys.stderr)
+                      errs += 1
+                  elif frag and os.path.isfile(tgt) and tgt.endswith(".md") and frag not in anchors.get(tgt, set()):
+                      print(f"ERROR: Broken anchor in {mf}: {url}", file=sys.stderr)
+                      errs += 1
+          print(f"Verified {checked} local Markdown links/images/anchors across {len(md_files)} docs ({errs} errors).")
+          sys.exit(1 if errs else 0)
+          PY
+
+      - name: Cache pinned EDK2 / edk2-platforms / edk2-non-osi upstream sources
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rasputwin-edk2
+          key: edk2-rpi5-arm64-${{ hashFiles('firmware/uefi-src/UPSTREAM_COMMITS.env') }}
+
+      - name: Install native ARM64 UEFI & ACPI build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            build-essential acpica-tools uuid-dev python3 git nasm device-tree-compiler rsync
+
+      - name: Build & verify RPI_EFI.fd + EL3 fTPM 2.0 + Portable Core unit tests
+        env:
+          RASPUTWIN_FW_VERSION: ${{ inputs.firmware_version }}
+        run: |
+          chmod +x ./firmware/build_firmware_ci.sh
+          ./firmware/build_firmware_ci.sh
+
+      - name: Write firmware summary
+        run: |
+          {
+            echo "### UEFI & EL3 fTPM 2.0 Firmware (\`ubuntu-24.04-arm\`)"
+            echo ""
+            echo "| File | Size (Bytes) | SHA-256 |"
+            echo "| :--- | ---: | :--- |"
+            for f in firmware/out/RPI_EFI.fd firmware/out/config.txt firmware/out/bcm2712-rpi-5-b.dtb firmware/out/overlays/nospi10.dtbo; do
+              sz=$(stat -c%s "$f")
+              sha=$(sha256sum "$f" | awk '{print $1}')
+              echo "| \`$f\` | \`$sz\` | \`$sha\` |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload built UEFI firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rasputwin-uefi-firmware-arm64
+          path: |
+            firmware/out/RPI_EFI.fd
+            firmware/out/config.txt
+            firmware/out/bcm2712-rpi-5-b.dtb
+            firmware/out/overlays/nospi10.dtbo
+          if-no-files-found: error
+          retention-days: 30
+
+  drivers-windows-arm64:
+    name: Drivers, UMD, Tools & Tests (Windows 11 ARM64)
+    runs-on: windows-11-arm
+    needs: firmware-arm64
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download freshly built RPI_EFI.fd from firmware-arm64 job
+        uses: actions/download-artifact@v4
+        with:
+          name: rasputwin-uefi-firmware-arm64
+          path: firmware/out
+
+      - name: Cache Mesa 26.3.2 NIR/V3D 7.1 & dxbc-spirv ARM64 static libraries
+        id: cache-shader-deps
+        uses: actions/cache@v4
+        with:
+          path: |
+            C:\RasPutWin_deps\out_arm64
+            C:\RasPutWin_deps\dxbc-spirv
+            C:\RasPutWin_deps\mesa-26.3.2
+            C:\RasPutWin_deps\build_mesa_arm64\gen
+            C:\RasPutWin_deps\build_mesa_arm64\win_compat
+          key: vc7-shader-deps-win11-arm64-v1-${{ hashFiles('tools/windows/build_vc7_shader_deps.ps1') }}
+
+      - name: Install Python codegen modules (Mako & PyYAML) and inspect ARM64 toolchain
+        shell: pwsh
+        run: |
+          Write-Host "Host OS: $([System.Environment]::OSVersion.VersionString) | Arch: $env:PROCESSOR_ARCHITECTURE" -ForegroundColor Cyan
+          python -m pip install --quiet --disable-pip-version-check mako pyyaml
+          . .\tools\windows\Resolve-BuildToolchain.ps1
+          $tc = Resolve-RasPutWinToolchain -RequireWdk -RequireSpectre -RequireClang -RequireNinja
+          $tc | Format-List | Out-String | Write-Host
+
+      - name: Configure Kernel Driver Signing Certificate (Secret PFX or Ephemeral CI CA)
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.RASPUTWIN_DRIVER_PFX_BASE64 }}
+          PFX_PASS: ${{ secrets.RASPUTWIN_DRIVER_PFX_PASSWORD }}
+        run: |
+          if ($env:PFX_B64) {
+              Write-Host "Importing persistent RasPutWin Kernel Driver Signing CA from repository secret..." -ForegroundColor Cyan
+              $pfxPath = Join-Path $env:RUNNER_TEMP "rasputwin_signing.pfx"
+              [System.IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+              try {
+                  if ($env:PFX_PASS) {
+                      $secPw = ConvertTo-SecureString $env:PFX_PASS -AsPlainText -Force
+                      $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\LocalMachine\My" -Password $secPw -Exportable:$false
+                  } else {
+                      $cert = Import-PfxCertificate -FilePath $pfxPath -CertStoreLocation "Cert:\LocalMachine\My" -Exportable:$false
+                  }
+                  $cerPath = Join-Path $PWD "tools\windows\RasPutWinDriverCA.cer"
+                  Export-Certificate -Cert $cert -FilePath $cerPath -Force | Out-Null
+                  Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\Root" | Out-Null
+                  Import-Certificate -FilePath $cerPath -CertStoreLocation "Cert:\LocalMachine\TrustedPublisher" | Out-Null
+                  Write-Host "Imported persistent signing CA ($($cert.Thumbprint))" -ForegroundColor Green
+              } finally {
+                  Remove-Item $pfxPath -Force -ErrorAction SilentlyContinue
+              }
+          } else {
+              Write-Host "Generating & trusting ephemeral self-signed RasPutWin Kernel Driver Signing CA for CI..." -ForegroundColor Cyan
+              # Remove any pre-existing cert with the same subject so thumbprint is unambiguous
+              Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
+                  Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } |
+                  Remove-Item -Force -ErrorAction SilentlyContinue
+              & powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\New-DriverSigningCert.ps1 -InstallLocalTrust
+              if ($LASTEXITCODE -ne 0) { throw "New-DriverSigningCert.ps1 failed ($LASTEXITCODE)" }
+          }
+
+      - name: Build all 22 ARM64 drivers, D3D11 UMD, UEFI shims, tools, tests & bundle
+        shell: pwsh
+        env:
+          DO_ANALYZE: ${{ (inputs.analyze == true || github.event.inputs.analyze == 'true') && 'true' || 'false' }}
+        run: |
+          $buildArgs = @(
+              "-NoProfile", "-ExecutionPolicy", "Bypass",
+              "-File", ".\tools\windows\build_all.ps1",
+              "-DepsRoot", "C:\RasPutWin_deps",
+              "-BuildTests",
+              "-SyncBundle",
+              "-CreateZip"
+          )
+          if ($env:DO_ANALYZE -eq "true") {
+              $buildArgs += "-Analyze"
+          }
+          & powershell @buildArgs
+          if ($LASTEXITCODE -ne 0) { throw "build_all.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Run native ARM64 unit tests, D3D11/V3D71 QPU shader suite & bundle verification
+        shell: pwsh
+        run: |
+          & powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\Test-RasPutWinBuild.ps1
+          if ($LASTEXITCODE -ne 0) { throw "Test-RasPutWinBuild.ps1 failed ($LASTEXITCODE)" }
+
+      - name: Write Windows 11 ARM64 build & test summary
+        shell: pwsh
+        run: |
+          $zipItem  = Get-Item .\RasPutWin-Bundle-ARM64.zip
+          $zipSha   = (Get-FileHash $zipItem.FullName -Algorithm SHA256).Hash
+          $manifest = Get-Content .\ga_bundle\bundle_manifest.json -Raw | ConvertFrom-Json
+
+          $lines = New-Object System.Collections.Generic.List[string]
+          $lines.Add("### Windows 11 ARM64 Native Build & Test Summary (``windows-11-arm``)")
+          $lines.Add("")
+          $lines.Add("- **Bundle Archive:** ``RasPutWin-Bundle-ARM64.zip`` (``$([math]::Round($zipItem.Length / 1MB, 2)) MB``)")
+          $lines.Add("- **Bundle SHA-256:** ``$zipSha``")
+          $lines.Add("- **Verified Bundle Files:** ``$($manifest.file_count)`` (``$($manifest.driver_count)`` OS driver packages + ``rasputwin_fixeddisk`` + UEFI + tools)")
+          $lines.Add("")
+          $lines.Add("| Driver Package | Version | WinPE Boot-Critical |")
+          $lines.Add("| :--- | :--- | :---: |")
+          foreach ($d in $manifest.drivers) {
+              $peMark = if ($d.WinPE) { "Yes" } else { "No" }
+              $lines.Add("| ``$($d.Driver)`` | ``$($d.Version)`` | $peMark |")
+          }
+          $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+
+      - name: Upload RasPutWin-Bundle-ARM64 release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: RasPutWin-Bundle-ARM64
+          path: |
+            RasPutWin-Bundle-ARM64.zip
+            ga_bundle/bundle_manifest.json
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Upload ARM64 PDB Symbol Store
+        uses: actions/upload-artifact@v4
+        with:
+          name: RasPutWin-Symbols-ARM64
+          path: SymStore/
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Upload ARM64 Hardware Verification Test Suite
+        uses: actions/upload-artifact@v4
+        with:
+          name: RasPutWin-Tests-ARM64
+          path: |
+            tools/windows/out/arm64/*.exe
+            tools/windows/out/arm64/*.efi
+          if-no-files-found: error
+          retention-days: 14
