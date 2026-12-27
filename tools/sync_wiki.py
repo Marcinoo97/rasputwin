@@ -34,6 +34,39 @@ CANONICAL_WIKI_SLUGS: dict[str, tuple[str, str]] = {
     "docs/DEVELOPMENT.md": ("Developer-and-Build-Guide", "Developer & Build Guide"),
 }
 
+SPONSOR_GH_URL = "https://github.com/sponsors/jay0lee?frequency=one-time&sponsor=jay0lee"
+SPONSOR_KOFI_URL = "https://ko-fi.com/jay0lee"
+AMZN_PI5_URL = (
+    "https://www.amazon.com/RasTech-Raspberry-Pi-16GB-Readers/dp/B0DSP2FVY8"
+    "?crid=3NII1O2ISZU1B&dib=eyJ2IjoiMSJ9.2HYV3HrA64NwuonC5PSqC0GSiecTK8rO2Rl5g4EO7UobDDGzFWO6Cxua6-WDH9oIvHRLWzAvuPOc22xjMSKwQyM2gHHFFsbjVWvgU82OXn2BPgf1xSsrNE4MKizJMksiVHNLdscVImfQatTAS2xQJwwaJLFPnKRjXqJAYujYcYZIYMPm_67c5AlTv1P1yFAjUpOrgEg4GbVTxkYoRjifcJkYPKaDgbllyAWFkJ7yUc53RVoN_sglNs2kgP3vWFc9_Pgf4NAoJR9bAX4myimUd9v7iIFnWYheZ2pBHAnen_g.g8xTVpa2omX9lBmG71PQQ8u1WL6SUJ9qaXp83M7cywc"
+    "&dib_tag=se&keywords=raspberry+pi+5+16gb+kit&qid=1798401827&s=electronics"
+    "&sprefix=raspberry+pi+5+16gb+kit%2Celectronics%2C122&sr=1-1&linkCode=ll2&tag=rasputwin-20"
+    "&linkId=5a806601b4d7e3373a722f0a4aeb01a2&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
+)
+AMZN_HAT_URL = (
+    "https://www.amazon.com/Geekworm-X1001-Key-M-Peripheral-Raspberry/dp/B0CPPGGDQT"
+    "?crid=1H40VKUCBF1BP&dib=eyJ2IjoiMSJ9.jrm5BVV8ox0IQwDBQ8IM4ogI56Smrl3bqgHcznPYIunTZ_zNPQro_R3yzNdAEhnBZujDtQZABPD0ZMlR31rgiZ7CeQjEOEoIhgg_mi6dvxjZJrH1r3LXJ-ZdC7OEvfdEIXJD6bZySiXoZaUDYJlFfGM7atzT0k41nOEPI6zW8MiLEKhFcF6g0UjoCsDpe-sZkoQ7P87DKEK-7ljZeKXAc7fwwBXyVOwcEqaX2OOLGzINQM9EdS5tT1HGzB_hBB5cm-_hy4MsJMv5eOczBkWI_1sDtCeIJtx-1k9DoStRvh8.P5qk-cMY9dXosTK_2j48NMHGu1O4_blmOxI4Cycnwiw"
+    "&dib_tag=se&keywords=raspberry+pi+nvme+hat&qid=1798401899&s=electronics"
+    "&sprefix=raspberry+pi+nvme+hat%2Celectronics%2C125&sr=1-1&linkCode=ll2&tag=rasputwin-20"
+    "&linkId=fdb3a6e10201bf86d227e863321eb738&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
+)
+AMZN_SSD_URL = (
+    "https://www.amazon.com/Samsung-Collectors-Archivists-MZ-V9V1T0B-AM/dp/B0H1NH99GX"
+    "?crid=3S75EYH1BOIZS&dib=eyJ2IjoiMSJ9.qh6mOaAOZYpLA6RrxzQ_IgXwxrSeB3idX_9L8A9oE-NQHfMNSbCci1oaefTG2mRhuMFx9ZlRPhVZfH2GqvVK61fYr_e7orLNvEvmhcirnEQbstKCw9xEwWxcANKELq32sXGk-I2-HO-kwgJZKINOBXfactfG1Z5oQZiE7Bnoc7D877j0EnJu-SHkSMbrpZEEf8Zv7zfB9Q-MqcUMEuQ_IcP86Th0IRmZpCGjPw2uQGfXxmd0WDIQrYUcbc7VgVv2A5DuI3i9aQcZlDQloqon8z2RoXbOndq5RCDfCDvCHhU.3LSM5ccEt7jeszU25WhqIMrWeY6ccMROBK2z8NceKeY"
+    "&dib_tag=se&keywords=nvme%2Bssd%2B1tb&qid=1798401936&s=electronics"
+    "&sprefix=nvme%2Bssd%2B1tb%2Celectronics%2C132&sr=1-3&th=1&linkCode=ll2&tag=rasputwin-20"
+    "&linkId=cdf7d5091d051403950c823be1e8bcd1&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl"
+)
+
+SPONSOR_INLINE_BAR = (
+    f"💖 **[Sponsor]({SPONSOR_GH_URL})** · "
+    f"☕ **[Ko-fi]({SPONSOR_KOFI_URL})** · "
+    f"🍓 **[Pi 5 16GB]({AMZN_PI5_URL})** · "
+    f"🔌 **[NVMe HAT]({AMZN_HAT_URL})** · "
+    f"💾 **[1TB NVMe]({AMZN_SSD_URL})**"
+)
+AMAZON_DISCLOSURE = "*As an Amazon Associate I earn from qualifying purchases.*"
+
 
 def heading_slug(heading_text: str) -> str:
     s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", heading_text)
@@ -91,56 +124,14 @@ def strip_leading_h1(md_text: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def inject_visible_wiki_heading_anchors(md_text: str, repo_slug: str) -> str:
-    """
-    GitHub's Wiki HTML sanitizer only preserves `id` on `<a>` elements (prefixing with
-    `user-content-`), while GitHub Wiki's CSS hides `.markdown-heading a.anchor` (`display: none`)
-    and empty `<a></a>` elements have a 0x0 layout box ignored by `scrollIntoView()`.
-    Injecting `<a id="toc-<slug>"><img src=".../px.svg" width="1" height="1" alt=""></a>`
-    provides a real 1x1 layout box at the heading's exact coordinates with zero underline,
-    so `#toc-<slug>` triggers GitHub's `core.js` scroller cleanly.
-    """
-    px_url = f"https://raw.githubusercontent.com/wiki/{repo_slug}/assets/px.svg"
-    segments = re.split(r"(```.*?```)", md_text, flags=re.S)
-    out: list[str] = []
-    seen_counts: dict[str, int] = {}
-
-    for i, seg in enumerate(segments):
-        if i % 2 == 1:
-            out.append(seg)
-            continue
-
-        new_lines: list[str] = []
-        for line in seg.splitlines():
-            m = re.match(r"^(#{2,6})\s+(.*)$", line)
-            if m:
-                hashes, heading_body = m.group(1), m.group(2)
-                base_slug = heading_slug(heading_body)
-                cnt = seen_counts.get(base_slug, 0)
-                seen_counts[base_slug] = cnt + 1
-                slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
-                new_lines.append(
-                    f'{hashes} <a id="toc-{slug}"><img src="{px_url}" width="1" height="1" alt=""></a>{heading_body}'
-                )
-            else:
-                new_lines.append(line)
-        out.append("\n".join(new_lines))
-
-    res = "".join(out)
-    if not res.endswith("\n"):
-        res += "\n"
-    return res
-
-
-def wiki_fragment(frag: str | None) -> str:
-    if not frag:
-        return ""
-    clean = frag
-    for prefix in ("user-content-toc-", "user-content-", "toc-"):
-        if clean.startswith(prefix):
-            clean = clean[len(prefix) :]
-            break
-    return f"#toc-{clean}"
+def strip_trailing_disclosure(md_text: str) -> str:
+    """_Footer.md renders the Amazon disclosure once on every Wiki page; avoid duplicating it."""
+    lines = md_text.rstrip().splitlines()
+    if lines and lines[-1].strip() == AMAZON_DISCLOSURE:
+        lines.pop()
+        while lines and lines[-1].strip() in ("", "---"):
+            lines.pop()
+    return "\n".join(lines) + "\n"
 
 
 def rewrite_markdown(
@@ -170,9 +161,8 @@ def rewrite_markdown(
 
         if rel_part == "":
             cur_slug = pages[src_rel][0]
-            norm_frag = frag[len("user-content-") :] if (frag and frag.startswith("user-content-")) else frag
-            local_Verify_collector.append((src_rel, cur_slug, norm_frag))
-            return wiki_fragment(norm_frag) if norm_frag else url
+            local_Verify_collector.append((src_rel, cur_slug, frag))
+            return f"#{frag}" if frag else url
 
         target_abs = Path(os.path.normpath(src_dir / rel_part))
         try:
@@ -195,10 +185,9 @@ def rewrite_markdown(
         # 2. Mapped Wiki page (README.md or docs/*.md)
         if target_rel in pages:
             wiki_slug = pages[target_rel][0]
-            norm_frag = frag[len("user-content-") :] if (frag and frag.startswith("user-content-")) else frag
-            local_Verify_collector.append((src_rel, wiki_slug, norm_frag))
+            local_Verify_collector.append((src_rel, wiki_slug, frag))
             page_url = wiki_base if wiki_slug == "Home" else f"{wiki_base}/{wiki_slug}"
-            return f"{page_url}{wiki_fragment(norm_frag)}" if norm_frag else page_url
+            return f"{page_url}#{frag}" if frag else page_url
 
         # 3. Other repository directory or file -> link to GitHub tree/blob on branch
         full_target = repo_root / target_rel
@@ -288,6 +277,15 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
             "",
             "---",
             "",
+            "### Sponsor",
+            "",
+            f"- 💖 **[Sponsor]({SPONSOR_GH_URL})** · ☕ **[Ko-fi]({SPONSOR_KOFI_URL})**",
+            f"- 🍓 **[Pi 5 16GB]({AMZN_PI5_URL})**",
+            f"- 🔌 **[NVMe HAT]({AMZN_HAT_URL})**",
+            f"- 💾 **[1TB NVMe]({AMZN_SSD_URL})**",
+            "",
+            "---",
+            "",
             "### Project Links",
             "",
             f"- 📦 **[GitHub Releases](https://github.com/{repo_slug}/releases)**",
@@ -301,8 +299,9 @@ def build_sidebar(pages: dict[str, tuple[str, str]], repo_slug: str, branch: str
 
 def build_footer(repo_slug: str, branch: str) -> str:
     return (
-        f"*Synced automatically from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}) "
-        f"(`README.md` & `docs/`). Edit documentation in the main repository.*\n"
+        f"{SPONSOR_INLINE_BAR}\n\n"
+        f"{AMAZON_DISCLOSURE} "
+        f"*Synced from [`{repo_slug}`](https://github.com/{repo_slug}/tree/{branch}).*\n"
     )
 
 
@@ -324,6 +323,7 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
         raw_md = (repo_root / src_rel).read_text(encoding="utf-8")
         if wiki_slug != "Home":
             raw_md = strip_leading_h1(raw_md)
+        raw_md = strip_trailing_disclosure(raw_md)
 
         converted = rewrite_markdown(
             raw_md,
@@ -334,7 +334,6 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
             branch=branch,
             local_Verify_collector=verify_targets,
         )
-        # Collect anchors present in the converted Markdown before injecting HTML <a> tags
         no_code = re.sub(r"```.*?```", "", converted, flags=re.S)
         wiki_anchors[wiki_slug] = {
             heading_slug(m.group(1))
@@ -342,7 +341,6 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
             if (m := re.match(r"^#{1,6}\s+(.*)$", line))
         }
 
-        converted = inject_visible_wiki_heading_anchors(converted, repo_slug)
         out_file = out_dir / f"{wiki_slug}.md"
         out_file.write_text(converted, encoding="utf-8")
 

@@ -2,43 +2,9 @@
 
 🏠 **[Overview](../README.md)** · 📖 **[Installation & Setup Guide](INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](SHOWCASE.md)** · 📊 **[Performance Benchmarks](BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](DUAL_BOOT_GUIDE.md)** · 🛠️ **[Developer Guide](DEVELOPMENT.md)**
 
+💖 **[Sponsor](https://github.com/sponsors/jay0lee?frequency=one-time&sponsor=jay0lee)** · ☕ **[Ko-fi](https://ko-fi.com/jay0lee)** · 🍓 **[Pi 5 16GB](https://www.amazon.com/RasTech-Raspberry-Pi-16GB-Readers/dp/B0DSP2FVY8?crid=3NII1O2ISZU1B&dib=eyJ2IjoiMSJ9.2HYV3HrA64NwuonC5PSqC0GSiecTK8rO2Rl5g4EO7UobDDGzFWO6Cxua6-WDH9oIvHRLWzAvuPOc22xjMSKwQyM2gHHFFsbjVWvgU82OXn2BPgf1xSsrNE4MKizJMksiVHNLdscVImfQatTAS2xQJwwaJLFPnKRjXqJAYujYcYZIYMPm_67c5AlTv1P1yFAjUpOrgEg4GbVTxkYoRjifcJkYPKaDgbllyAWFkJ7yUc53RVoN_sglNs2kgP3vWFc9_Pgf4NAoJR9bAX4myimUd9v7iIFnWYheZ2pBHAnen_g.g8xTVpa2omX9lBmG71PQQ8u1WL6SUJ9qaXp83M7cywc&dib_tag=se&keywords=raspberry+pi+5+16gb+kit&qid=1798401827&s=electronics&sprefix=raspberry+pi+5+16gb+kit%2Celectronics%2C122&sr=1-1&linkCode=ll2&tag=rasputwin-20&linkId=5a806601b4d7e3373a722f0a4aeb01a2&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl)** · 🔌 **[NVMe HAT](https://www.amazon.com/Geekworm-X1001-Key-M-Peripheral-Raspberry/dp/B0CPPGGDQT?crid=1H40VKUCBF1BP&dib=eyJ2IjoiMSJ9.jrm5BVV8ox0IQwDBQ8IM4ogI56Smrl3bqgHcznPYIunTZ_zNPQro_R3yzNdAEhnBZujDtQZABPD0ZMlR31rgiZ7CeQjEOEoIhgg_mi6dvxjZJrH1r3LXJ-ZdC7OEvfdEIXJD6bZySiXoZaUDYJlFfGM7atzT0k41nOEPI6zW8MiLEKhFcF6g0UjoCsDpe-sZkoQ7P87DKEK-7ljZeKXAc7fwwBXyVOwcEqaX2OOLGzINQM9EdS5tT1HGzB_hBB5cm-_hy4MsJMv5eOczBkWI_1sDtCeIJtx-1k9DoStRvh8.P5qk-cMY9dXosTK_2j48NMHGu1O4_blmOxI4Cycnwiw&dib_tag=se&keywords=raspberry+pi+nvme+hat&qid=1798401899&s=electronics&sprefix=raspberry+pi+nvme+hat%2Celectronics%2C125&sr=1-1&linkCode=ll2&tag=rasputwin-20&linkId=fdb3a6e10201bf86d227e863321eb738&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl)** · 💾 **[1TB NVMe](https://www.amazon.com/Samsung-Collectors-Archivists-MZ-V9V1T0B-AM/dp/B0H1NH99GX?crid=3S75EYH1BOIZS&dib=eyJ2IjoiMSJ9.qh6mOaAOZYpLA6RrxzQ_IgXwxrSeB3idX_9L8A9oE-NQHfMNSbCci1oaefTG2mRhuMFx9ZlRPhVZfH2GqvVK61fYr_e7orLNvEvmhcirnEQbstKCw9xEwWxcANKELq32sXGk-I2-HO-kwgJZKINOBXfactfG1Z5oQZiE7Bnoc7D877j0EnJu-SHkSMbrpZEEf8Zv7zfB9Q-MqcUMEuQ_IcP86Th0IRmZpCGjPw2uQGfXxmd0WDIQrYUcbc7VgVv2A5DuI3i9aQcZlDQloqon8z2RoXbOndq5RCDfCDvCHhU.3LSM5ccEt7jeszU25WhqIMrWeY6ccMROBK2z8NceKeY&dib_tag=se&keywords=nvme%2Bssd%2B1tb&qid=1798401936&s=electronics&sprefix=nvme%2Bssd%2B1tb%2Celectronics%2C132&sr=1-3&th=1&linkCode=ll2&tag=rasputwin-20&linkId=cdf7d5091d051403950c823be1e8bcd1&language=en_US&gaOptInStatus=true&ref_=as_li_ss_tl)**
+
 Welcome to the RasPutWin FAQ. If you are looking for step-by-step setup instructions, start with the [Installation & Setup Guide](INSTALL_GUIDE.md).
-
-## Contents
-
-- [About the Project](#about-the-project)
-  - [Why does this exist? Windows on a Raspberry Pi is stupid.](#why-does-this-exist-windows-on-a-raspberry-pi-is-stupid)
-  - [Is this AI slop?](#is-this-ai-slop)
-  - [Is this entirely your work?](#is-this-entirely-your-work)
-  - [Is this open source? Are there licensing, copyright, or trademark issues?](#is-this-open-source-are-there-licensing-copyright-or-trademark-issues)
-  - [How is RasPutWin different from older Windows-on-Pi guides?](#how-is-rasputwin-different-from-older-windows-on-pi-guides)
-- [Hardware & Compatibility](#hardware--compatibility)
-  - [Can you make RasPutWin run on a Raspberry Pi 4 or older?](#can-you-make-rasputwin-run-on-a-raspberry-pi-4-or-older)
-  - [What hardware should I use?](#what-hardware-should-i-use)
-  - [What about Raspberry Pi 500 or Compute Module 5?](#what-about-raspberry-pi-500-or-compute-module-5)
-  - [Can I install Windows 11 onto a microSD card?](#can-i-install-windows-11-onto-a-microsd-card)
-  - [Does RasPutWin burn OTP fuses or permanently modify my Raspberry Pi 5?](#does-rasputwin-burn-otp-fuses-or-permanently-modify-my-raspberry-pi-5)
-  - [Can I enable PCIe Gen 3 or adjust CPU clocks?](#can-i-enable-pcie-gen-3-or-adjust-cpu-clocks)
-- [Installation & Setup](#installation--setup)
-  - [Why do I need a Windows PC to build the USB installer?](#why-do-i-need-a-windows-pc-to-build-the-usb-installer)
-  - [Do I need to download a Windows 11 ISO separately?](#do-i-need-to-download-a-windows-11-iso-separately)
-  - [Why is a Pi 5 bootloader EEPROM dated 2026-12-02 or newer required?](#why-is-a-pi-5-bootloader-eeprom-dated-2026-12-02-or-newer-required)
-  - [Can I dual-boot Windows 11 and Raspberry Pi OS?](#can-i-dual-boot-windows-11-and-raspberry-pi-os)
-  - [Do I need a Windows 11 license or product key?](#do-i-need-a-windows-11-license-or-product-key)
-- [Everyday Use & Standard Windows Maintenance](#everyday-use--standard-windows-maintenance)
-  - [Why does the corner say Test Mode and Build 26100.ge_release? Can I turn Test Mode off?](#why-does-the-corner-say-test-mode-and-build-26100ge_release-can-i-turn-test-mode-off)
-  - [Can I install Windows Updates normally?](#can-i-install-windows-updates-normally)
-  - [How do I update RasPutWin drivers and firmware later?](#how-do-i-update-rasputwin-drivers-and-firmware-later)
-  - [Does BitLocker work with the Firmware TPM 2.0?](#does-bitlocker-work-with-the-firmware-tpm-20)
-  - [Will x86 and x64 Windows applications and games run on Raspberry Pi 5?](#will-x86-and-x64-windows-applications-and-games-run-on-raspberry-pi-5)
-  - [What is real-world performance like?](#what-is-real-world-performance-like)
-  - [Why does netsh wlan show networks ask for Location permission?](#why-does-netsh-wlan-show-networks-ask-for-location-permission)
-- [What Isn't Supported & Troubleshooting](#what-isnt-supported--troubleshooting)
-  - [What hardware features are not supported?](#what-hardware-features-are-not-supported)
-  - [What graphics and media APIs are supported, and what is still planned?](#what-graphics-and-media-apis-are-supported-and-what-is-still-planned)
-  - [Does Sleep or Standby work?](#does-sleep-or-standby-work)
-  - [Can I enable UEFI Secure Boot?](#can-i-enable-uefi-secure-boot)
-  - [Something isn't working — how do I diagnose or report a bug?](#something-isnt-working--how-do-i-diagnose-or-report-a-bug)
 
 ---
 
@@ -283,3 +249,7 @@ Display turn-off via DPMS works cleanly — monitors power down on idle and wake
    - NVMe HAT and SSD model, or USB SSD model
    - Bootloader EEPROM date and `winver` build number
    - Exact steps to reproduce and the output of `rasputwin_diag.exe`
+
+---
+
+*As an Amazon Associate I earn from qualifying purchases.*
