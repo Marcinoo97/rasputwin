@@ -44,7 +44,20 @@ sync_pinned_repo() {
         exit 1
     fi
     if [ "${with_submodules}" = "1" ]; then
-        git -C "${cache_repo}" submodule update --init --depth=1
+        # Exclude UnitTestFrameworkPkg host-only test submodules (upstream Zeex/subhook URL was retired)
+        local edk2_submodules=(
+            ArmPkg/Library/ArmSoftFloatLib/berkeley-softfloat-3
+            BaseTools/Source/C/BrotliCompress/brotli
+            CryptoPkg/Library/MbedTlsLib/mbedtls
+            CryptoPkg/Library/OpensslLib/openssl
+            MdeModulePkg/Library/BrotliCustomDecompressLib/brotli
+            MdeModulePkg/Universal/RegularExpressionDxe/oniguruma
+            MdePkg/Library/BaseFdtLib/libfdt
+            MdePkg/Library/MipiSysTLib/mipisyst
+            RedfishPkg/Library/JsonLib/jansson
+        )
+        git -C "${cache_repo}" submodule update --init --depth=1 "${edk2_submodules[@]}" \
+            || git -C "${cache_repo}" submodule update --init "${edk2_submodules[@]}"
     fi
     echo "  Verified ${name} @ ${verified_sha}"
 

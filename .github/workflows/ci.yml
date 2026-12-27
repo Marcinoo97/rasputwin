@@ -93,7 +93,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: ~/.cache/rasputwin-edk2
-          key: edk2-rpi5-arm64-${{ hashFiles('firmware/uefi-src/UPSTREAM_COMMITS.env') }}
+          key: edk2-rpi5-arm64-v2-${{ hashFiles('firmware/uefi-src/UPSTREAM_COMMITS.env') }}
 
       - name: Install native ARM64 UEFI & ACPI build dependencies
         run: |
