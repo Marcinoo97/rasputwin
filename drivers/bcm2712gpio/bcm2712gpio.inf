@@ -1,0 +1,63 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - BCM2712 SoC GPIO & Pinmux Controller INF (GIO0 + GIOA)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = bcm2712gpio.cat
+DriverVer   = 12/23/2026,1.0.9.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcm2712gpio.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTarm64
+
+[RasPutWin_Models.NTarm64]
+%Gio0Desc% = Bcm2712Gpio_Install, ACPI\BRCM2710
+%GioADesc% = Bcm2712Gpio_Install, ACPI\BRCM271A
+
+[Bcm2712Gpio_Install.NT]
+CopyFiles = Bcm2712Gpio_CopyFiles
+
+[Bcm2712Gpio_CopyFiles]
+bcm2712gpio.sys
+
+[Bcm2712Gpio_Install.NT.Services]
+AddService = bcm2712gpio, 0x00000002, Bcm2712Gpio_Service_Inst
+
+[Bcm2712Gpio_Service_Inst]
+DisplayName    = %SvcDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 0               ; SERVICE_BOOT_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\bcm2712gpio.sys
+LoadOrderGroup = Boot Bus Extender
+
+[Bcm2712Gpio_Install.NT.Wdf]
+KmdfService = bcm2712gpio, Bcm2712Gpio_WdfSect
+
+[Bcm2712Gpio_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName = "RasPutWin Project"
+MfgName      = "Raspberry Pi / Broadcom"
+DiskName     = "RasPutWin BCM2712 SoC GPIO Installation Media"
+Gio0Desc     = "Broadcom BCM2712 SoC Main GPIO & Pinmux Controller (GIO0)"
+GioADesc     = "Broadcom BCM2712 SoC Always-On GPIO & Pinmux Controller (GIOA)"
+SvcDesc      = "RasPutWin BCM2712 SoC GPIO & Pinmux Driver"

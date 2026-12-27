@@ -1,0 +1,79 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 578" width="1040" height="578" role="img" aria-label="RP1 Gigabit Ethernet Throughput: RasPutWin (rp1eth 1.1.2) vs. Pi OS (Mbps)">
+<defs>
+  <linearGradient id="gradA" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+  <linearGradient id="gradB" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#be123c"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>
+  <filter id="cardShadow" x="-2%" y="-2%" width="104%" height="104%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#020617" flood-opacity="0.35"/></filter>
+</defs>
+<rect x="4" y="4" width="1032" height="570" rx="14" fill="#0f172a" stroke="#334155" stroke-width="1.5" filter="url(#cardShadow)"/>
+<text x="28" y="38" fill="#f8fafc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="19" font-weight="700">RP1 Gigabit Ethernet Throughput: RasPutWin (rp1eth 1.1.2) vs. Pi OS (Mbps)</text>
+<text x="28" y="60" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="12.5">Direct Cat6 1000BASE-T link to dedicated wired peer (30s x 3 runs iperf3 + Clean Google Chrome 159 OpenSpeedTest)</text>
+<rect x="28" y="73" width="14" height="14" rx="3" fill="url(#gradA)"/>
+<text x="48" y="84" fill="#e2e8f0" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">RasPutWin (Windows 11 26H2, rp1eth 1.1.2 NetAdapterCx)</text>
+<rect x="441" y="73" width="14" height="14" rx="3" fill="url(#gradB)"/>
+<text x="461" y="84" fill="#e2e8f0" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Official Raspberry Pi OS (Linux 6.18.65, macb GEM)</text>
+<line x1="290.0" y1="102" x2="290.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="290.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">0 Mbps</text>
+<line x1="397.0" y1="102" x2="397.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="397.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">220 Mbps</text>
+<line x1="504.0" y1="102" x2="504.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="504.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">440 Mbps</text>
+<line x1="611.0" y1="102" x2="611.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="611.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">660 Mbps</text>
+<line x1="718.0" y1="102" x2="718.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="718.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">880 Mbps</text>
+<line x1="825.0" y1="102" x2="825.0" y2="504" stroke="#1e293b" stroke-width="1"/>
+<text x="825.0" y="522" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">1100 Mbps</text>
+<text x="276" y="124" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">OpenSpeedTest Download</text>
+<text x="276" y="140" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Clean Google Chrome 159 (986.2 pk)</text>
+<rect x="290" y="110" width="471.1" height="17" rx="4" fill="url(#gradA)"/>
+<text x="768.1" y="122.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">968.6 Mbps</text>
+<rect x="290" y="131" width="475.1" height="17" rx="4" fill="url(#gradB)"/>
+<text x="772.1" y="143.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">976.8 Mbps</text>
+<text x="1022" y="138.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">99.2%</text>
+<rect x="16" y="160" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="182" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">OpenSpeedTest Upload</text>
+<text x="276" y="198" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Clean Google Chrome 159 (967.0 pk)</text>
+<rect x="290" y="168" width="467.8" height="17" rx="4" fill="url(#gradA)"/>
+<text x="764.8" y="180.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">961.9 Mbps</text>
+<rect x="290" y="189" width="474.1" height="17" rx="4" fill="url(#gradB)"/>
+<text x="771.1" y="201.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">974.8 Mbps</text>
+<text x="1022" y="196.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">98.7%</text>
+<text x="276" y="240" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">iperf3 1-Stream TCP TX</text>
+<text x="276" y="256" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">30s sustained (18.8% Win11 CPU)</text>
+<rect x="290" y="226" width="451.3" height="17" rx="4" fill="url(#gradA)"/>
+<text x="748.3" y="238.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">927.9 Mbps</text>
+<rect x="290" y="247" width="455.5" height="17" rx="4" fill="url(#gradB)"/>
+<text x="752.5" y="259.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">936.4 Mbps</text>
+<text x="1022" y="254.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">99.1%</text>
+<rect x="16" y="276" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="298" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">iperf3 4-Stream TCP TX</text>
+<text x="276" y="314" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">30s sustained (18.0% Win11 CPU)</text>
+<rect x="290" y="284" width="451.2" height="17" rx="4" fill="url(#gradA)"/>
+<text x="748.2" y="296.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">927.7 Mbps</text>
+<rect x="290" y="305" width="455.4" height="17" rx="4" fill="url(#gradB)"/>
+<text x="752.4" y="317.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">936.4 Mbps</text>
+<text x="1022" y="312.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">99.1%</text>
+<text x="276" y="356" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">iperf3 1-Stream TCP RX</text>
+<text x="276" y="372" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">30s sustained (0 RxFull drops)</text>
+<rect x="290" y="342" width="433.1" height="17" rx="4" fill="url(#gradA)"/>
+<text x="730.1" y="354.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">890.5 Mbps</text>
+<rect x="290" y="363" width="457.9" height="17" rx="4" fill="url(#gradB)"/>
+<text x="754.9" y="375.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">941.5 Mbps</text>
+<text x="1022" y="370.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">94.6%</text>
+<rect x="16" y="392" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="414" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">iperf3 4-Stream TCP RX</text>
+<text x="276" y="430" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">30s sustained (CPU cut 75%-&gt;37%)</text>
+<rect x="290" y="400" width="420.0" height="17" rx="4" fill="url(#gradA)"/>
+<text x="717.0" y="412.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">863.7 Mbps</text>
+<rect x="290" y="421" width="457.9" height="17" rx="4" fill="url(#gradB)"/>
+<text x="754.9" y="433.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">941.4 Mbps</text>
+<text x="1022" y="428.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">91.7%</text>
+<text x="276" y="472" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">iperf3 UDP 1472B @ 1G RX</text>
+<text x="276" y="488" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Wire-rate 81,300 packets/sec</text>
+<rect x="290" y="458" width="465.5" height="17" rx="4" fill="url(#gradA)"/>
+<text x="762.5" y="470.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">957.1 Mbps</text>
+<rect x="290" y="479" width="465.3" height="17" rx="4" fill="url(#gradB)"/>
+<text x="762.3" y="491.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">956.8 Mbps</text>
+<text x="1022" y="486.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">100.0%</text>
+<text x="28" y="560" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">rp1eth 1.1.2 enables Cadence GEM HW IPv4/TCP/UDP checksum offload, HW LSOv2/TSO (64 KB), 1024-entry cached DMA rings, and 160 us IRQ moderation.</text>
+</svg>

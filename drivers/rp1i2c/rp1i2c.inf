@@ -1,0 +1,60 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Raspberry Pi RP1 DesignWare I2C Controller SpbCx Driver (rp1i2c.inf)
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = rp1i2c.cat
+DriverVer   = 12/24/2026,1.0.2.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1i2c.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Rp1I2c.DeviceDesc% = Rp1I2c_Install, ACPI\VEN_RP1B&DEV_0004
+%Rp1I2c.DeviceDesc% = Rp1I2c_Install, ACPI\RP1B0004
+
+[Rp1I2c_Install.NTARM64]
+CopyFiles = Rp1I2c_CopyFiles
+
+[Rp1I2c_CopyFiles]
+rp1i2c.sys
+
+[Rp1I2c_Install.NTARM64.Services]
+AddService = rp1i2c, 0x00000002, Rp1I2c_Service_Inst
+
+[Rp1I2c_Service_Inst]
+DisplayName    = %Rp1I2c.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\rp1i2c.sys
+Dependencies   = SpbCx
+
+[Rp1I2c_Install.NTARM64.Wdf]
+KmdfService = rp1i2c, Rp1I2c_WdfSect
+
+[Rp1I2c_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName      = "RasPutWin Project"
+MfgName           = "Raspberry Pi Ltd / RasPutWin"
+DiskName          = "RasPutWin RP1 I2C Controller Installation Media"
+Rp1I2c.DeviceDesc = "Raspberry Pi RP1 DesignWare I2C Controller"
+Rp1I2c.SvcDesc    = "Raspberry Pi RP1 I2C Controller Driver"

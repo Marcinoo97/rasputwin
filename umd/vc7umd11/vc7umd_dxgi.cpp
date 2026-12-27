@@ -1,0 +1,574 @@
+/*
+ * RasPutWin - VideoCore VII D3D11 UMD DXGI Presentation & Blt Engine (vc7umd_dxgi.cpp)
+ *
+ * Implements DXGI 1.0 .. 1.6.1 Base DDI functions:
+ *   - Present / Present1 / Present1_6_1 (flushes TBDR passes + optional Blt -> pfnPresentCb)
+ *   - Blt / Blt1 (GPU V3D 7.1 RCL FullscreenBlit & TFU linear copy with rotation)
+ *   - RotateResourceIdentities (CRITICAL for DWM & FLIP_DISCARD/FLIP_SEQUENTIAL swapchains)
+ *   - ResolveSharedResource (cross-process shared UIF flush for DWM window composition)
+ *   - SetResourcePriority, QueryResourceResidency, TrimResidencySet, GammaCaps,
+ *     OfferResources/ReclaimResources, and MPO stubs (FALSE until M3.2)
+ *
+ * Copyright (c) 2026, RasPutWin Project.
+ * SPDX-License-Identifier: MIT
+ */
+
+#include "vc7umd11.h"
+#include <string.h>
+
+namespace {
+
+static VC7_UMD_DEVICE *DeviceFromDxgi(DXGI_DDI_HDEVICE hDevice)
+{
+    VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice;
+    if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC) {
+        return NULL;
+    }
+    return dev;
+}
+
+static VC7_UMD_RESOURCE *ResourceFromDxgi(DXGI_DDI_HRESOURCE hRes)
+{
+    VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hRes;
+    if (!res || res->Magic != VC7_UMD_RESOURCE_MAGIC) {
+        return NULL;
+    }
+    return res;
+}
+
+static HRESULT PresentCommon(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *SrcRes,
+    UINT32 SrcSub,
+    VC7_UMD_RESOURCE *DstRes,
+    UINT32 DstSub,
+    VOID *pDXGIContext,
+    DXGI_DDI_PRESENT_FLAGS Flags)
+{
+    if (!Dev) {
+        return E_INVALIDARG;
+    }
+
+    if (SrcRes) {
+        Vc7UmdMaterializePendingClear(Dev, SrcRes);
+    }
+    if (DstRes && DstRes != SrcRes) {
+        Vc7UmdMaterializePendingClear(Dev, DstRes);
+    }
+    (void)Vc7UmdEndPass(Dev);
+    Vc7UmdFlushAllPendingClears(Dev);
+
+    /*
+     * In WDDM 2.x, Flip presents have hDstResource == 0 (or == hSrc) and dxgkrnl
+     * invokes DxgkDdiSetVidPnSourceAddress after hContext drains.
+     * Blt presents supply a distinct hDstResource (e.g. windowed swapchain or DWM
+     * staging copy); perform the GPU blit on Node 0 before calling pfnPresentCb.
+     */
+    if (SrcRes && DstRes && DstRes != SrcRes && (Flags.Blt || !Flags.Flip)) {
+        HRESULT hrBlit = Vc7UmdGpuBlitSubresource(
+            Dev, DstRes, DstSub, NULL, SrcRes, SrcSub, NULL,
+            DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+        if (FAILED(hrBlit)) {
+            return hrBlit;
+        }
+    }
+
+    /* Flush all pending V3D Node 0 commands BEFORE submitting the DXGI present token */
+    HRESULT hrFlush = Vc7UmdFlushCommandStream(Dev, FALSE);
+    if (FAILED(hrFlush)) {
+        return hrFlush;
+    }
+
+    if (!Dev->HasDXGICallbacks || !Dev->DXGICallbacks.pfnPresentCb) {
+        return S_OK;
+    }
+
+    DXGIDDICB_PRESENT cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.hSrcAllocation = SrcRes ? SrcRes->Bo.hAllocation : 0;
+    cb.hDstAllocation = DstRes ? DstRes->Bo.hAllocation : 0;
+    cb.pDXGIContext   = pDXGIContext;
+    cb.hContext       = Dev->hContext;
+
+    return Dev->DXGICallbacks.pfnPresentCb(Dev->hRTDevice.handle, &cb);
+}
+
+static HRESULT __stdcall Vc7DxgiPresent(DXGI_DDI_ARG_PRESENT *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev   = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->hSurfaceToPresent);
+    VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
+    return PresentCommon(dev, src, p->SrcSubResourceIndex, dst, p->DstSubResourceIndex,
+                         p->pDXGIContext, p->Flags);
+}
+
+static HRESULT __stdcall Vc7DxgiPresent1(DXGI_DDI_ARG_PRESENT1 *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *src = NULL;
+    UINT32 srcSub = 0u;
+    if (p->SurfacesToPresent > 0u && p->phSurfacesToPresent) {
+        src    = ResourceFromDxgi(p->phSurfacesToPresent[0].hSurface);
+        srcSub = p->phSurfacesToPresent[0].SubResourceIndex;
+    }
+    VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
+    p->BackBufferMultiplicity = 1u;
+    return PresentCommon(dev, src, srcSub, dst, p->DstSubResourceIndex,
+                         p->pDXGIContext, p->Flags);
+}
+
+static HRESULT __stdcall Vc7DxgiPresent1_6_1(DXGI1_6_1_DDI_ARG_PRESENT *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *src = NULL;
+    UINT32 srcSub = 0u;
+    if (p->SurfacesToPresent > 0u && p->phSurfacesToPresent) {
+        src    = ResourceFromDxgi(p->phSurfacesToPresent[0].hSurface);
+        srcSub = p->phSurfacesToPresent[0].SubResourceIndex;
+    }
+    VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
+    p->BackBufferMultiplicity = 1u;
+    return PresentCommon(dev, src, srcSub, dst, p->DstSubResourceIndex,
+                         p->pDXGIContext, p->Flags);
+}
+
+static HRESULT __stdcall Vc7DxgiBlt(DXGI_DDI_ARG_BLT *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev   = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
+    VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->hSrcResource);
+    if (!dev || !dst || !src) {
+        return E_INVALIDARG;
+    }
+
+    D3D10_DDI_RECT dRect;
+    dRect.left   = (LONG)p->DstLeft;
+    dRect.top    = (LONG)p->DstTop;
+    dRect.right  = (LONG)p->DstRight;
+    dRect.bottom = (LONG)p->DstBottom;
+
+    BOOL linear = (p->Flags.Stretch != 0u);
+    BOOL raw    = (p->Flags.Convert == 0u);
+
+    HRESULT hr = Vc7UmdGpuBlitSubresource(
+        dev, dst, p->DstSubresource, &dRect, src, p->SrcSubresource, NULL,
+        p->Rotate, linear, raw);
+    if (SUCCEEDED(hr) && p->Flags.Present) {
+        hr = Vc7UmdFlushCommandStream(dev, FALSE);
+    }
+    return hr;
+}
+
+static HRESULT __stdcall Vc7DxgiBlt1(DXGI_DDI_ARG_BLT1 *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev   = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
+    VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->hSrcResource);
+    if (!dev || !dst || !src) {
+        return E_INVALIDARG;
+    }
+
+    D3D10_DDI_RECT dRect;
+    dRect.left   = (LONG)p->DstLeft;
+    dRect.top    = (LONG)p->DstTop;
+    dRect.right  = (LONG)p->DstRight;
+    dRect.bottom = (LONG)p->DstBottom;
+
+    D3D10_DDI_RECT sRect;
+    sRect.left   = (LONG)p->SrcLeft;
+    sRect.top    = (LONG)p->SrcTop;
+    sRect.right  = (LONG)p->SrcRight;
+    sRect.bottom = (LONG)p->SrcBottom;
+
+    BOOL linear = (p->Flags.Stretch != 0u) ||
+                  ((sRect.right - sRect.left) != (dRect.right - dRect.left)) ||
+                  ((sRect.bottom - sRect.top) != (dRect.bottom - dRect.top));
+    BOOL raw    = (p->Flags.Convert == 0u);
+
+    HRESULT hr = Vc7UmdGpuBlitSubresource(
+        dev, dst, p->DstSubresource, &dRect, src, p->SrcSubresource, &sRect,
+        p->Rotate, linear, raw);
+    if (SUCCEEDED(hr) && p->Flags.Present) {
+        hr = Vc7UmdFlushCommandStream(dev, FALSE);
+    }
+    return hr;
+}
+
+static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RESOURCE_IDENTITIES *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    if (p->Resources < 2u || !p->pResources) {
+        return S_OK;
+    }
+
+    /* Flush any pending clears & active TBDR pass referencing any participating buffer FIRST */
+    for (UINT i = 0u; i < p->Resources; ++i) {
+        VC7_UMD_RESOURCE *r = ResourceFromDxgi(p->pResources[i]);
+        if (!r) {
+            return E_INVALIDARG;
+        }
+        Vc7UmdMaterializePendingClear(dev, r);
+        Vc7UmdEndPassIfReferencing(dev, r);
+        if (r->ArenaRenamed) {
+            (void)Vc7UmdPromoteArenaRenamedToBo(dev, r);
+        }
+    }
+
+    /*
+     * Rotate underlying GPU allocations: res[0] <- res[1] <- ... <- res[N-1] <- old res[0]
+     * Preserve each slot's hRTResource handle while swapping all BO/VA/fence/shadow identities!
+     */
+    VC7_UMD_RESOURCE *r0 = ResourceFromDxgi(p->pResources[0]);
+    D3DKMT_HANDLE          savedKMRes      = r0->hKMResource;
+    VC7_UMD_BO             savedBo         = r0->Bo;
+    D3DGPU_VIRTUAL_ADDRESS savedActiveVa   = r0->ActiveGpuVa;
+    VOID                  *savedActiveCpu  = r0->ActiveCpuPtr;
+    UINT32                 savedRingSlot   = r0->ActiveRingSlot;
+    BOOL                   savedRenamed    = r0->ArenaRenamed;
+    BOOL                   savedKeepLocked = r0->KeepBoLocked;
+    VC7_UMD_BO             savedShadowBo   = r0->ShadowUifBo;
+    VC7_IMAGE_LAYOUT       savedShadowLay  = r0->ShadowUifLayout;
+    BOOL                   savedShadowVal  = r0->ShadowUifValid;
+    BOOL                   savedShadowDir  = r0->ShadowUifDirty;
+    UINT64                 savedShadowSeq  = r0->ShadowUifRefreshedSeq;
+    UINT8                 *savedShadowMir  = r0->ShadowLinearMirror;
+    SIZE_T                 savedShadowMirB = r0->ShadowLinearMirrorBytes;
+    VC7_ALLOC_PRIV         savedPriv       = r0->AllocPriv;
+    UINT64                 savedWriteF     = r0->LastWriteFence;
+    UINT64                 savedReadF      = r0->LastReadFence;
+    UINT64                 savedPassId     = r0->LastWrittenPassId;
+
+    for (UINT i = 0u; i + 1u < p->Resources; ++i) {
+        VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->pResources[i]);
+        VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->pResources[i + 1u]);
+        dst->hKMResource       = src->hKMResource;
+        dst->Bo                = src->Bo;
+        dst->ActiveGpuVa       = src->ActiveGpuVa;
+        dst->ActiveCpuPtr      = src->ActiveCpuPtr;
+        dst->ActiveRingSlot    = src->ActiveRingSlot;
+        dst->ArenaRenamed      = src->ArenaRenamed;
+        dst->KeepBoLocked      = src->KeepBoLocked;
+        dst->ShadowUifBo       = src->ShadowUifBo;
+        dst->ShadowUifLayout   = src->ShadowUifLayout;
+        dst->ShadowUifValid        = src->ShadowUifValid;
+        dst->ShadowUifDirty        = src->ShadowUifDirty;
+        dst->ShadowUifRefreshedSeq = src->ShadowUifRefreshedSeq;
+        dst->ShadowLinearMirror      = src->ShadowLinearMirror;
+        dst->ShadowLinearMirrorBytes = src->ShadowLinearMirrorBytes;
+        dst->AllocPriv         = src->AllocPriv;
+        dst->LastWriteFence    = src->LastWriteFence;
+        dst->LastReadFence     = src->LastReadFence;
+        dst->LastWrittenPassId = src->LastWrittenPassId;
+    }
+
+    VC7_UMD_RESOURCE *rLast = ResourceFromDxgi(p->pResources[p->Resources - 1u]);
+    rLast->hKMResource       = savedKMRes;
+    rLast->Bo                = savedBo;
+    rLast->ActiveGpuVa       = savedActiveVa;
+    rLast->ActiveCpuPtr      = savedActiveCpu;
+    rLast->ActiveRingSlot    = savedRingSlot;
+    rLast->ArenaRenamed      = savedRenamed;
+    rLast->KeepBoLocked      = savedKeepLocked;
+    rLast->ShadowUifBo       = savedShadowBo;
+    rLast->ShadowUifLayout   = savedShadowLay;
+    rLast->ShadowUifValid        = savedShadowVal;
+    rLast->ShadowUifDirty        = savedShadowDir;
+    rLast->ShadowUifRefreshedSeq = savedShadowSeq;
+    rLast->ShadowLinearMirror      = savedShadowMir;
+    rLast->ShadowLinearMirrorBytes = savedShadowMirB;
+    rLast->AllocPriv         = savedPriv;
+    rLast->LastWriteFence    = savedWriteF;
+    rLast->LastReadFence     = savedReadF;
+    rLast->LastWrittenPassId = savedPassId;
+
+    dev->DirtyFlags |= (VC7_DIRTY_RT | VC7_DIRTY_SRV);
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiResolveSharedResource(DXGI_DDI_ARG_RESOLVESHAREDRESOURCE *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev   = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->hResource);
+    if (!dev) return E_INVALIDARG;
+    if (res) {
+        res->ShadowUifDirty        = TRUE;
+        res->ShadowUifRefreshedSeq = 0ull;
+        Vc7UmdMaterializePendingClear(dev, res);
+        Vc7UmdEndPassIfReferencing(dev, res);
+    }
+    return Vc7UmdFlushCommandStream(dev, FALSE);
+}
+
+static HRESULT __stdcall Vc7DxgiGetGammaCaps(DXGI_DDI_ARG_GET_GAMMA_CONTROL_CAPS *p)
+{
+    if (!p || !p->pGammaCapabilities) {
+        return E_INVALIDARG;
+    }
+    DXGI_GAMMA_CONTROL_CAPABILITIES *caps = p->pGammaCapabilities;
+    memset(caps, 0, sizeof(*caps));
+    caps->ScaleAndOffsetSupported = FALSE;
+    caps->MaxConvertedValue       = 1.0f;
+    caps->MinConvertedValue       = 0.0f;
+    caps->NumGammaControlPoints   = 1025u;
+    for (UINT i = 0u; i < 1025u; ++i) {
+        caps->ControlPointPositions[i] = (FLOAT)i / 1024.0f;
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiSetDisplayMode(DXGI_DDI_ARG_SETDISPLAYMODE *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE   *dev = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->hResource);
+    if (!dev) return E_INVALIDARG;
+
+    if (res) {
+        Vc7UmdMaterializePendingClear(dev, res);
+    }
+    (void)Vc7UmdEndPass(dev);
+    (void)Vc7UmdFlushCommandStream(dev, FALSE);
+
+    if (dev->KTCallbacks.pfnSetDisplayModeCb && res && res->Bo.hAllocation) {
+        D3DDDICB_SETDISPLAYMODE sdm;
+        memset(&sdm, 0, sizeof(sdm));
+        sdm.hPrimaryAllocation = res->Bo.hAllocation;
+        return dev->KTCallbacks.pfnSetDisplayModeCb(dev->hRTDevice.handle, &sdm);
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIORITY *p)
+{
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev   = DeviceFromDxgi(p->hDevice);
+    VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->hResource);
+    if (!dev || !res) {
+        return E_INVALIDARG;
+    }
+    if (dev->KTCallbacks.pfnSetPriorityCb && res->Bo.hAllocation) {
+        D3DDDICB_SETPRIORITY sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.NumAllocations = 1u;
+        sp.HandleList     = &res->Bo.hAllocation;
+        sp.pPriorities    = &p->Priority;
+        (void)dev->KTCallbacks.pfnSetPriorityCb(dev->hRTDevice.handle, &sp);
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiQueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURCERESIDENCY *p)
+{
+    if (!p || !p->pStatus) {
+        return E_INVALIDARG;
+    }
+    for (SIZE_T i = 0; i < p->Resources; ++i) {
+        VC7_UMD_RESOURCE *res = p->pResources ? ResourceFromDxgi(p->pResources[i]) : NULL;
+        p->pStatus[i] = (res && res->Bo.Resident)
+            ? DXGI_DDI_RESIDENCY_FULLY_RESIDENT
+            : DXGI_DDI_RESIDENCY_RESIDENT_IN_SHARED_MEMORY;
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *p)
+{
+    (void)p;
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *p)
+{
+    (void)p;
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *p)
+{
+    if (p && p->pDiscarded) {
+        for (UINT i = 0u; i < p->Resources; ++i) {
+            p->pDiscarded[i] = FALSE;
+        }
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *p)
+{
+    if (p && p->pResults) {
+        for (UINT i = 0u; i < p->Resources; ++i) {
+            p->pResults[i] = D3DDDI_RECLAIM_RESULT_OK;
+        }
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiGetMpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p)
+{
+    (void)p;
+    return E_NOTIMPL; /* MPO3 activates in M3.2 */
+}
+
+static HRESULT __stdcall Vc7DxgiGetMpoGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *p)
+{
+    (void)p;
+    return E_NOTIMPL;
+}
+
+static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *p)
+{
+    (void)p;
+    return E_NOTIMPL;
+}
+
+static HRESULT __stdcall Vc7DxgiPresentMpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *p)
+{
+    (void)p;
+    return E_NOTIMPL;
+}
+
+static HRESULT __stdcall Vc7DxgiPresentMpo1_6_1(DXGI1_6_1_DDI_ARG_PRESENTMULTIPLANEOVERLAY *p)
+{
+    (void)p;
+    return E_NOTIMPL;
+}
+
+static HRESULT __stdcall Vc7DxgiCheckPresentDuration(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *p)
+{
+    if (p) {
+        p->ClosestSmallerDuration = 0u;
+        p->ClosestLargerDuration  = 0u;
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *p)
+{
+    if (p) {
+        VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+        if (dev && dev->RingInitialized && dev->Ring[dev->CurRingSlot].PacketCount > 0u) {
+            (void)Vc7UmdFlushCommandStream(dev, FALSE);
+        }
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiCheckMpoColorSpace(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *p)
+{
+    if (p) {
+        p->Supported = FALSE;
+    }
+    return S_OK;
+}
+
+static HRESULT __stdcall Vc7DxgiReserved(void *p)
+{
+    (void)p;
+    return E_NOTIMPL;
+}
+
+} /* anonymous namespace */
+
+extern "C" VOID Vc7UmdPopulateDxgiBaseFuncs(D3D10DDIARG_CREATEDEVICE *pCreateData)
+{
+    if (!pCreateData || !pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions) {
+        return;
+    }
+
+    UINT iface = pCreateData->Interface;
+    UINT ver   = pCreateData->Version;
+    (void)ver;
+
+    if (iface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+        pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1) {
+        DXGI1_6_1_DDI_BASE_FUNCTIONS *dx = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1;
+        dx->pfnPresent                                = Vc7DxgiPresent;
+        dx->pfnGetGammaCaps                           = Vc7DxgiGetGammaCaps;
+        dx->pfnSetDisplayMode                         = Vc7DxgiSetDisplayMode;
+        dx->pfnSetResourcePriority                    = Vc7DxgiSetResourcePriority;
+        dx->pfnQueryResourceResidency                 = Vc7DxgiQueryResourceResidency;
+        dx->pfnRotateResourceIdentities               = Vc7DxgiRotateResourceIdentities;
+        dx->pfnBlt                                    = Vc7DxgiBlt;
+        dx->pfnResolveSharedResource                  = Vc7DxgiResolveSharedResource;
+        dx->pfnBlt1                                   = Vc7DxgiBlt1;
+        dx->pfnOfferResources1                        = Vc7DxgiOfferResources1;
+        dx->pfnReclaimResources                       = Vc7DxgiReclaimResources;
+        dx->pfnGetMultiplaneOverlayCaps               = Vc7DxgiGetMpoCaps;
+        dx->pfnGetMultiplaneOverlayGroupCaps          = Vc7DxgiGetMpoGroupCaps;
+        dx->pfnReserved1                              = Vc7DxgiReserved;
+        dx->pfnPresentMultiplaneOverlay               = Vc7DxgiPresentMpo;
+        dx->pfnReserved2                              = Vc7DxgiReserved;
+        dx->pfnPresent1                               = Vc7DxgiPresent1_6_1;
+        dx->pfnCheckPresentDurationSupport            = Vc7DxgiCheckPresentDuration;
+        dx->pfnTrimResidencySet                       = Vc7DxgiTrimResidencySet;
+        dx->pfnCheckMultiplaneOverlayColorSpaceSupport = Vc7DxgiCheckMpoColorSpace;
+        dx->pfnPresentMultiplaneOverlay1              = Vc7DxgiPresentMpo1_6_1;
+        dx->pfnReclaimResources1                      = Vc7DxgiReclaimResources1;
+    } else if (IS_DXGI1_5_BASE_FUNCTIONS(iface, ver) &&
+               pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6) {
+        DXGI1_5_DDI_BASE_FUNCTIONS *dx = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6;
+        dx->pfnPresent                                = Vc7DxgiPresent;
+        dx->pfnGetGammaCaps                           = Vc7DxgiGetGammaCaps;
+        dx->pfnSetDisplayMode                         = Vc7DxgiSetDisplayMode;
+        dx->pfnSetResourcePriority                    = Vc7DxgiSetResourcePriority;
+        dx->pfnQueryResourceResidency                 = Vc7DxgiQueryResourceResidency;
+        dx->pfnRotateResourceIdentities               = Vc7DxgiRotateResourceIdentities;
+        dx->pfnBlt                                    = Vc7DxgiBlt;
+        dx->pfnResolveSharedResource                  = Vc7DxgiResolveSharedResource;
+        dx->pfnBlt1                                   = Vc7DxgiBlt1;
+        dx->pfnOfferResources1                        = Vc7DxgiOfferResources1;
+        dx->pfnReclaimResources                       = Vc7DxgiReclaimResources;
+        dx->pfnGetMultiplaneOverlayCaps               = Vc7DxgiGetMpoCaps;
+        dx->pfnGetMultiplaneOverlayGroupCaps          = Vc7DxgiGetMpoGroupCaps;
+        dx->pfnReserved1                              = Vc7DxgiReserved;
+        dx->pfnPresentMultiplaneOverlay               = Vc7DxgiPresentMpo;
+        dx->pfnReserved2                              = Vc7DxgiReserved;
+        dx->pfnPresent1                               = Vc7DxgiPresent1;
+        dx->pfnCheckPresentDurationSupport            = Vc7DxgiCheckPresentDuration;
+        dx->pfnTrimResidencySet                       = Vc7DxgiTrimResidencySet;
+        dx->pfnCheckMultiplaneOverlayColorSpaceSupport = Vc7DxgiCheckMpoColorSpace;
+        dx->pfnPresentMultiplaneOverlay1              = Vc7DxgiPresentMpo1;
+        dx->pfnReclaimResources1                      = Vc7DxgiReclaimResources1;
+    } else if (IS_DXGI1_4_BASE_FUNCTIONS(iface, ver) &&
+               pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions5) {
+        DXGI1_4_DDI_BASE_FUNCTIONS *dx = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions5;
+        dx->pfnPresent                                = Vc7DxgiPresent;
+        dx->pfnGetGammaCaps                           = Vc7DxgiGetGammaCaps;
+        dx->pfnSetDisplayMode                         = Vc7DxgiSetDisplayMode;
+        dx->pfnSetResourcePriority                    = Vc7DxgiSetResourcePriority;
+        dx->pfnQueryResourceResidency                 = Vc7DxgiQueryResourceResidency;
+        dx->pfnRotateResourceIdentities               = Vc7DxgiRotateResourceIdentities;
+        dx->pfnBlt                                    = Vc7DxgiBlt;
+        dx->pfnResolveSharedResource                  = Vc7DxgiResolveSharedResource;
+        dx->pfnBlt1                                   = Vc7DxgiBlt1;
+        dx->pfnOfferResources                         = Vc7DxgiOfferResources;
+        dx->pfnReclaimResources                       = Vc7DxgiReclaimResources;
+        dx->pfnGetMultiplaneOverlayCaps               = Vc7DxgiGetMpoCaps;
+        dx->pfnGetMultiplaneOverlayGroupCaps          = Vc7DxgiGetMpoGroupCaps;
+        dx->pfnReserved1                              = Vc7DxgiReserved;
+        dx->pfnPresentMultiplaneOverlay               = Vc7DxgiPresentMpo;
+        dx->pfnReserved2                              = Vc7DxgiReserved;
+        dx->pfnPresent1                               = Vc7DxgiPresent1;
+        dx->pfnCheckPresentDurationSupport            = Vc7DxgiCheckPresentDuration;
+        dx->pfnTrimResidencySet                       = Vc7DxgiTrimResidencySet;
+        dx->pfnCheckMultiplaneOverlayColorSpaceSupport = Vc7DxgiCheckMpoColorSpace;
+        dx->pfnPresentMultiplaneOverlay1              = Vc7DxgiPresentMpo1;
+    } else {
+        DXGI_DDI_BASE_FUNCTIONS *dx = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions;
+        dx->pfnPresent                  = Vc7DxgiPresent;
+        dx->pfnGetGammaCaps             = Vc7DxgiGetGammaCaps;
+        dx->pfnSetDisplayMode           = Vc7DxgiSetDisplayMode;
+        dx->pfnSetResourcePriority      = Vc7DxgiSetResourcePriority;
+        dx->pfnQueryResourceResidency   = Vc7DxgiQueryResourceResidency;
+        dx->pfnRotateResourceIdentities = Vc7DxgiRotateResourceIdentities;
+        dx->pfnBlt                      = Vc7DxgiBlt;
+    }
+}

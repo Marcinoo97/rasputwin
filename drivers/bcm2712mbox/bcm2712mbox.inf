@@ -1,0 +1,58 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = bcm2712mbox.cat
+DriverVer   = 12/26/2026,1.0.5.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcm2712mbox.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = RasPutWin,NTARM64.10.0...16299
+
+[RasPutWin.NTARM64.10.0...16299]
+%Mbox.DeviceDesc% = Mbox_Device, ACPI\VEN_BRCM&DEV_2835
+%Mbox.DeviceDesc% = Mbox_Device, ACPI\BRCM2835
+
+[Mbox_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+bcm2712mbox.sys
+
+[Mbox_Device.NT.Services]
+AddService = bcm2712mbox,%SPSVCINST_ASSOCSERVICE%, Mbox_Service_Inst
+
+[Mbox_Service_Inst]
+DisplayName    = %Mbox.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 0               ; SERVICE_BOOT_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\bcm2712mbox.sys
+LoadOrderGroup = System Bus Extender
+
+[Mbox_Device.NT.Wdf]
+KmdfService = bcm2712mbox, mbox_wdfsect
+
+[mbox_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "RasPutWin Project"
+DiskName               = "RasPutWin BCM2712 Mailbox Driver Disk"
+Mbox.DeviceDesc        = "Broadcom BCM2712 VideoCore VII Property Mailbox"
+Mbox.SVCDESC           = "Broadcom BCM2712 VideoCore VII Mailbox Driver"

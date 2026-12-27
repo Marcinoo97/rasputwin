@@ -1,0 +1,60 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Raspberry Pi RP1 54-Pin GPIO, RIO & Padmux Controller (rp1gpio.inf)
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = rp1gpio.cat
+DriverVer   = 12/24/2026,1.0.4.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1gpio.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Rp1Gpio.DeviceDesc% = Rp1Gpio_Install, ACPI\VEN_RP1B&DEV_0003
+%Rp1Gpio.DeviceDesc% = Rp1Gpio_Install, ACPI\RP1B0003
+
+[Rp1Gpio_Install.NTARM64]
+CopyFiles = Rp1Gpio_CopyFiles
+
+[Rp1Gpio_CopyFiles]
+rp1gpio.sys
+
+[Rp1Gpio_Install.NTARM64.Services]
+AddService = rp1gpio, 0x00000002, Rp1Gpio_Service_Inst
+
+[Rp1Gpio_Service_Inst]
+DisplayName    = %Rp1Gpio.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\rp1gpio.sys
+Dependencies   = GPIOClx0101
+
+[Rp1Gpio_Install.NTARM64.Wdf]
+KmdfService = rp1gpio, Rp1Gpio_WdfSect
+
+[Rp1Gpio_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName       = "RasPutWin Project"
+MfgName            = "Raspberry Pi Ltd / RasPutWin"
+DiskName           = "RasPutWin RP1 GPIO Controller Installation Media"
+Rp1Gpio.DeviceDesc = "Raspberry Pi RP1 54-Pin GPIO & Pinmux Controller"
+Rp1Gpio.SvcDesc    = "Raspberry Pi RP1 54-Pin GPIO & Pinmux Driver"

@@ -1,0 +1,59 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Broadcom BCM2712 iproc-rng200 True Hardware RNG Driver (bcm2712rng.inf)
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = bcm2712rng.cat
+DriverVer   = 12/23/2026,1.0.1.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcm2712rng.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Bcm2712Rng.DeviceDesc% = Bcm2712Rng_Install, ACPI\VEN_BRCM&DEV_2718
+%Bcm2712Rng.DeviceDesc% = Bcm2712Rng_Install, ACPI\BRCM2718
+
+[Bcm2712Rng_Install.NTARM64]
+CopyFiles = Bcm2712Rng_CopyFiles
+
+[Bcm2712Rng_CopyFiles]
+bcm2712rng.sys
+
+[Bcm2712Rng_Install.NTARM64.Services]
+AddService = bcm2712rng, 0x00000002, Bcm2712Rng_Service_Inst
+
+[Bcm2712Rng_Service_Inst]
+DisplayName    = %Bcm2712Rng.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\bcm2712rng.sys
+
+[Bcm2712Rng_Install.NTARM64.Wdf]
+KmdfService = bcm2712rng, Bcm2712Rng_WdfSect
+
+[Bcm2712Rng_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName          = "RasPutWin Project"
+MfgName               = "Broadcom / RasPutWin"
+DiskName              = "RasPutWin BCM2712 Hardware RNG Installation Media"
+Bcm2712Rng.DeviceDesc = "Broadcom BCM2712 iproc-rng200 Hardware Random Number Generator"
+Bcm2712Rng.SvcDesc    = "Broadcom BCM2712 Hardware RNG Driver"

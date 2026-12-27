@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = rp1clk.cat
+DriverVer   = 12/23/2026,1.0.4.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1clk.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = RasPutWin,NTARM64.10.0...16299
+
+[RasPutWin.NTARM64.10.0...16299]
+%Rp1Clk.DeviceDesc% = Rp1Clk_Device, ACPI\VEN_RP1B&DEV_0001
+%Rp1Clk.DeviceDesc% = Rp1Clk_Device, ACPI\RP1B0001
+
+[Rp1Clk_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+rp1clk.sys
+
+[Rp1Clk_Device.NT.Services]
+AddService = rp1clk,%SPSVCINST_ASSOCSERVICE%, Rp1Clk_Service_Inst
+
+[Rp1Clk_Service_Inst]
+DisplayName    = %Rp1Clk.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\rp1clk.sys
+
+[Rp1Clk_Device.NT.Wdf]
+KmdfService = rp1clk, rp1clk_wdfsect
+
+[rp1clk_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "RasPutWin Project"
+DiskName               = "RasPutWin RP1 Clock Driver Disk"
+Rp1Clk.DeviceDesc      = "Raspberry Pi RP1 Clock & PLL Controller"
+Rp1Clk.SVCDESC         = "Raspberry Pi RP1 Clock & PLL Driver"

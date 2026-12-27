@@ -1,0 +1,86 @@
+;
+; brcmnvme.inf - RasPutWin BCM2712 Non-Coherent NVM Express StorPort Miniport (ARM64)
+;
+; Copyright (c) 2026 RasPutWin Project. All rights reserved.
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = SCSIAdapter
+ClassGUID   = {4D36E97B-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = brcmnvme.cat
+DriverVer   = 12/26/2026,1.6.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+BrcmNvme_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+brcmnvme.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ProviderName% = BrcmNvme,NTARM64.10.0...16299
+
+[BrcmNvme.NTARM64.10.0...16299]
+%DeviceDesc% = BrcmNvme_Inst, PCI\CC_010802
+
+[BrcmNvme_Inst.NTARM64]
+FeatureScore = 80
+CopyFiles    = BrcmNvme_CopyFiles
+
+[BrcmNvme_CopyFiles]
+brcmnvme.sys,,,0x100
+
+[BrcmNvme_Inst.NTARM64.HW]
+AddReg  = BrcmNvme_HW_AddReg
+Include = pci.inf
+Needs   = PciForceSBR.HW
+
+[BrcmNvme_HW_AddReg]
+; BCM2712 PCIe1 in ACPI mode uses legacy line-based INTx (GSI 251); disable MSI probing
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", , 0x00000010
+HKR, "Interrupt Management\MessageSignaledInterruptProperties", "MSISupported", 0x00010001, 0
+HKR, "Interrupt Management\Affinity Policy", , 0x00000010
+HKR, "Interrupt Management\Affinity Policy", "DevicePolicy", 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", "AssignmentSetOverride", 0x00000001, 04,00,00,00,00,00,00,00
+HKR, "Interrupt Management\Affinity Policy", "DevicePriority", 0x00010001, 3
+
+[BrcmNvme_Inst.NTARM64.Services]
+AddService = brcmnvme, 0x00000002, BrcmNvme_Service_Inst, BrcmNvme_EventLog_Inst
+
+[BrcmNvme_Service_Inst]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 3 ; SERVICE_ERROR_CRITICAL
+ServiceBinary  = %12%\brcmnvme.sys
+LoadOrderGroup = SCSI Miniport
+AddReg         = BrcmNvme_Parameters_AddReg
+
+[BrcmNvme_Parameters_AddReg]
+HKR, "Parameters\PnpInterface", "5", 0x00010001, 0x00000001
+HKR, "Parameters", "BusType", 0x00010001, 0x00000011 ; BusTypeNvme
+HKR, "Parameters\Device", "BusType", 0x00010001, 0x00000011 ; BusTypeNvme
+HKR, "Parameters", "IoTimeoutValue", 0x00010001, 0x0000000F
+
+[BrcmNvme_EventLog_Inst]
+AddReg = BrcmNvme_EventLog_AddReg
+
+[BrcmNvme_EventLog_AddReg]
+HKR, , "EventMessageFile", 0x00020000, "%%SystemRoot%%\System32\IoLogMsg.dll"
+HKR, , "TypesSupported", 0x00010001, 7
+
+[Strings]
+ProviderName = "RasPutWin Project"
+DiskName     = "RasPutWin BCM2712 Non-Coherent NVMe Driver Installation Media"
+DeviceDesc   = "RasPutWin BCM2712 Non-Coherent NVM Express Controller"
+ServiceDesc  = "RasPutWin BCM2712 Non-Coherent NVMe StorPort Miniport"

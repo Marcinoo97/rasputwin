@@ -1,55 +1,47 @@
-# Prerequisites
-*.d
+# Build & staging output directories
+drivers/*/out/
+drivers/thirdparty/*/
+umd/*/out/
+tools/windows/out/
+tools/windows/aria2/
+tools/windows/uup_converter/
+firmware/ftpm-el3/obj/
+firmware/third_party/*/build/
+ga_bundle/
+ga_work/
+media/
+mnt_boot/
+mnt_os/
+SymStore/
+CrashTriage/
+certs/
+build/
 
-# Object files
-*.o
-*.ko
+# Compiled binaries, symbols, and disk/archive artifacts
+*.pdb
 *.obj
-*.elf
-
-# Linker output
-*.ilk
-*.map
+*.o
 *.exp
-
-# Precompiled Headers
-*.gch
-*.pch
-
-# Libraries
 *.lib
 *.a
-*.la
-*.lo
-
-# Shared objects (inc. Windows DLLs)
 *.dll
-*.so
-*.so.*
-*.dylib
-
-# Executables
+*.sys
 *.exe
-*.out
-*.app
-*.i*86
-*.x86_64
-*.hex
+*.efi
+*.cat
+*.nativecodeanalysis.xml
+*.wim
+*.esd
+*.iso
+*.raw
+*.img
+*.zst
+*.zip
 
-# Debug files
-*.dSYM/
-*.su
-*.idb
-*.pdb
-
-# Kernel Module Compile Results
-*.mod*
-*.cmd
-.tmp_versions/
-modules.order
-Module.symvers
-Mkfile.old
-dkms.conf
-
-# debug information files
-*.dwo
+# Private keys, certificates & OS metadata
+*.pfx
+*.pvk
+*.key
+*_ed25519*
+.DS_Store
+Thumbs.db

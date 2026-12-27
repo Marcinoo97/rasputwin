@@ -1,0 +1,71 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; rasputwin_fixeddisk.inf - Optional Removable-to-Fixed Disk Filter (ARM64)
+;
+; Load manually via Windows Setup's "Load driver" UI only if you intentionally
+; want to install Windows 11 onto a removable USB thumb drive or microSD card.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = DiskDrive
+ClassGuid   = {4D36E967-E325-11CE-BFC1-08002BE10318}
+Provider    = %ProviderName%
+CatalogFile = rasputwin_fixeddisk.cat
+DriverVer   = 12/16/2026,1.0.0.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 12
+FixedDisk_CopyFiles = 12
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rasputwin_fixeddisk.sys = 1,,
+
+[Manufacturer]
+%ProviderName% = RasPutWinFixedDisk,NTARM64
+
+[RasPutWinFixedDisk.NTARM64]
+%DeviceDesc% = FixedDisk_Install, GenDisk
+
+[FixedDisk_Install.NTARM64]
+Include   = disk.inf
+Needs     = disk_install.NT
+CopyFiles = FixedDisk_CopyFiles
+
+[FixedDisk_CopyFiles]
+rasputwin_fixeddisk.sys
+
+[FixedDisk_Install.NTARM64.HW]
+AddReg = FixedDisk_HW_AddReg
+
+[FixedDisk_HW_AddReg]
+HKR,,"UpperFilters",0x00010008,"rasputwin_fixeddisk"
+
+[FixedDisk_Install.NTARM64.Services]
+Include    = disk.inf
+Needs      = disk_install.NT.Services
+AddService = rasputwin_fixeddisk,,FixedDisk_ServiceInstall
+
+[FixedDisk_ServiceInstall]
+DisplayName    = %ServiceDesc%
+ServiceType    = 1 ; SERVICE_KERNEL_DRIVER
+StartType      = 0 ; SERVICE_BOOT_START
+ErrorControl   = 1 ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %12%\rasputwin_fixeddisk.sys
+LoadOrderGroup = Filter
+
+[FixedDisk_Install.NTARM64.Wdf]
+KmdfService = rasputwin_fixeddisk, FixedDisk_wdfsect
+
+[FixedDisk_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName = "RasPutWin Project"
+DiskName     = "RasPutWin Optional Fixed-Disk Filter Media"
+DeviceDesc   = "RasPutWin Removable-to-Fixed Disk Filter (Optional USB/SD Install)"
+ServiceDesc  = "RasPutWin Removable-to-Fixed Disk Upper Filter"

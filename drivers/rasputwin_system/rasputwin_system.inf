@@ -1,0 +1,89 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Raspberry Pi 5 System & Internal Silicon Package (rasputwin_system.inf)
+; Binds firmware-owned, internal, and unpopulated BCM2712 + RP1 system nodes to NO_DRV.
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = rasputwin_system.cat
+DriverVer   = 12/24/2026,1.0.2.0
+PnpLockdown = 1
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%MfgName% = RasPutWin_System,NTARM64.10.0...16299
+
+[RasPutWin_System.NTARM64.10.0...16299]
+%Amzn0001.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_AMZN&DEV_0001
+%Amzn0001.DeviceDesc% = RasPutWin_System_Install, ACPI\AMZN0001
+%Brcm2714.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_2714
+%Brcm2714.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM2714
+%Brcm2715.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_2715
+%Brcm2715.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM2715
+%Brcm2717.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_2717
+%Brcm2717.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM2717
+%Brcm271B.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_271B
+%Brcm271B.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM271B
+%Brcm271E.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_271E
+%Brcm271E.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM271E
+%Brcm271F.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_271F
+%Brcm271F.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM271F
+%Brcm2836.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_2836
+%Brcm2836.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM2836
+%Brcm2848.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_BRCM&DEV_2848
+%Brcm2848.DeviceDesc% = RasPutWin_System_Install, ACPI\BRCM2848
+%Rp1B0008.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_0008
+%Rp1B0008.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B0008
+%Rp1B0009.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_0009
+%Rp1B0009.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B0009
+%Rp1B000B.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_000B
+%Rp1B000B.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B000B
+%Rp1B000C.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_000C
+%Rp1B000C.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B000C
+%Rp1B000D.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_000D
+%Rp1B000D.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B000D
+%Rp1B000E.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_000E
+%Rp1B000E.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B000E
+%Rp1B000F.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_000F
+%Rp1B000F.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B000F
+%Rp1B0010.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_0010
+%Rp1B0010.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B0010
+%Rp1B0011.DeviceDesc% = RasPutWin_System_Install, ACPI\VEN_RP1B&DEV_0011
+%Rp1B0011.DeviceDesc% = RasPutWin_System_Install, ACPI\RP1B0011
+
+[RasPutWin_System_Install.NTARM64]
+Include = machine.inf
+Needs   = NO_DRV
+
+[RasPutWin_System_Install.NTARM64.Services]
+Include = machine.inf
+Needs   = NO_DRV.Services
+
+[Strings]
+ProviderName        = "RasPutWin Project"
+MfgName             = "Raspberry Pi Ltd / Broadcom / RasPutWin"
+Amzn0001.DeviceDesc = "Broadcom BCM2712 PCIe ECAM Window Reservation"
+Brcm2714.DeviceDesc = "Broadcom BCM2712 AVS Ring-Oscillator & Thermal Monitor"
+Brcm2715.DeviceDesc = "Broadcom BCM2712 Boot SPI10 Controller (UEFI NVRAM & fTPM Reserved)"
+Brcm2717.DeviceDesc = "Raspberry Pi BCM2712 PiSP Camera ISP Backend (Unpopulated)"
+Brcm271B.DeviceDesc = "Broadcom BCM2712 Boot BSC I2C10 Controller (Firmware Reserved)"
+Brcm271E.DeviceDesc = "Broadcom BCM2712 VideoCore System IOMMU"
+Brcm271F.DeviceDesc = "Broadcom BCM2712 PCIe MSI-X Interrupt Controller"
+Brcm2836.DeviceDesc = "Broadcom BCM2712 1 MHz System Timer"
+Brcm2848.DeviceDesc = "Broadcom BCM2712 USB-C Synopsys DWC2 OTG Controller (Reserved)"
+Rp1B0008.DeviceDesc = "Raspberry Pi RP1 DesignWare I2S Audio Controller (Unpopulated)"
+Rp1B0009.DeviceDesc = "Raspberry Pi RP1 PWM/PDM Audio Controller (Unpopulated)"
+Rp1B000B.DeviceDesc = "Raspberry Pi RP1 Programmable I/O (PIO) Controller (Reserved)"
+Rp1B000C.DeviceDesc = "Raspberry Pi RP1 DesignWare AXI DMA Controller"
+Rp1B000D.DeviceDesc = "Raspberry Pi RP1 MIPI CSI-2 Camera Interface (Unpopulated)"
+Rp1B000E.DeviceDesc = "Raspberry Pi RP1 MIPI DSI Display Interface (Unpopulated)"
+Rp1B000F.DeviceDesc = "Raspberry Pi RP1 Composite VEC / Parallel DPI Video Controller (Unpopulated)"
+Rp1B0010.DeviceDesc = "Raspberry Pi RP1 Secondary SDIO Host Controller (Unpopulated)"
+Rp1B0011.DeviceDesc = "Raspberry Pi RP1 System Timer"

@@ -1,0 +1,761 @@
+/** @file
+ *
+ *  Raspberry Pi RP1 Southbridge Complete ACPI Device Topology
+ *
+ *  Describes all RP1 peripherals with non-overlapping BAR1 MMIO windows,
+ *  shared PCIe2 INTA# GIC interrupt (PINT), local RP1 MSI-X vector metadata,
+ *  and runtime-patched factory OTP Ethernet MAC address.
+ *
+ *  Copyright (c) 2023, Mario Bălănică <mariobalanica02@gmail.com>
+ *  Copyright (c) 2026, RasPutWin Contributors
+ *
+ *  SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ **/
+
+#include <Rp1.h>
+
+#define RP1_QWORDMEMORY_BUF(Index)                              \
+  QWordMemory (ResourceConsumer,,                               \
+    MinFixed, MaxFixed, NonCacheable, ReadWrite,                \
+    0x0, 0x0, 0x0, 0x0, 0x1,,, RB ## Index)
+
+#define RP1_QWORDMEMORY_SET(Index, Offset, Length)              \
+  CreateQwordField (RBUF, RB ## Index._MIN, MI ## Index)        \
+  CreateQwordField (RBUF, RB ## Index._MAX, MA ## Index)        \
+  CreateQwordField (RBUF, RB ## Index._LEN, LE ## Index)        \
+  LE ## Index = Length                                          \
+  MI ## Index = PBAR + Offset                                   \
+  MA ## Index = MI ## Index + LE ## Index - 1
+
+#define RP1_INTERRUPT_BUF(Index)                                \
+  Interrupt (ResourceConsumer, Level, ActiveHigh, Shared,,,     \
+             RB ## Index) { 0 }
+
+#define RP1_INTERRUPT_SET(Index)                                \
+  CreateDwordField (RBUF, RB ## Index._INT, IN ## Index)        \
+  IN ## Index = PINT
+
+#define RP1_SIMPLE_DEV(DevName, HidStr, UidVal, MmioOff, MmioLen, IrqVec) \
+  Device (DevName) {                                            \
+    Name (_HID, HidStr)                                         \
+    Name (_UID, UidVal)                                         \
+    Name (_CCA, 0x0)                                            \
+    Method (_CRS, 0, Serialized) {                              \
+      Name (RBUF, ResourceTemplate () {                         \
+        RP1_QWORDMEMORY_BUF (00)                                \
+        RP1_INTERRUPT_BUF (01)                                  \
+      })                                                        \
+      RP1_QWORDMEMORY_SET (00, MmioOff, MmioLen)                \
+      RP1_INTERRUPT_SET (01)                                    \
+      Return (RBUF)                                             \
+    }                                                           \
+    Name (_DSD, Package () {                                    \
+      ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),          \
+      Package () {                                              \
+        Package () { "rp1-irq", IrqVec }                        \
+      }                                                         \
+    })                                                          \
+  }
+
+#define RP1_CLK_DEV(DevName, HidStr, UidVal, MmioOff, MmioLen, IrqVec, ClkHz) \
+  Device (DevName) {                                            \
+    Name (_HID, HidStr)                                         \
+    Name (_UID, UidVal)                                         \
+    Name (_CCA, 0x0)                                            \
+    Method (_CRS, 0, Serialized) {                              \
+      Name (RBUF, ResourceTemplate () {                         \
+        RP1_QWORDMEMORY_BUF (00)                                \
+        RP1_INTERRUPT_BUF (01)                                  \
+      })                                                        \
+      RP1_QWORDMEMORY_SET (00, MmioOff, MmioLen)                \
+      RP1_INTERRUPT_SET (01)                                    \
+      Return (RBUF)                                             \
+    }                                                           \
+    Name (_DSD, Package () {                                    \
+      ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),          \
+      Package () {                                              \
+        Package () { "rp1-irq", IrqVec },                       \
+        Package () { "clock-frequency", ClkHz }                 \
+      }                                                         \
+    })                                                          \
+  }
+
+//
+// Synopsys DWC3 USB 3.0 xHCI Host Controllers (Inbox OS drivers bind PNP0D10)
+//
+Device (XHC0) {
+  Name (_HID, "PNP0D10")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00)
+      RP1_INTERRUPT_BUF (01)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_USBHOST0_BASE, RP1_USBHOST_SIZE)
+    RP1_INTERRUPT_SET (01)
+    Return (RBUF)
+  }
+}
+
+Device (XHC1) {
+  Name (_HID, "PNP0D10")
+  Name (_UID, 0x1)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00)
+      RP1_INTERRUPT_BUF (01)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_USBHOST1_BASE, RP1_USBHOST_SIZE)
+    RP1_INTERRUPT_SET (01)
+    Return (RBUF)
+  }
+}
+
+//
+// RP1 System Controller, Mailbox, OTP, Power, Resets & PCIe MSI-X Mux
+//
+Device (SYSC) {
+  Name (_HID, "RP1B0000")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // SYSINFO  (0x000000)
+      RP1_QWORDMEMORY_BUF (01) // SYSCFG   (0x008000) + OTP + POWER + RESETS
+      RP1_QWORDMEMORY_BUF (02) // PCIE     (0x108000) MSI-X/INTx routing
+      RP1_QWORDMEMORY_BUF (03) // WATCHDOG (0x154000)
+      RP1_QWORDMEMORY_BUF (04) // VBUSCTRL (0x170000)
+      RP1_INTERRUPT_BUF (05)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_SYSINFO_BASE,  0x004000)
+    RP1_QWORDMEMORY_SET (01, RP1_SYSCFG_BASE,   0x010000)
+    RP1_QWORDMEMORY_SET (02, RP1_PCIE_BASE,     0x004000)
+    RP1_QWORDMEMORY_SET (03, RP1_WATCHDOG_BASE, 0x004000)
+    RP1_QWORDMEMORY_SET (04, RP1_VBUSCTRL_BASE, 0x004000)
+    RP1_INTERRUPT_SET (05)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_SYSCFG }
+    }
+  })
+}
+
+//
+// RP1 Clock & PLL Generator (Clocks Main/Video, PLL Sys/Audio/Video, XOSC)
+//
+Device (CLK0) {
+  Name (_HID, "RP1B0001")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // CLOCKS_MAIN..PLL_VIDEO (0x018000..0x028037)
+      RP1_QWORDMEMORY_BUF (01) // XOSC (0x150000)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_CLOCKS_MAIN_BASE, 0x014000)
+    RP1_QWORDMEMORY_SET (01, RP1_XOSC_BASE,        0x004000)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_CLOCKS_DEFAULT },
+      Package () { "xosc-frequency", 50000000 }
+    }
+  })
+}
+
+//
+// RP1 Gigabit Ethernet Controller (Cadence GEM / MACB + BCM54213PE RGMII PHY)
+//
+Device (ETH0) {
+  Name (_HID, "RP1B0002")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  // Patched at boot by RpiPlatformDxe with 48-bit factory OTP MAC address
+  Name (MACA, 0x0000D50B98DD3AD8)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // MACB / GEM registers (0x100000)
+      RP1_QWORDMEMORY_BUF (01) // ETH_CFG              (0x104000)
+      RP1_QWORDMEMORY_BUF (02) // PADS_ETH             (0x0fc000)
+      RP1_INTERRUPT_BUF (03)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_ETH_BASE,      0x004000)
+    RP1_QWORDMEMORY_SET (01, RP1_ETH_CFG_BASE,  0x004000)
+    RP1_QWORDMEMORY_SET (02, RP1_PADS_ETH_BASE, 0x004000)
+    RP1_INTERRUPT_SET (03)
+    Return (RBUF)
+  }
+
+  Method (_DSD, 0, Serialized) {
+    Name (MACB, Package (6) { 0, 0, 0, 0, 0, 0 })
+    MACB[0] = (MACA >> 0) & 0xFF
+    MACB[1] = (MACA >> 8) & 0xFF
+    MACB[2] = (MACA >> 16) & 0xFF
+    MACB[3] = (MACA >> 24) & 0xFF
+    MACB[4] = (MACA >> 32) & 0xFF
+    MACB[5] = (MACA >> 40) & 0xFF
+
+    Return (Package () {
+      ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+      Package () {
+        Package () { "rp1-irq", RP1_INT_ETH },
+        Package () { "phy-mode", "rgmii-id" },
+        Package () { "phy-addr", 1 },
+        Package () { "phy-reset-gpio", 32 },
+        Package () { "mac-address", MACB },
+        Package () { "local-mac-address", MACB }
+      }
+    })
+  }
+}
+
+//
+// RP1 54-Pin GPIO, RIO & Pad Controller (Drives the 40-Pin Header GPIO 0..27 + Internal Banks)
+//
+Device (GPI0) {
+  Name (_HID, "RP1B0003")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // IO_BANK0..2   (0x0d0000..0x0dbfff)
+      RP1_QWORDMEMORY_BUF (01) // SYS_RIO0..2   (0x0e0000..0x0ebfff)
+      RP1_QWORDMEMORY_BUF (02) // PADS_BANK0..2 (0x0f0000..0x0fbfff)
+      RP1_INTERRUPT_BUF (03)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_IO_BANK0_BASE,   0x00c000)
+    RP1_QWORDMEMORY_SET (01, RP1_SYS_RIO0_BASE,   0x00c000)
+    RP1_QWORDMEMORY_SET (02, RP1_PADS_BANK0_BASE, 0x00c000)
+    RP1_INTERRUPT_SET (03)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "ngpios", 54 },
+      Package () { "rp1-irqs", Package () { RP1_INT_IO_BANK0, RP1_INT_IO_BANK1, RP1_INT_IO_BANK2 } }
+    }
+  })
+}
+
+//
+// RP1 Synopsys DesignWare I2C Controllers (I2C0..I2C6)
+//
+RP1_CLK_DEV (I2C0, "RP1B0004", 0x0, RP1_I2C0_BASE, 0x1000, RP1_INT_I2C0, 100000)
+RP1_CLK_DEV (I2C1, "RP1B0004", 0x1, RP1_I2C1_BASE, 0x1000, RP1_INT_I2C1, 100000)
+RP1_CLK_DEV (I2C2, "RP1B0004", 0x2, RP1_I2C2_BASE, 0x1000, RP1_INT_I2C2, 100000)
+RP1_CLK_DEV (I2C3, "RP1B0004", 0x3, RP1_I2C3_BASE, 0x1000, RP1_INT_I2C3, 100000)
+RP1_CLK_DEV (I2C4, "RP1B0004", 0x4, RP1_I2C4_BASE, 0x1000, RP1_INT_I2C4, 100000)
+RP1_CLK_DEV (I2C5, "RP1B0004", 0x5, RP1_I2C5_BASE, 0x1000, RP1_INT_I2C5, 100000)
+RP1_CLK_DEV (I2C6, "RP1B0004", 0x6, RP1_I2C6_BASE, 0x1000, RP1_INT_I2C6, 100000)
+
+//
+// RP1 Synopsys DesignWare APB SSI SPI Controllers (SPI0..SPI8)
+//
+RP1_CLK_DEV (SPI0, "RP1B0005", 0x0, RP1_SPI0_BASE, 0x0130, RP1_INT_SPI0, 200000000)
+RP1_CLK_DEV (SPI1, "RP1B0005", 0x1, RP1_SPI1_BASE, 0x0130, RP1_INT_SPI1, 200000000)
+RP1_CLK_DEV (SPI2, "RP1B0005", 0x2, RP1_SPI2_BASE, 0x0130, RP1_INT_SPI2, 200000000)
+RP1_CLK_DEV (SPI3, "RP1B0005", 0x3, RP1_SPI3_BASE, 0x0130, RP1_INT_SPI3, 200000000)
+RP1_CLK_DEV (SPI4, "RP1B0005", 0x4, RP1_SPI4_BASE, 0x0130, RP1_INT_SPI4, 200000000)
+RP1_CLK_DEV (SPI5, "RP1B0005", 0x5, RP1_SPI5_BASE, 0x0130, RP1_INT_SPI5, 200000000)
+RP1_CLK_DEV (SPI6, "RP1B0005", 0x6, RP1_SPI6_BASE, 0x0130, RP1_INT_SPI6, 200000000)
+RP1_CLK_DEV (SPI7, "RP1B0005", 0x7, RP1_SPI7_BASE, 0x0130, RP1_INT_SPI7, 200000000)
+RP1_CLK_DEV (SPI8, "RP1B0005", 0x8, RP1_SPI8_BASE, 0x0130, RP1_INT_SPI8, 200000000)
+
+//
+// RP1 ARM PL011 UART Controllers (URT0..URT5)
+//
+RP1_CLK_DEV (URT0, "RP1B0006", 0x0, RP1_UART0_BASE, 0x0100, RP1_INT_UART0, 48000000)
+RP1_CLK_DEV (URT1, "RP1B0006", 0x1, RP1_UART1_BASE, 0x0100, RP1_INT_UART1, 48000000)
+RP1_CLK_DEV (URT2, "RP1B0006", 0x2, RP1_UART2_BASE, 0x0100, RP1_INT_UART2, 48000000)
+RP1_CLK_DEV (URT3, "RP1B0006", 0x3, RP1_UART3_BASE, 0x0100, RP1_INT_UART3, 48000000)
+RP1_CLK_DEV (URT4, "RP1B0006", 0x4, RP1_UART4_BASE, 0x0100, RP1_INT_UART4, 48000000)
+RP1_CLK_DEV (URT5, "RP1B0006", 0x5, RP1_UART5_BASE, 0x0100, RP1_INT_UART5, 48000000)
+
+//
+// RP1 4-Channel PWM Controllers (PWM0 = 40-pin Header, PWM1 = 4-pin Active Cooler Fan + Tach)
+//
+RP1_SIMPLE_DEV (PWM0, "RP1B0007", 0x0, RP1_PWM0_BASE, 0x0100, RP1_INT_PWM0)
+RP1_SIMPLE_DEV (PWM1, "RP1B0007", 0x1, RP1_PWM1_BASE, 0x0100, RP1_INT_PWM1)
+
+//
+// RP1 Synopsys DesignWare I2S Digital Audio Controllers (I2S0..I2S2)
+//
+RP1_SIMPLE_DEV (I2S0, "RP1B0008", 0x0, RP1_I2S0_BASE, 0x1000, RP1_INT_I2S0)
+RP1_SIMPLE_DEV (I2S1, "RP1B0008", 0x1, RP1_I2S1_BASE, 0x1000, RP1_INT_I2S1)
+RP1_SIMPLE_DEV (I2S2, "RP1B0008", 0x2, RP1_I2S2_BASE, 0x1000, RP1_INT_I2S2)
+
+//
+// RP1 PWM Audio Out & PDM Audio In
+//
+RP1_SIMPLE_DEV (AUDO, "RP1B0009", 0x0, RP1_AUDIO_OUT_BASE, 0x4000, RP1_INT_AUDIO_OUT)
+RP1_SIMPLE_DEV (AUDI, "RP1B0009", 0x1, RP1_AUDIO_IN_BASE,  0x4000, RP1_INT_AUDIO_IN)
+
+//
+// RP1 5-Channel SAR ADC & On-Chip Temperature Sensor
+//
+RP1_SIMPLE_DEV (ADC0, "RP1B000A", 0x0, RP1_ADC_BASE, 0x4000, RP1_INT_ADC_FIFO)
+
+//
+// RP1 Programmable I/O (PIO) State Machines + 64 KB Shared SRAM
+//
+Device (PIO0) {
+  Name (_HID, "RP1B000B")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // PIO registers (0x178000)
+      RP1_QWORDMEMORY_BUF (01) // Shared SRAM   (0x400000)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_PIO_BASE,  0x000020)
+    RP1_QWORDMEMORY_SET (01, RP1_EXAC_BASE, 0x010000)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irqs", Package () { RP1_INT_PIO_0, RP1_INT_PIO_1 } }
+    }
+  })
+}
+
+//
+// RP1 Synopsys DesignWare AXI DMAC 8-Channel DMA Controller
+//
+RP1_SIMPLE_DEV (DMA0, "RP1B000C", 0x0, RP1_DMA_BASE, 0x1000, RP1_INT_DMA)
+
+//
+// RP1 Dual MIPI CSI-2 Camera Frontends (CSI0 & CSI1)
+//
+Device (CSI0) {
+  Name (_HID, "RP1B000D")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // MIPI0_CSIDMA  (0x110000)
+      RP1_QWORDMEMORY_BUF (01) // MIPI0_CSIHOST (0x114000)
+      RP1_QWORDMEMORY_BUF (02) // MIPI0_CFG     (0x120000)
+      RP1_QWORDMEMORY_BUF (03) // MIPI0_ISP     (0x124000)
+      RP1_INTERRUPT_BUF (04)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_MIPI0_CSIDMA_BASE,  0x000100)
+    RP1_QWORDMEMORY_SET (01, RP1_MIPI0_CSIHOST_BASE, 0x000100)
+    RP1_QWORDMEMORY_SET (02, RP1_MIPI0_CFG_BASE,     0x000100)
+    RP1_QWORDMEMORY_SET (03, RP1_MIPI0_ISP_BASE,     0x001000)
+    RP1_INTERRUPT_SET (04)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_MIPI0 }
+    }
+  })
+}
+
+Device (CSI1) {
+  Name (_HID, "RP1B000D")
+  Name (_UID, 0x1)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // MIPI1_CSIDMA  (0x128000)
+      RP1_QWORDMEMORY_BUF (01) // MIPI1_CSIHOST (0x12c000)
+      RP1_QWORDMEMORY_BUF (02) // MIPI1_CFG     (0x138000)
+      RP1_QWORDMEMORY_BUF (03) // MIPI1_ISP     (0x13c000)
+      RP1_INTERRUPT_BUF (04)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_MIPI1_CSIDMA_BASE,  0x000100)
+    RP1_QWORDMEMORY_SET (01, RP1_MIPI1_CSIHOST_BASE, 0x000100)
+    RP1_QWORDMEMORY_SET (02, RP1_MIPI1_CFG_BASE,     0x000100)
+    RP1_QWORDMEMORY_SET (03, RP1_MIPI1_ISP_BASE,     0x001000)
+    RP1_INTERRUPT_SET (04)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_MIPI1 }
+    }
+  })
+}
+
+//
+// RP1 Dual MIPI DSI Display Interfaces (DSI0 & DSI1)
+//
+Device (DSI0) {
+  Name (_HID, "RP1B000E")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // MIPI0_DSIDMA  (0x118000)
+      RP1_QWORDMEMORY_BUF (01) // MIPI0_DSIHOST (0x11c000)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_MIPI0_DSIDMA_BASE,  0x001000)
+    RP1_QWORDMEMORY_SET (01, RP1_MIPI0_DSIHOST_BASE, 0x001000)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_MIPI0 },
+      Package () { "mipi-cfg-offset", RP1_MIPI0_CFG_BASE }
+    }
+  })
+}
+
+Device (DSI1) {
+  Name (_HID, "RP1B000E")
+  Name (_UID, 0x1)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // MIPI1_DSIDMA  (0x130000)
+      RP1_QWORDMEMORY_BUF (01) // MIPI1_DSIHOST (0x134000)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_MIPI1_DSIDMA_BASE,  0x001000)
+    RP1_QWORDMEMORY_SET (01, RP1_MIPI1_DSIHOST_BASE, 0x001000)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_MIPI1 },
+      Package () { "mipi-cfg-offset", RP1_MIPI1_CFG_BASE }
+    }
+  })
+}
+
+//
+// RP1 Composite Video Encoder (VEC0) & 24-bit Parallel RGB DPI Display (DPI0)
+//
+Device (VEC0) {
+  Name (_HID, "RP1B000F")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // VIDEO_OUT_VEC (0x144000)
+      RP1_QWORDMEMORY_BUF (01) // VIDEO_OUT_CFG (0x140000)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_VIDEO_OUT_VEC_BASE, 0x001000)
+    RP1_QWORDMEMORY_SET (01, RP1_VIDEO_OUT_CFG_BASE, 0x001000)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_VIDEO_OUT }
+    }
+  })
+}
+
+Device (DPI0) {
+  Name (_HID, "RP1B000F")
+  Name (_UID, 0x1)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00) // VIDEO_OUT_DPI (0x148000)
+      RP1_INTERRUPT_BUF (01)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_VIDEO_OUT_DPI_BASE, 0x001000)
+    RP1_INTERRUPT_SET (01)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_VIDEO_OUT },
+      Package () { "video-cfg-offset", RP1_VIDEO_OUT_CFG_BASE }
+    }
+  })
+}
+
+//
+// RP1 Secondary DWCMSHC SDIO Controllers (SDI0 & SDI1)
+//
+Device (SDI0) {
+  Name (_HID, "RP1B0010")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00)
+      RP1_QWORDMEMORY_BUF (01)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_SDIO0_BASE,     0x000100)
+    RP1_QWORDMEMORY_SET (01, RP1_SDIO0_CFG_BASE, 0x000100)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_SDIO0 }
+    }
+  })
+}
+
+Device (SDI1) {
+  Name (_HID, "RP1B0010")
+  Name (_UID, 0x1)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00)
+      RP1_QWORDMEMORY_BUF (01)
+      RP1_INTERRUPT_BUF (02)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_SDIO1_BASE,     0x000100)
+    RP1_QWORDMEMORY_SET (01, RP1_SDIO1_CFG_BASE, 0x000100)
+    RP1_INTERRUPT_SET (02)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irq", RP1_INT_SDIO1 }
+    }
+  })
+}
+
+//
+// RP1 Hardware Timer
+//
+Device (TMR0) {
+  Name (_HID, "RP1B0011")
+  Name (_UID, 0x0)
+  Name (_CCA, 0x0)
+
+  Method (_CRS, 0, Serialized) {
+    Name (RBUF, ResourceTemplate () {
+      RP1_QWORDMEMORY_BUF (00)
+      RP1_INTERRUPT_BUF (01)
+    })
+    RP1_QWORDMEMORY_SET (00, RP1_TIMER_BASE, 0x000100)
+    RP1_INTERRUPT_SET (01)
+    Return (RBUF)
+  }
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "rp1-irqs", Package () { RP1_INT_TIMER_0, RP1_INT_TIMER_1, RP1_INT_TIMER_2, RP1_INT_TIMER_3 } }
+    }
+  })
+}
+
+//
+// Windows Resource Hub Proxy (ACPI\MSFT8000 -> rhproxy.sys)
+// Exposes all 28 external 40-pin header GPIO lines (GPIO 0..27) and general-purpose
+// RP1 header I2C (I2C0..3), SPI (SPI0,1,2,3,5), and UART (UART0..4) buses.
+//
+#define RP1_RHPX_GPIO_PIN(PinNum)                                               \
+  GpioIo (Shared, PullDefault, 0, 0, IoRestrictionNone,                         \
+    "\\_SB.RP1B.GPI0", 0, ResourceConsumer, , ) { PinNum }                      \
+  GpioInt (Edge, ActiveBoth, Shared, PullDefault, 0,                            \
+    "\\_SB.RP1B.GPI0", 0, ResourceConsumer, , ) { PinNum }
+
+Device (RHPX) {
+  Name (_HID, "MSFT8000")
+  Name (_CID, "MSFT8000")
+  Name (_UID, 0x1)
+
+  Name (_CRS, ResourceTemplate () {
+    // Index 0..3: 40-pin header RP1 DesignWare I2C buses (I2C0..I2C3)
+    I2cSerialBusV2 (0x0000, ControllerInitiated, 400000, AddressingMode7Bit,
+      "\\_SB.RP1B.I2C0", 0x00, ResourceConsumer, , Exclusive,)
+    I2cSerialBusV2 (0x0000, ControllerInitiated, 400000, AddressingMode7Bit,
+      "\\_SB.RP1B.I2C1", 0x00, ResourceConsumer, , Exclusive,)
+    I2cSerialBusV2 (0x0000, ControllerInitiated, 400000, AddressingMode7Bit,
+      "\\_SB.RP1B.I2C2", 0x00, ResourceConsumer, , Exclusive,)
+    I2cSerialBusV2 (0x0000, ControllerInitiated, 400000, AddressingMode7Bit,
+      "\\_SB.RP1B.I2C3", 0x00, ResourceConsumer, , Exclusive,)
+
+    // Index 4..5: SPI0 (GPIO 9..11 MISO/MOSI/SCLK, CE0=GPIO 8, CE1=GPIO 7)
+    SpiSerialBusV2 (0, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI0", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (1, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI0", 0, ResourceConsumer, , Exclusive,)
+
+    // Index 6..8: SPI1 (GPIO 19..21 MISO/MOSI/SCLK, CE0=GPIO 18, CE1=GPIO 17, CE2=GPIO 16)
+    SpiSerialBusV2 (0, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI1", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (1, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI1", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (2, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI1", 0, ResourceConsumer, , Exclusive,)
+
+    // Index 9..10: SPI2 (GPIO 1..3 MISO/MOSI/SCLK, CE0=GPIO 0, CE1=GPIO 24)
+    SpiSerialBusV2 (0, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI2", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (1, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI2", 0, ResourceConsumer, , Exclusive,)
+
+    // Index 11..12: SPI3 (GPIO 5..7 MISO/MOSI/SCLK, CE0=GPIO 4, CE1=GPIO 25)
+    SpiSerialBusV2 (0, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI3", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (1, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI3", 0, ResourceConsumer, , Exclusive,)
+
+    // Index 13..14: SPI5 (GPIO 13..15 MISO/MOSI/SCLK, CE0=GPIO 12, CE1=GPIO 26)
+    SpiSerialBusV2 (0, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI5", 0, ResourceConsumer, , Exclusive,)
+    SpiSerialBusV2 (1, PolarityLow, FourWireMode, 8, ControllerInitiated,
+      4000000, ClockPolarityLow, ClockPhaseFirst,
+      "\\_SB.RP1B.SPI5", 0, ResourceConsumer, , Exclusive,)
+
+    // Index 15..19: 40-pin header RP1 PL011 UART buses (UART0..UART4)
+    UartSerialBusV2 (115200, DataBitsEight, StopBitsOne, 0xC0, LittleEndian,
+      ParityTypeNone, FlowControlNone, 32, 32,
+      "\\_SB.RP1B.URT0", 0, ResourceConsumer, , Exclusive,)
+    UartSerialBusV2 (115200, DataBitsEight, StopBitsOne, 0xC0, LittleEndian,
+      ParityTypeNone, FlowControlNone, 32, 32,
+      "\\_SB.RP1B.URT1", 0, ResourceConsumer, , Exclusive,)
+    UartSerialBusV2 (115200, DataBitsEight, StopBitsOne, 0xC0, LittleEndian,
+      ParityTypeNone, FlowControlNone, 32, 32,
+      "\\_SB.RP1B.URT2", 0, ResourceConsumer, , Exclusive,)
+    UartSerialBusV2 (115200, DataBitsEight, StopBitsOne, 0xC0, LittleEndian,
+      ParityTypeNone, FlowControlNone, 32, 32,
+      "\\_SB.RP1B.URT3", 0, ResourceConsumer, , Exclusive,)
+    UartSerialBusV2 (115200, DataBitsEight, StopBitsOne, 0xC0, LittleEndian,
+      ParityTypeNone, FlowControlNone, 32, 32,
+      "\\_SB.RP1B.URT4", 0, ResourceConsumer, , Exclusive,)
+
+    // All 28 external 40-pin header GPIO lines (RP1 Bank 0 GPIO 0..27)
+    RP1_RHPX_GPIO_PIN (0)
+    RP1_RHPX_GPIO_PIN (1)
+    RP1_RHPX_GPIO_PIN (2)
+    RP1_RHPX_GPIO_PIN (3)
+    RP1_RHPX_GPIO_PIN (4)
+    RP1_RHPX_GPIO_PIN (5)
+    RP1_RHPX_GPIO_PIN (6)
+    RP1_RHPX_GPIO_PIN (7)
+    RP1_RHPX_GPIO_PIN (8)
+    RP1_RHPX_GPIO_PIN (9)
+    RP1_RHPX_GPIO_PIN (10)
+    RP1_RHPX_GPIO_PIN (11)
+    RP1_RHPX_GPIO_PIN (12)
+    RP1_RHPX_GPIO_PIN (13)
+    RP1_RHPX_GPIO_PIN (14)
+    RP1_RHPX_GPIO_PIN (15)
+    RP1_RHPX_GPIO_PIN (16)
+    RP1_RHPX_GPIO_PIN (17)
+    RP1_RHPX_GPIO_PIN (18)
+    RP1_RHPX_GPIO_PIN (19)
+    RP1_RHPX_GPIO_PIN (20)
+    RP1_RHPX_GPIO_PIN (21)
+    RP1_RHPX_GPIO_PIN (22)
+    RP1_RHPX_GPIO_PIN (23)
+    RP1_RHPX_GPIO_PIN (24)
+    RP1_RHPX_GPIO_PIN (25)
+    RP1_RHPX_GPIO_PIN (26)
+    RP1_RHPX_GPIO_PIN (27)
+  })
+
+  Name (_DSD, Package () {
+    ToUUID ("daffd814-6eba-4d8c-8a91-bc9bbf4aa301"),
+    Package () {
+      Package () { "bus-I2C-I2C0", Package () { 0 } },
+      Package () { "bus-I2C-I2C1", Package () { 1 } },
+      Package () { "bus-I2C-I2C2", Package () { 2 } },
+      Package () { "bus-I2C-I2C3", Package () { 3 } },
+
+      Package () { "bus-SPI-SPI0", Package () { 4, 5 } },
+      Package () { "SPI0-MinClockInHz", 100000 },
+      Package () { "SPI0-MaxClockInHz", 50000000 },
+      Package () { "SPI0-SupportedDataBitLengths", Package () { 8, 16, 32 } },
+
+      Package () { "bus-SPI-SPI1", Package () { 6, 7, 8 } },
+      Package () { "SPI1-MinClockInHz", 100000 },
+      Package () { "SPI1-MaxClockInHz", 50000000 },
+      Package () { "SPI1-SupportedDataBitLengths", Package () { 8, 16, 32 } },
+
+      Package () { "bus-SPI-SPI2", Package () { 9, 10 } },
+      Package () { "SPI2-MinClockInHz", 100000 },
+      Package () { "SPI2-MaxClockInHz", 50000000 },
+      Package () { "SPI2-SupportedDataBitLengths", Package () { 8, 16, 32 } },
+
+      Package () { "bus-SPI-SPI3", Package () { 11, 12 } },
+      Package () { "SPI3-MinClockInHz", 100000 },
+      Package () { "SPI3-MaxClockInHz", 50000000 },
+      Package () { "SPI3-SupportedDataBitLengths", Package () { 8, 16, 32 } },
+
+      Package () { "bus-SPI-SPI5", Package () { 13, 14 } },
+      Package () { "SPI5-MinClockInHz", 100000 },
+      Package () { "SPI5-MaxClockInHz", 50000000 },
+      Package () { "SPI5-SupportedDataBitLengths", Package () { 8, 16, 32 } },
+
+      Package () { "bus-UART-UART0", Package () { 15 } },
+      Package () { "bus-UART-UART1", Package () { 16 } },
+      Package () { "bus-UART-UART2", Package () { 17 } },
+      Package () { "bus-UART-UART3", Package () { 18 } },
+      Package () { "bus-UART-UART4", Package () { 19 } },
+
+      Package () { "GPIO-PinCount", 28 },
+      Package () { "GPIO-UseDescriptorPinNumbers", 1 },
+      Package () { "GPIO-SupportedDriveModes", 0x0F }
+    }
+  })
+}

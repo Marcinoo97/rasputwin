@@ -1,0 +1,60 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Raspberry Pi RP1 ARM PL011-AXI SerCx2 UART Driver (rp1uart.inf)
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = rp1uart.cat
+DriverVer   = 12/24/2026,1.0.3.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1uart.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Rp1Uart.DeviceDesc% = Rp1Uart_Install, ACPI\VEN_RP1B&DEV_0006
+%Rp1Uart.DeviceDesc% = Rp1Uart_Install, ACPI\RP1B0006
+
+[Rp1Uart_Install.NTARM64]
+CopyFiles = Rp1Uart_CopyFiles
+
+[Rp1Uart_CopyFiles]
+rp1uart.sys
+
+[Rp1Uart_Install.NTARM64.Services]
+AddService = rp1uart, 0x00000002, Rp1Uart_Service_Inst
+
+[Rp1Uart_Service_Inst]
+DisplayName    = %Rp1Uart.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\rp1uart.sys
+Dependencies   = SerCx2
+
+[Rp1Uart_Install.NTARM64.Wdf]
+KmdfService = rp1uart, Rp1Uart_WdfSect
+
+[Rp1Uart_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName       = "RasPutWin Project"
+MfgName            = "Raspberry Pi Ltd / RasPutWin"
+DiskName           = "RasPutWin RP1 PL011 UART Installation Media"
+Rp1Uart.DeviceDesc = "Raspberry Pi RP1 PL011-AXI UART Controller"
+Rp1Uart.SvcDesc    = "Raspberry Pi RP1 UART Controller Driver"

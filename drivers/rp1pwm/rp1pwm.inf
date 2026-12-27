@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = rp1pwm.cat
+DriverVer   = 12/23/2026,1.0.5.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1pwm.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = RasPutWin,NTARM64.10.0...16299
+
+[RasPutWin.NTARM64.10.0...16299]
+%Rp1Pwm.DeviceDesc% = Rp1Pwm_Device, ACPI\VEN_RP1B&DEV_0007
+%Rp1Pwm.DeviceDesc% = Rp1Pwm_Device, ACPI\RP1B0007
+
+[Rp1Pwm_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+rp1pwm.sys
+
+[Rp1Pwm_Device.NT.Services]
+AddService = rp1pwm,%SPSVCINST_ASSOCSERVICE%, Rp1Pwm_Service_Inst
+
+[Rp1Pwm_Service_Inst]
+DisplayName    = %Rp1Pwm.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\rp1pwm.sys
+
+[Rp1Pwm_Device.NT.Wdf]
+KmdfService = rp1pwm, rp1pwm_wdfsect
+
+[rp1pwm_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "RasPutWin Project"
+DiskName               = "RasPutWin RP1 PWM & Active Cooling Driver Disk"
+Rp1Pwm.DeviceDesc      = "Raspberry Pi RP1 PWM & Active Thermal Fan Controller"
+Rp1Pwm.SVCDESC         = "Raspberry Pi RP1 PWM & Fan Driver"

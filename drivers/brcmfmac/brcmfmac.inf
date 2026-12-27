@@ -1,0 +1,139 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Cypress / Infineon CYW43455 802.11ac Dual-Band Wi-Fi Driver (brcmfmac.inf)
+; Native Windows 11 ARM64 WifiCx 1.1 + NetAdapterCx 2.1 WLAN Driver for Raspberry Pi 5
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = brcmfmac.cat
+DriverVer   = 12/27/2026,1.0.48.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir   = 13
+BrcmFmac_CopySys = 13
+BrcmFmac_CopyFw  = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+brcmfmac.sys              = 1,,
+cyfmac43455-sdio.clm_blob = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%BrcmFmac.DeviceDesc% = BrcmFmac_Device, SD\VID_02D0&PID_4345&FN_2
+
+[BrcmFmac_Device.NT]
+Characteristics     = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType             = 15   ; PNPBus (SDIO)
+*IfType             = 71   ; IF_TYPE_IEEE80211
+*MediaType          = 16   ; NdisMediumNative802_11
+*PhysicalMediaType  = 9    ; NdisPhysicalMediumNative802_11
+AddReg              = BrcmFmac_AddReg
+CopyFiles           = BrcmFmac_CopySys, BrcmFmac_CopyFw
+
+[BrcmFmac_CopySys]
+brcmfmac.sys
+
+[BrcmFmac_CopyFw]
+cyfmac43455-sdio.clm_blob
+
+[BrcmFmac_AddReg]
+HKR, Ndi,              Service,                   0,          "brcmfmac"
+HKR, Ndi\Interfaces,   UpperRange,                0,          "ndis5"
+HKR, Ndi\Interfaces,   LowerRange,                0,          "wlan,ethernet"
+HKR, ,                 *SelectiveSuspend,         0,          "0"
+HKR, NetworkInterface, *IfConnectorPresent,       0x00010001, 1
+HKR, NetworkInterface, *ConnectionType,           0x00010001, 1
+HKR, NetworkInterface, *DirectionType,            0x00010001, 0
+HKR, NetworkInterface, *AccessType,               0x00010001, 2
+HKR, NetworkInterface, *HardwareLoopback,         0x00010001, 0
+HKR, ,                 NumberOfNetworkInterfaces, 0x00010001, 11
+
+; MAC Address Override
+HKR, Ndi\params\NetworkAddress,       ParamDesc, 0, %NetworkAddressDesc%
+HKR, Ndi\params\NetworkAddress,       Type,      0, "edit"
+HKR, Ndi\params\NetworkAddress,       LimitText, 0, "12"
+HKR, Ndi\params\NetworkAddress,       UpperCase, 0, "1"
+HKR, Ndi\params\NetworkAddress,       Optional,  0, "1"
+
+; Preferred Band
+HKR, Ndi\params\BandPreference,       ParamDesc, 0, %BandPrefDesc%
+HKR, Ndi\params\BandPreference,       Default,   0, "0"
+HKR, Ndi\params\BandPreference,       Type,      0, "enum"
+HKR, Ndi\params\BandPreference\enum,  "0",       0, %BandAutoDesc%
+HKR, Ndi\params\BandPreference\enum,  "1",       0, %BandPref5Desc%
+HKR, Ndi\params\BandPreference\enum,  "2",       0, %BandPref24Desc%
+HKR, Ndi\params\BandPreference\enum,  "3",       0, %BandOnly5Desc%
+HKR, Ndi\params\BandPreference\enum,  "4",       0, %BandOnly24Desc%
+
+; Power Saving Mode
+HKR, Ndi\params\PowerSaveMode,        ParamDesc, 0, %PowerSaveDesc%
+HKR, Ndi\params\PowerSaveMode,        Default,   0, "0"
+HKR, Ndi\params\PowerSaveMode,        Type,      0, "enum"
+HKR, Ndi\params\PowerSaveMode\enum,   "0",       0, %PowerPerfDesc%
+HKR, Ndi\params\PowerSaveMode\enum,   "1",       0, %PowerBalDesc%
+
+; Roaming Aggressiveness
+HKR, Ndi\params\RoamTrigger,          ParamDesc, 0, %RoamDesc%
+HKR, Ndi\params\RoamTrigger,          Default,   0, "0"
+HKR, Ndi\params\RoamTrigger,          Type,      0, "enum"
+HKR, Ndi\params\RoamTrigger\enum,     "0",       0, %RoamDisabledDesc%
+HKR, Ndi\params\RoamTrigger\enum,     "1",       0, %RoamLowDesc%
+HKR, Ndi\params\RoamTrigger\enum,     "2",       0, %RoamMedDesc%
+HKR, Ndi\params\RoamTrigger\enum,     "3",       0, %RoamHighDesc%
+
+[BrcmFmac_Device.NT.HW]
+AddReg = BrcmFmac_Hw_AddReg
+
+[BrcmFmac_Hw_AddReg]
+; Disable OS S0 idle power-off that can cycle CYW43455 WL_ON unexpectedly
+HKR, , PnPCapabilities, 0x00010001, 0x00000018
+
+[BrcmFmac_Device.NT.Services]
+AddService = brcmfmac, 0x00000002, BrcmFmac_Service_Inst
+
+[BrcmFmac_Service_Inst]
+DisplayName    = %BrcmFmac.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\brcmfmac.sys
+LoadOrderGroup = NDIS
+
+[BrcmFmac_Device.NT.Wdf]
+KmdfService = brcmfmac, BrcmFmac_WdfSect
+
+[BrcmFmac_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName        = "RasPutWin Project"
+MfgName             = "Infineon / Cypress / Broadcom"
+DiskName            = "RasPutWin CYW43455 802.11ac Wi-Fi Installation Media"
+BrcmFmac.DeviceDesc = "Raspberry Pi 5 CYW43455 802.11ac Wireless LAN Adapter"
+BrcmFmac.SvcDesc    = "RasPutWin CYW43455 802.11ac WifiCx Driver"
+NetworkAddressDesc  = "Network Address (MAC Override)"
+BandPrefDesc        = "Preferred Band"
+BandAutoDesc        = "No Preference (Dual-Band Auto)"
+BandPref24Desc      = "Prefer 2.4 GHz Band"
+BandPref5Desc       = "Prefer 5 GHz Band"
+BandOnly24Desc      = "2.4 GHz Band Only"
+BandOnly5Desc       = "5 GHz Band Only"
+PowerSaveDesc       = "Power Saving Mode"
+PowerPerfDesc       = "Maximum Performance"
+PowerBalDesc        = "Balanced Power Save"
+RoamDesc            = "Roaming Aggressiveness"
+RoamDisabledDesc    = "Disabled (OS-Managed)"
+RoamLowDesc         = "Low (-75 dBm)"
+RoamMedDesc         = "Medium (-70 dBm)"
+RoamHighDesc        = "High (-65 dBm)"

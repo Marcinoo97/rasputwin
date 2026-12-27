@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = rp1bus.cat
+DriverVer   = 12/23/2026,1.0.1.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1bus.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%Rp1Bus.DeviceDesc% = Rp1Bus_Device, PCI\VEN_1DE4&DEV_0001
+
+[Rp1Bus_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+rp1bus.sys
+
+[Rp1Bus_Device.NT.Services]
+AddService = rp1bus,%SPSVCINST_ASSOCSERVICE%, Rp1Bus_Service_Inst
+
+[Rp1Bus_Service_Inst]
+DisplayName    = %Rp1Bus.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 0               ; SERVICE_BOOT_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\rp1bus.sys
+LoadOrderGroup = System Bus Extender
+
+[Rp1Bus_Device.NT.Wdf]
+KmdfService = rp1bus, rp1bus_wdfsect
+
+[rp1bus_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "RasPutWin Project"
+DiskName               = "RasPutWin RP1 Southbridge Installation Disk"
+Rp1Bus.DeviceDesc      = "Raspberry Pi 5 RP1 Southbridge PCIe Endpoint"
+Rp1Bus.SVCDESC         = "Raspberry Pi 5 RP1 Southbridge PCIe Driver"

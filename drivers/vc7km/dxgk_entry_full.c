@@ -1,0 +1,2250 @@
+/*
+ * RasPutWin - Full WDDM 2.7 (HwSchMode = 0) Miniport Entry & DDIs (dxgk_entry_full.c)
+ *
+ * Implements:
+ *   - Unified DriverEntry dispatching WddmMode=0 (M1 KMDOD) vs WddmMode=1 (M2.1 Full WDDM 2.7)
+ *   - DXGKDDI_INTERFACE_VERSION_WDDM2_7 (0xC004) DRIVER_INITIALIZATION_DATA
+ *   - VidMm Segments (Seg 1: 64 MB 40-bit AXI DirectFlip carveout; Seg 2: 1 GB Implicit SysMem)
+ *   - 31-bit 2-level 4-KB GpuMmu (PageTableSegmentId=0, <= 4 KB per level, CPU_VIRTUAL)
+ *   - Allocation/Device/Context/Process lifecycle & StandardAllocations (SharedPrimary/Shadow/Staging/GDI)
+ *   - BuildPagingBuffer (UpdatePageTable, FlushTlb, TransferVirtual, FillVirtual, SignalMonitoredFence)
+ *   - DIRQL-safe SetVidPnSourceAddress, ControlInterrupt2/3, Monitored Fences, and Per-Engine TDR
+ *
+ * Copyright (c) 2026, RasPutWin Project.
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ */
+
+#include "vc7km.h"
+
+ULONG_PTR g_Vc7DriverImageBase = 0;
+
+static DXGKDDI_QUERYADAPTERINFO                  Vc7QueryAdapterInfoFull;
+static DXGKDDI_GETNODEMETADATA                   Vc7GetNodeMetadata;
+static DXGKDDI_CREATEPROCESS                     Vc7CreateProcess;
+static DXGKDDI_DESTROYPROCESS                    Vc7DestroyProcess;
+static DXGKDDI_GETROOTPAGETABLESIZE              Vc7GetRootPageTableSize;
+static DXGKDDI_SETROOTPAGETABLE                  Vc7SetRootPageTable;
+static DXGKDDI_CREATEDEVICE                      Vc7CreateDevice;
+static DXGKDDI_DESTROYDEVICE                     Vc7DestroyDevice;
+static DXGKDDI_CREATECONTEXT                     Vc7CreateContext;
+static DXGKDDI_DESTROYCONTEXT                    Vc7DestroyContext;
+static DXGKDDI_GETSTANDARDALLOCATIONDRIVERDATA   Vc7GetStandardAllocationDriverData;
+static DXGKDDI_CREATEALLOCATION                  Vc7CreateAllocation;
+static DXGKDDI_DESTROYALLOCATION                 Vc7DestroyAllocation;
+static DXGKDDI_DESCRIBEALLOCATION                Vc7DescribeAllocation;
+static DXGKDDI_OPENALLOCATIONINFO                Vc7OpenAllocation;
+static DXGKDDI_CLOSEALLOCATION                   Vc7CloseAllocation;
+static DXGKDDI_BUILDPAGINGBUFFER                 Vc7BuildPagingBuffer;
+static DXGKDDI_SIGNALMONITOREDFENCE              Vc7SignalMonitoredFence;
+static DXGKDDI_SUBMITCOMMANDVIRTUAL              Vc7SubmitCommandVirtual;
+static DXGKDDI_VALIDATESUBMITCOMMAND             Vc7ValidateSubmitCommand;
+static DXGKDDI_PREEMPTCOMMAND                    Vc7PreemptCommand;
+static DXGKDDI_CANCELCOMMAND                     Vc7CancelCommand;
+static DXGKDDI_QUERYCURRENTFENCE                 Vc7QueryCurrentFence;
+static DXGKDDI_RENDER                            Vc7Render;
+static DXGKDDI_PRESENT                           Vc7Present;
+static DXGKDDI_PATCH                             Vc7Patch;
+static DXGKDDI_SUBMITCOMMAND                     Vc7SubmitCommandLegacy;
+static DXGKDDI_ACQUIRESWIZZLINGRANGE             Vc7AcquireSwizzlingRange;
+static DXGKDDI_RELEASESWIZZLINGRANGE             Vc7ReleaseSwizzlingRange;
+static DXGKDDI_QUERYDEPENDENTENGINEGROUP         Vc7QueryDependentEngineGroup;
+static DXGKDDI_QUERYENGINESTATUS                 Vc7QueryEngineStatus;
+static DXGKDDI_RESETENGINE                       Vc7ResetEngine;
+static DXGKDDI_RESETFROMTIMEOUT                  Vc7ResetFromTimeout;
+static DXGKDDI_RESTARTFROMTIMEOUT                Vc7RestartFromTimeout;
+static DXGKDDI_CALIBRATEGPUCLOCK                 Vc7CalibrateGpuClock;
+static DXGKDDI_SETSTABLEPOWERSTATE               Vc7SetStablePowerState;
+static DXGKDDI_FORMATHISTORYBUFFER               Vc7FormatHistoryBuffer;
+static DXGKDDI_SETVIDPNSOURCEADDRESS                               Vc7SetVidPnSourceAddress;
+static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY          Vc7SetVidPnSourceAddressMpo1;
+static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2         Vc7SetVidPnSourceAddressMpo2;
+static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3         Vc7SetVidPnSourceAddressMpo3;
+static DXGKDDI_CONTROLINTERRUPT2                                   Vc7ControlInterrupt2;
+static DXGKDDI_CONTROLINTERRUPT3                 Vc7ControlInterrupt3;
+static DXGKDDI_RECOMMENDVIDPNTOPOLOGY            Vc7RecommendVidPnTopology;
+static DXGKDDI_UPDATEMONITORLINKINFO             Vc7UpdateMonitorLinkInfo;
+static DXGKDDI_STOPCAPTURE                       Vc7StopCapture;
+static DXGKDDI_QUERYDIAGNOSTICTYPESSUPPORT       Vc7QueryDiagnosticTypesSupport;
+static DXGKDDI_CONTROLDIAGNOSTICREPORTING        Vc7ControlDiagnosticReporting;
+static DXGKDDI_COLLECTDIAGNOSTICINFO             Vc7CollectDiagnosticInfo;
+static DXGKDDI_BEGINEXCLUSIVEACCESS              Vc7BeginExclusiveAccess;
+static DXGKDDI_ENDEXCLUSIVEACCESS                Vc7EndExclusiveAccess;
+
+/* =========================================================================
+ * QueryAdapterInfo (WDDM 2.7)
+ * ========================================================================= */
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7QueryAdapterInfoFull(
+    VOID *MiniportDeviceContext,
+    CONST DXGKARG_QUERYADAPTERINFO *pQueryAdapterInfo
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)MiniportDeviceContext;
+
+    if (ext == NULL || pQueryAdapterInfo == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ext->LastQaiType = (ULONG)pQueryAdapterInfo->Type;
+    ext->LastDdiId   = 0x100UL;
+
+    switch (pQueryAdapterInfo->Type) {
+    case DXGKQAITYPE_WDDMDEVICECAPS: {
+        /* Queried AFTER AddDevice and BEFORE StartDevice on WDDM 2.6+ */
+        DXGK_WDDMDEVICECAPS *caps = (DXGK_WDDMDEVICECAPS *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 0, VC7_TRACE_YELLOW);
+        if (caps == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_WDDMDEVICECAPS)) {
+            Vc7TraceSlot(ext, 0, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(caps, pQueryAdapterInfo->OutputDataSize);
+        caps->WDDMVersion = DXGKDDI_WDDMv2_7;
+        Vc7TraceSlot(ext, 0, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_DRIVERCAPS: {
+        DXGK_DRIVERCAPS *caps = (DXGK_DRIVERCAPS *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 5, VC7_TRACE_YELLOW);
+        if (caps == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DRIVERCAPS)) {
+            Vc7TraceSlot(ext, 5, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(caps, pQueryAdapterInfo->OutputDataSize);
+        caps->HighestAcceptableAddress.QuadPart            = 0xFFFFFFFFFFULL;
+        caps->MaxAllocationListSlotId                      = 256;
+        caps->ApertureSegmentCommitLimit                   = (ext->SysApertureBytes != 0)
+                                                                 ? ext->SysApertureBytes
+                                                                 : (SIZE_T)VC7_SYS_APERTURE_BYTES;
+        caps->MaxPointerWidth                              = VC7_CURSOR_MAX_DIM;
+        caps->MaxPointerHeight                             = VC7_CURSOR_MAX_DIM;
+        caps->PointerCaps.Monochrome                       = 1;
+        caps->PointerCaps.Color                            = 1;
+        caps->PointerCaps.MaskedColor                      = 0;
+        caps->MaxQueuedFlipOnVSync                         = 1;
+        caps->FlipCaps.FlipOnVSyncMmIo                     = 1;
+        caps->FlipCaps.FlipImmediateMmIo                   = 1;
+        caps->FlipCaps.FlipIndependent                     = 1;
+        caps->PresentationCaps.SupportKernelModeCommandBuffer = 0; /* M2.1: WARP into Segment 1 until M2.3 UMD ships */
+        caps->PresentationCaps.SupportSoftwareDeviceBitmaps   = 1;
+        caps->PresentationCaps.NoCacheCoherentApertureMemory  = 1;
+        caps->PresentationCaps.AlignmentShift                 = 2; /* 4-byte pitch alignment */
+        caps->PresentationCaps.MaxTextureWidthShift           = 2; /* 2^(2+10) = 4096 */
+        caps->PresentationCaps.MaxTextureHeightShift          = 2; /* 4096 */
+        caps->SchedulingCaps.MultiEngineAware              = 1;
+        caps->SchedulingCaps.VSyncPowerSaveAware           = 1;
+        caps->SchedulingCaps.PreemptionAware               = 1;
+        caps->SchedulingCaps.NoDmaPatching                 = 1;
+        caps->SchedulingCaps.CancelCommandAware            = 1;
+        caps->MemoryManagementCaps.OutOfOrderLock          = 1;
+        caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
+        caps->MemoryManagementCaps.GpuMmuSupported         = 1;
+        caps->MemoryManagementCaps.PagingNode              = 0;
+        caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1; /* Node 0 = V3D 7.1.6 */
+        caps->WDDMVersion                                  = DXGKDDI_WDDMv2_7;
+        caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
+        caps->SupportNonVGA                                = TRUE;
+        caps->SupportSmoothRotation                        = TRUE;
+        caps->SupportPerEngineTDR                          = TRUE;
+        caps->SupportDirectFlip                            = TRUE;
+        caps->SupportMultiPlaneOverlay                     = FALSE; /* M3.1 adds HVS6 NV12/P010 MPO3 */
+        caps->SupportSurpriseRemoval                       = TRUE;
+        caps->InternalGpuVirtualAddressRangeStart          = VC7_KMD_GPU_VA_START;
+        caps->InternalGpuVirtualAddressRangeEnd            = VC7_KMD_GPU_VA_END;
+        Vc7TraceSlot(ext, 5, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_PHYSICALADAPTERCAPS: {
+        DXGK_PHYSICALADAPTERCAPS *paCaps = (DXGK_PHYSICALADAPTERCAPS *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 21, VC7_TRACE_YELLOW);
+        if (paCaps == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_PHYSICALADAPTERCAPS)) {
+            Vc7TraceSlot(ext, 21, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(paCaps, pQueryAdapterInfo->OutputDataSize);
+        paCaps->NumExecutionNodes         = 1;
+        paCaps->PagingNodeIndex           = 0;
+        paCaps->DxgkPhysicalAdapterHandle = ext->DxgkDeviceHandle;
+        paCaps->Flags.GpuMmuSupported     = 1;
+        paCaps->Flags.MovePagingSupported = 0;
+        Vc7TraceSlot(ext, 21, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_GPUMMUCAPS: {
+        DXGK_GPUMMUCAPS *mmu = (DXGK_GPUMMUCAPS *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 22, VC7_TRACE_YELLOW);
+        if (mmu == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_GPUMMUCAPS)) {
+            Vc7TraceSlot(ext, 22, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(mmu, pQueryAdapterInfo->OutputDataSize);
+        mmu->ReadOnlyMemorySupported       = 1;
+        mmu->ZeroInPteSupported            = 1;
+        mmu->ExplicitPageTableInvalidation = 1;
+        mmu->CacheCoherentMemorySupported  = 0; /* BCM2712 _CCA=0 non-coherent */
+        mmu->PageTableUpdateMode           = DXGK_PAGETABLEUPDATE_CPU_VIRTUAL;
+        mmu->VirtualAddressBitCount        = VC7_GPU_VA_BITS; /* 31-bit (2 GB) */
+        mmu->PageTableLevelCount           = 2;
+        Vc7TraceSlot(ext, 22, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_PAGETABLELEVELDESC: {
+        const DXGK_QUERYPAGETABLELEVELDESCIN *inDesc =
+            (const DXGK_QUERYPAGETABLELEVELDESCIN *)pQueryAdapterInfo->pInputData;
+        DXGK_PAGE_TABLE_LEVEL_DESC *outDesc =
+            (DXGK_PAGE_TABLE_LEVEL_DESC *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 23, VC7_TRACE_YELLOW);
+        if (inDesc == NULL || outDesc == NULL ||
+            pQueryAdapterInfo->InputDataSize < sizeof(DXGK_QUERYPAGETABLELEVELDESCIN) ||
+            pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_PAGE_TABLE_LEVEL_DESC)) {
+            Vc7TraceSlot(ext, 23, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(outDesc, sizeof(*outDesc));
+        if (inDesc->LevelIndex == 0) {
+            /* Leaf PT: 10 bits = 1024 x 4-byte V3D PTEs = 4096 bytes (<= 4 KB VidMm sysmem rule) */
+            outDesc->PageTableIndexBitCount          = 10;
+            outDesc->PageTableSegmentId              = 0;
+            outDesc->PagingProcessPageTableSegmentId = 0;
+            outDesc->PageTableSizeInBytes            = 4096;
+            outDesc->PageTableAlignmentInBytes       = 4096;
+            Vc7TraceSlot(ext, 23, VC7_TRACE_GREEN);
+            return STATUS_SUCCESS;
+        } else if (inDesc->LevelIndex == 1) {
+            /* Root PD: 9 bits = 512 x 8-byte leaf PT entries = 4096 bytes (<= 4 KB VidMm sysmem rule) */
+            outDesc->PageTableIndexBitCount          = 9;
+            outDesc->PageTableSegmentId              = 0;
+            outDesc->PagingProcessPageTableSegmentId = 0;
+            outDesc->PageTableSizeInBytes            = 4096;
+            outDesc->PageTableAlignmentInBytes       = 4096;
+            Vc7TraceSlot(ext, 23, VC7_TRACE_GREEN);
+            return STATUS_SUCCESS;
+        }
+        Vc7TraceSlot(ext, 23, VC7_TRACE_RED);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    case DXGKQAITYPE_QUERYSEGMENT4: {
+        DXGK_QUERYSEGMENTOUT4 *segOut = (DXGK_QUERYSEGMENTOUT4 *)pQueryAdapterInfo->pOutputData;
+        Vc7TraceSlot(ext, 6, VC7_TRACE_YELLOW);
+        if (segOut == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_QUERYSEGMENTOUT4)) {
+            Vc7TraceSlot(ext, 6, VC7_TRACE_RED);
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        if (segOut->pSegmentDescriptor == NULL) {
+            segOut->NbSegment                   = 2;
+            segOut->PagingBufferSegmentId       = 0; /* Contiguous write-combined sysmem paging buffer */
+            segOut->PagingBufferSize            = 8192;
+            segOut->PagingBufferPrivateDataSize = sizeof(VC7_DMA_PRIV);
+            segOut->SegmentDescriptorStride     = sizeof(DXGK_SEGMENTDESCRIPTOR4);
+            Vc7TraceSlot(ext, 6, VC7_TRACE_GREEN);
+            return STATUS_SUCCESS;
+        }
+        if (segOut->NbSegment < 2 || segOut->SegmentDescriptorStride < sizeof(DXGK_SEGMENTDESCRIPTOR4)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+
+        /* Segment 1 (index 0, bitmask 0x1): 64 MB 40-bit AXI contiguous scanout/DirectFlip carveout */
+        {
+            DXGK_SEGMENTDESCRIPTOR4 *s1 = (DXGK_SEGMENTDESCRIPTOR4 *)segOut->pSegmentDescriptor;
+            RtlZeroMemory(s1, sizeof(*s1));
+            s1->Flags.CpuVisible                = 1;
+            s1->Flags.PopulatedFromSystemMemory = 1;
+            s1->Flags.PreservedDuringStandby    = 1;
+            s1->Flags.PreservedDuringHibernate  = 1;
+            s1->Flags.DirectFlip                = 1;
+            s1->Flags.LocalBudgetGroup          = 1;
+            s1->Flags.CacheCoherent             = 0;
+            s1->BaseAddress.QuadPart            = 0;
+            s1->CpuTranslatedAddress            = ext->LocalVramPhys;
+            s1->Size                            = ext->LocalVramBytes;
+        }
+
+        /* Segment 2 (index 1, bitmask 0x2): dynamic aperture-upgraded implicit system memory segment */
+        {
+            SIZE_T seg2Bytes = (ext->SysApertureBytes != 0)
+                                   ? ext->SysApertureBytes
+                                   : (SIZE_T)VC7_SYS_APERTURE_BYTES;
+            DXGK_SEGMENTDESCRIPTOR4 *s2 =
+                (DXGK_SEGMENTDESCRIPTOR4 *)(segOut->pSegmentDescriptor + segOut->SegmentDescriptorStride);
+            RtlZeroMemory(s2, sizeof(*s2));
+            s2->Flags.Aperture            = 1;
+            s2->Flags.NonLocalBudgetGroup = 1;
+            s2->Flags.CacheCoherent       = 0;
+            s2->BaseAddress.QuadPart      = 0;
+            s2->Size                      = seg2Bytes;
+            s2->CommitLimit               = seg2Bytes;
+        }
+
+        segOut->NbSegment                   = 2;
+        segOut->PagingBufferSegmentId       = 0;
+        segOut->PagingBufferSize            = 8192;
+        segOut->PagingBufferPrivateDataSize = sizeof(VC7_DMA_PRIV);
+        Vc7TraceSlot(ext, 6, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_UMDRIVERPRIVATE: {
+        VC7_UMD_ADAPTER_INFO full;
+        SIZE_T copyLen;
+        if (pQueryAdapterInfo->pOutputData == NULL ||
+            pQueryAdapterInfo->OutputDataSize < VC7_UMD_ADAPTER_INFO_V1_SIZE) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(&full, sizeof(full));
+        full.Magic             = VC7_UMD_INFO_MAGIC;
+        full.Version           = VC7_UMD_INFO_VERSION;
+        full.WddmMode          = ext->FullWddmMode ? 1UL : 0UL;
+        full.HvsVersion        = ext->HvsVersion;
+        full.V3dHubIdent0      = ext->V3dHubIdent0;
+        full.V3dHubIdent1      = ext->V3dHubIdent1;
+        full.V3dHubIdent2      = ext->V3dHubIdent2;
+        full.V3dHubIdent3      = ext->V3dHubIdent3;
+        full.V3dCore0Ident0    = ext->V3dCore0Ident0;
+        full.V3dCore0Ident1    = ext->V3dCore0Ident1;
+        full.V3dCore0Ident2    = ext->V3dCore0Ident2;
+        full.V3dClockHz        = ext->V3dClockHz;
+        full.CleReadaheadBytes = V3D_V71_CLE_READAHEAD;
+        full.MaxTextureDim     = 4096UL;
+        full.LocalVramBytes    = (ULONGLONG)ext->LocalVramBytes;
+        full.UserGpuVaLimit    = VC7_USER_GPU_VA_LIMIT;
+        full.AbiMinorVersion   = 2UL;
+        full.FeatureFlags      = VC7_FEAT_V3D_71_TBDR | VC7_FEAT_V3D_71_CSD |
+                                 VC7_FEAT_V3D_71_TFU  | VC7_FEAT_ABI_V2_SEAMS;
+        full.ActiveNodeCount   = 1UL;
+        full.DcacheLineBytes   = ext->DcacheLineBytes;
+        full.HvsLbmBytes       = ext->HvsLbmSize;
+        full.HvsUbmBytes       = ext->HvsUbmSize;
+        full.OverflowPoolBytes = (ULONG)ext->BinnerOverflowBytes;
+        full.DriverBuildNumber = 0x00030700UL;
+        full.SysApertureBytes  = (ULONGLONG)((ext->SysApertureBytes != 0)
+                                                 ? ext->SysApertureBytes
+                                                 : (SIZE_T)VC7_SYS_APERTURE_BYTES);
+        copyLen = ((SIZE_T)pQueryAdapterInfo->OutputDataSize < sizeof(full))
+                      ? (SIZE_T)pQueryAdapterInfo->OutputDataSize
+                      : sizeof(full);
+        RtlCopyMemory(pQueryAdapterInfo->pOutputData, &full, copyLen);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_DISPLAY_DRIVERCAPS_EXTENSION: {
+        DXGK_DISPLAY_DRIVERCAPS_EXTENSION *dExt =
+            (DXGK_DISPLAY_DRIVERCAPS_EXTENSION *)pQueryAdapterInfo->pOutputData;
+        if (dExt == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DISPLAY_DRIVERCAPS_EXTENSION)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(dExt, pQueryAdapterInfo->OutputDataSize);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_HISTORYBUFFERPRECISION: {
+        UINT *prec = (UINT *)pQueryAdapterInfo->pOutputData;
+        if (prec == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(UINT)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        *prec = 64;
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_GPUVERSION: {
+        DXGK_GPUVERSION *gv = (DXGK_GPUVERSION *)pQueryAdapterInfo->pOutputData;
+        if (gv == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_GPUVERSION)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(gv, sizeof(*gv));
+        RtlCopyMemory(gv->BiosVersion, L"BCM2712-VC7", sizeof(L"BCM2712-VC7"));
+        RtlCopyMemory(gv->GpuArchitecture, L"Broadcom V3D 7.1.6", sizeof(L"Broadcom V3D 7.1.6"));
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_NODEPERFDATA: {
+        DXGK_NODE_PERFDATA *np = (DXGK_NODE_PERFDATA *)pQueryAdapterInfo->pOutputData;
+        if (np == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_NODE_PERFDATA)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(np, sizeof(*np));
+        np->Frequency    = (ext->V3dClockHz != 0UL) ? (ULONGLONG)ext->V3dClockHz : 500000000ULL;
+        np->MaxFrequency = (ext->V3dMaxClockHz != 0UL) ? (ULONGLONG)ext->V3dMaxClockHz : 960000000ULL;
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_ADAPTERPERFDATA: {
+        DXGK_ADAPTER_PERFDATA *ap = (DXGK_ADAPTER_PERFDATA *)pQueryAdapterInfo->pOutputData;
+        if (ap == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATA)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(ap, sizeof(*ap));
+        ap->MemoryFrequency    = 4267000000ULL;
+        ap->MaxMemoryFrequency = 4267000000ULL;
+        ap->MemoryBandwidth    = 17000000000ULL;
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_ADAPTERPERFDATA_CAPS: {
+        DXGK_ADAPTER_PERFDATACAPS *ac = (DXGK_ADAPTER_PERFDATACAPS *)pQueryAdapterInfo->pOutputData;
+        if (ac == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_ADAPTER_PERFDATACAPS)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(ac, sizeof(*ac));
+        ac->MaxMemoryBandwidth = 17000000000ULL;
+        return STATUS_SUCCESS;
+    }
+
+    case DXGKQAITYPE_DEVICE_TYPE_CAPS: {
+        DXGK_DEVICE_TYPE_CAPS *dt = (DXGK_DEVICE_TYPE_CAPS *)pQueryAdapterInfo->pOutputData;
+        if (dt == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_DEVICE_TYPE_CAPS)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        RtlZeroMemory(dt, sizeof(*dt));
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
+/* =========================================================================
+ * Node Metadata, Process, Device, Context & Root Page Table DDIs
+ * ========================================================================= */
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7GetNodeMetadata(
+    IN_CONST_HANDLE hAdapter,
+    UINT NodeOrdinal,
+    OUT_PDXGKARG_GETNODEMETADATA pGetNodeMetadata
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext != NULL) {
+        ext->LastDdiId = 0x101UL;
+    }
+    Vc7TraceSlot(ext, 24, VC7_TRACE_YELLOW);
+    if (pGetNodeMetadata == NULL || NodeOrdinal != 0) {
+        Vc7TraceSlot(ext, 24, VC7_TRACE_RED);
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
+    pGetNodeMetadata->EngineType      = DXGK_ENGINE_TYPE_3D;
+    pGetNodeMetadata->GpuMmuSupported = TRUE;
+    pGetNodeMetadata->IoMmuSupported  = FALSE;
+    pGetNodeMetadata->Flags.ContextSchedulingSupported = 0; /* HwSchMode = 0 */
+    RtlCopyMemory(
+        pGetNodeMetadata->FriendlyName,
+        L"V3D 7.1.6 3D/Compute/TFU",
+        sizeof(L"V3D 7.1.6 3D/Compute/TFU")
+    );
+    Vc7TraceSlot(ext, 24, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CreateProcess(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_CREATEPROCESS pArgs
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_PROCESS_CTX proc;
+
+    if (ext == NULL || pArgs == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ext->LastDdiId = 0x105UL;
+    Vc7TraceSlot(ext, 7, VC7_TRACE_YELLOW);
+    proc = (PVC7_PROCESS_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VC7_PROCESS_CTX), VC7_POOL_TAG);
+    if (proc == NULL) {
+        Vc7TraceSlot(ext, 7, VC7_TRACE_RED);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+    proc->DxgkProcessHandle = pArgs->hDxgkProcess;
+    proc->IsSystemProcess   = pArgs->Flags.SystemProcess ? TRUE : FALSE;
+    {
+        KIRQL oldIrql;
+        KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
+        InsertTailList(&ext->ProcessList, &proc->ListEntry);
+        KeReleaseSpinLock(&ext->MmuLock, oldIrql);
+    }
+    pArgs->hKmdProcess      = proc;
+    (VOID)InterlockedIncrement(&ext->ActiveProcessCount);
+    Vc7TraceSlot(ext, 7, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7DestroyProcess(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_HANDLE hKmdProcess
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_PROCESS_CTX proc = (PVC7_PROCESS_CTX)hKmdProcess;
+
+    if (proc != NULL) {
+        if (ext != NULL) {
+            KIRQL oldIrql;
+            KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
+            RemoveEntryList(&proc->ListEntry);
+            if (proc->RootPdPhys != 0 && ext->ActiveRootPdPhys == proc->RootPdPhys) {
+                ext->ActiveRootPdPhys = 0;
+            }
+            KeReleaseSpinLock(&ext->MmuLock, oldIrql);
+            if (proc->RootPdPhys != 0) {
+                Vc7MmuUnregisterPtPage(ext, proc->RootPdPhys);
+            }
+            (VOID)InterlockedIncrement(&ext->MmuUnmapGen);
+            (VOID)InterlockedIncrement(&ext->MmuGlobalGen);
+        }
+        ExFreePoolWithTag(proc, VC7_POOL_TAG);
+        if (ext != NULL) {
+            (VOID)InterlockedDecrement(&ext->ActiveProcessCount);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static SIZE_T
+Vc7GetRootPageTableSize(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_GETROOTPAGETABLESIZE pArgs
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pArgs != NULL) {
+        /* Always allocate the full 512-entry (4 KB) Root PD upfront so VidMm never resizes Root PDs */
+        pArgs->NumberOfPte = VC7_L1_PDE_COUNT;
+    }
+    return 4096;
+}
+
+_Use_decl_annotations_
+static VOID
+Vc7SetRootPageTable(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SETROOTPAGETABLE pSetPageTable
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_GPU_CONTEXT ctx;
+    ULONGLONG rawAligned;
+    ULONGLONG resolvedPhys = 0ULL;
+    BOOLEAN fastSame = FALSE;
+    BOOLEAN multiPd = FALSE;
+    KIRQL oldIrql;
+
+    if (ext == NULL || pSetPageTable == NULL || pSetPageTable->hContext == NULL) {
+        return;
+    }
+
+    ext->LastDdiId = 0x107UL;
+    Vc7TraceSlot(ext, 8, VC7_TRACE_YELLOW);
+    ctx        = (PVC7_GPU_CONTEXT)pSetPageTable->hContext;
+    rawAligned = pSetPageTable->Address.SegmentOffset & ~0xFFFULL;
+
+    KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
+    if (rawAligned != 0ULL &&
+        ctx->RootPdRawAddr == rawAligned &&
+        ctx->RootPdPhys != 0ULL &&
+        ctx->RootPdNumEntries == pSetPageTable->NumEntries) {
+        fastSame = TRUE;
+    } else if (rawAligned >= 0xFFFF000000000000ULL &&
+               ctx->Device != NULL &&
+               ctx->Device->Process != NULL &&
+               ctx->Device->Process->RootPdCpuVa == (PVOID)(ULONG_PTR)rawAligned &&
+               ctx->Device->Process->RootPdPhys != 0ULL) {
+        resolvedPhys = ctx->Device->Process->RootPdPhys;
+    }
+    KeReleaseSpinLock(&ext->MmuLock, oldIrql);
+
+    if (fastSame) {
+        Vc7TraceSlot(ext, 8, VC7_TRACE_GREEN);
+        return;
+    }
+
+    if (resolvedPhys == 0ULL) {
+        resolvedPhys = Vc7MmuNormalizePtAddr(ext, pSetPageTable->Address.SegmentOffset, 1);
+    }
+
+    KeAcquireSpinLock(&ext->MmuLock, &oldIrql);
+    ctx->RootPdPhys       = resolvedPhys;
+    ctx->RootPdRawAddr    = rawAligned;
+    ctx->RootPdNumEntries = pSetPageTable->NumEntries;
+    if (resolvedPhys != 0ULL && ctx->Device != NULL && ctx->Device->Process != NULL) {
+        if (ctx->Device->Process->RootPdPhys != 0ULL &&
+            ctx->Device->Process->RootPdPhys != resolvedPhys) {
+            ctx->Device->Process->MultiRootPd = TRUE;
+            multiPd                           = TRUE;
+        }
+        ctx->Device->Process->RootPdPhys = resolvedPhys;
+    }
+    if (ctx->IsSystemContext && resolvedPhys != 0ULL) {
+        ext->PagingRootPdPhys = resolvedPhys;
+    }
+    KeReleaseSpinLock(&ext->MmuLock, oldIrql);
+
+    if (multiPd) {
+        (VOID)InterlockedIncrement(&ext->MmuUnscopedGen);
+    }
+    if (ctx->Device != NULL && ctx->Device->Process != NULL) {
+        (VOID)InterlockedIncrement(&ctx->Device->Process->Generation);
+    } else {
+        (VOID)InterlockedIncrement(&ext->MmuUnmapGen);
+    }
+    Vc7MmuFlushTlb(ext, resolvedPhys);
+    Vc7TraceSlot(ext, 8, VC7_TRACE_GREEN);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CreateDevice(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_CREATEDEVICE pCreateDevice
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_DEVICE_CTX dev;
+
+    if (ext == NULL || pCreateDevice == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    dev = (PVC7_DEVICE_CTX)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VC7_DEVICE_CTX), VC7_POOL_TAG);
+    if (dev == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    dev->Ext              = ext;
+    dev->Process          = (PVC7_PROCESS_CTX)pCreateDevice->hKmdProcess;
+    dev->DxgkDeviceHandle = pCreateDevice->hDevice;
+    dev->IsSystemDevice   = pCreateDevice->Flags.SystemDevice ? TRUE : FALSE;
+    dev->IsGdiDevice      = pCreateDevice->Flags.GdiDevice ? TRUE : FALSE;
+    pCreateDevice->hDevice = dev;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7DestroyDevice(
+    IN_CONST_HANDLE hDevice
+)
+{
+    PVC7_DEVICE_CTX dev = (PVC7_DEVICE_CTX)hDevice;
+    if (dev != NULL) {
+        ExFreePoolWithTag(dev, VC7_POOL_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CreateContext(
+    IN_CONST_HANDLE hDevice,
+    INOUT_PDXGKARG_CREATECONTEXT pCreateContext
+)
+{
+    PVC7_DEVICE_CTX dev = (PVC7_DEVICE_CTX)hDevice;
+    PVC7_GPU_CONTEXT ctx;
+
+    if (dev == NULL || pCreateContext == NULL || pCreateContext->NodeOrdinal != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ctx = (PVC7_GPU_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VC7_GPU_CONTEXT), VC7_POOL_TAG);
+    if (ctx == NULL) {
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    ctx->Device              = dev;
+    ctx->Process             = dev->Process;
+    ctx->RootPdPhys          = (dev->Process != NULL) ? dev->Process->RootPdPhys : 0ULL;
+    ctx->DxgkContextHandle   = pCreateContext->hContext;
+    ctx->NodeOrdinal         = pCreateContext->NodeOrdinal;
+    ctx->EngineAffinity      = pCreateContext->EngineAffinity;
+    ctx->IsSystemContext     = pCreateContext->Flags.SystemContext ? TRUE : FALSE;
+    ctx->IsGdiContext        = pCreateContext->Flags.GdiContext ? TRUE : FALSE;
+    ctx->IsVirtualAddressing = pCreateContext->Flags.VirtualAddressing ? TRUE : FALSE;
+    KeInitializeSpinLock(&ctx->DigestLock);
+
+    RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
+    pCreateContext->ContextInfo.DmaBufferSize            = 8192;
+    pCreateContext->ContextInfo.DmaBufferSegmentSet      = 0x2; /* Segment 2: 1 GB GpuMmu VIDMM_SYSMEM_SEGMENT */
+    pCreateContext->ContextInfo.DmaBufferPrivateDataSize = sizeof(VC7_DMA_PRIV);
+    pCreateContext->ContextInfo.AllocationListSize       = 64;
+    pCreateContext->ContextInfo.PatchLocationListSize    = 0;
+    pCreateContext->ContextInfo.Caps.NoPatchingRequired  = 1;
+    pCreateContext->hContext                             = ctx;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7DestroyContext(
+    IN_CONST_HANDLE hContext
+)
+{
+    PVC7_GPU_CONTEXT ctx = (PVC7_GPU_CONTEXT)hContext;
+    if (ctx != NULL) {
+        if (ctx->Device != NULL && ctx->Device->Ext != NULL) {
+            PVC7_DEVICE_EXTENSION ext = ctx->Device->Ext;
+            (VOID)InterlockedCompareExchangePointer(&ext->LastValidCtx, NULL, ctx);
+            for (ULONG i = 0UL; i < VC7_RECENT_CTX_SLOTS; i++) {
+                if (InterlockedCompareExchangePointer(&ext->RecentCtx[i], NULL, ctx) == ctx) {
+                    (VOID)InterlockedExchangePointer(&ext->RecentDigestPtr[i], NULL);
+                }
+            }
+        }
+        for (ULONG s = 0UL; s < VC7_VALID_DIGEST_SLOTS; s++) {
+            if (ctx->ValidDigests[s].HeapPkts != NULL) {
+                ExFreePoolWithTag(ctx->ValidDigests[s].HeapPkts, VC7_POOL_TAG);
+                ctx->ValidDigests[s].HeapPkts = NULL;
+            }
+        }
+        ExFreePoolWithTag(ctx, VC7_POOL_TAG);
+    }
+    return STATUS_SUCCESS;
+}
+
+/* =========================================================================
+ * Allocation & StandardAllocation DDIs (3-Tier _CCA=0 Policy)
+ * ========================================================================= */
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7GetStandardAllocationDriverData(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_GETSTANDARDALLOCATIONDRIVERDATA pArgs
+)
+{
+    PVC7_ALLOC_PRIV priv;
+    UNREFERENCED_PARAMETER(hAdapter);
+
+    if (pArgs == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    pArgs->AllocationPrivateDriverDataSize = sizeof(VC7_ALLOC_PRIV);
+    pArgs->ResourcePrivateDriverDataSize   = 0;
+
+    if (pArgs->pAllocationPrivateDriverData == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    priv = (PVC7_ALLOC_PRIV)pArgs->pAllocationPrivateDriverData;
+    RtlZeroMemory(priv, sizeof(*priv));
+    priv->Magic      = VC7_ALLOC_PRIV_MAGIC;
+    priv->Version    = VC7_ALLOC_PRIV_VERSION;
+    priv->Flags      = VC7_ALLOC_FLAG_STANDARD_ALLOC;
+    priv->Layout     = Vc7LayoutLinear;
+    priv->MipLevels  = 1;
+    priv->ArraySize  = 1;
+    priv->TilingMode = VC7_TILING_RASTER;
+
+    switch (pArgs->StandardAllocationType) {
+    case D3DKMDT_STANDARDALLOCATION_SHAREDPRIMARYSURFACE: {
+        const D3DKMDT_SHAREDPRIMARYSURFACEDATA *d = pArgs->pCreateSharedPrimarySurfaceData;
+        if (d == NULL || d->Width == 0 || d->Height == 0 || d->Width > VC7_MAX_WIDTH || d->Height > VC7_MAX_HEIGHT) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        priv->Flags        |= VC7_ALLOC_FLAG_PRIMARY;
+        priv->Tier          = Vc7TierWriteCombined;
+        priv->Width         = d->Width;
+        priv->Height        = d->Height;
+        priv->PitchBytes    = d->Width * 4UL;
+        priv->SizeBytes     = ((ULONGLONG)priv->PitchBytes * d->Height + 4095ULL) & ~4095ULL;
+        priv->Format        = d->Format;
+        priv->VidPnSourceId = d->VidPnSourceId;
+        return STATUS_SUCCESS;
+    }
+
+    case D3DKMDT_STANDARDALLOCATION_SHADOWSURFACE: {
+        D3DKMDT_SHADOWSURFACEDATA *d = pArgs->pCreateShadowSurfaceData;
+        if (d == NULL || d->Width == 0 || d->Height == 0 || d->Width > 16384UL || d->Height > 16384UL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        d->Pitch          = (d->Width * 4UL + 63UL) & ~63UL;
+        priv->Flags      |= VC7_ALLOC_FLAG_SHADOW;
+        priv->Tier        = Vc7TierWriteCombined;
+        priv->Width       = d->Width;
+        priv->Height      = d->Height;
+        priv->PitchBytes  = d->Pitch;
+        priv->SizeBytes   = ((ULONGLONG)d->Pitch * d->Height + 4095ULL) & ~4095ULL;
+        priv->Format      = d->Format;
+        return STATUS_SUCCESS;
+    }
+
+    case D3DKMDT_STANDARDALLOCATION_STAGINGSURFACE: {
+        D3DKMDT_STAGINGSURFACEDATA *d = pArgs->pCreateStagingSurfaceData;
+        if (d == NULL || d->Width == 0 || d->Height == 0 || d->Width > 16384UL || d->Height > 16384UL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        d->Pitch          = (d->Width * 4UL + 63UL) & ~63UL;
+        priv->Flags      |= VC7_ALLOC_FLAG_STAGING | VC7_ALLOC_FLAG_CPU_READBACK;
+        priv->Tier        = Vc7TierCachedReadback;
+        priv->Width       = d->Width;
+        priv->Height      = d->Height;
+        priv->PitchBytes  = d->Pitch;
+        priv->SizeBytes   = ((ULONGLONG)d->Pitch * d->Height + 4095ULL) & ~4095ULL;
+        priv->Format      = D3DDDIFMT_A8R8G8B8;
+        return STATUS_SUCCESS;
+    }
+
+    case D3DKMDT_STANDARDALLOCATION_GDISURFACE: {
+        D3DKMDT_GDISURFACEDATA *d = pArgs->pCreateGdiSurfaceData;
+        if (d == NULL || d->Width == 0 || d->Height == 0 || d->Width > 16384UL || d->Height > 16384UL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        d->Pitch          = (d->Width * 4UL + 63UL) & ~63UL;
+        priv->Flags      |= VC7_ALLOC_FLAG_GDI_SURFACE;
+        priv->Tier        = (d->Type == D3DKMDT_GDISURFACE_STAGING_CPUVISIBLE ||
+                             d->Type == D3DKMDT_GDISURFACE_TEXTURE_CPUVISIBLE)
+                                ? Vc7TierCachedReadback
+                                : Vc7TierWriteCombined;
+        priv->Width       = d->Width;
+        priv->Height      = d->Height;
+        priv->PitchBytes  = d->Pitch;
+        priv->SizeBytes   = ((ULONGLONG)d->Pitch * d->Height + 4095ULL) & ~4095ULL;
+        priv->Format      = D3DDDIFMT_A8R8G8B8;
+        return STATUS_SUCCESS;
+    }
+
+    default:
+        return STATUS_NOT_SUPPORTED;
+    }
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CreateAllocation(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_CREATEALLOCATION pCreateAllocation
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+
+    if (ext == NULL || pCreateAllocation == NULL || pCreateAllocation->pAllocationInfo == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    ext->LastDdiId = 0x10AUL;
+    Vc7TraceSlot(ext, 9, VC7_TRACE_YELLOW);
+
+    for (UINT i = 0; i < pCreateAllocation->NumAllocations; i++) {
+        DXGK_ALLOCATIONINFO *info = &pCreateAllocation->pAllocationInfo[i];
+        PVC7_ALLOCATION alloc;
+        VC7_ALLOC_PRIV priv;
+        BOOLEAN validPriv = FALSE;
+        BOOLEAN isPrimary = FALSE;
+        SIZE_T allocBytes = 4096;
+
+        RtlZeroMemory(&priv, sizeof(priv));
+        if (info->pPrivateDriverData != NULL && info->PrivateDriverDataSize >= VC7_ALLOC_PRIV_V1_SIZE) {
+            SIZE_T copySz = ((SIZE_T)info->PrivateDriverDataSize < sizeof(VC7_ALLOC_PRIV))
+                                ? (SIZE_T)info->PrivateDriverDataSize
+                                : sizeof(VC7_ALLOC_PRIV);
+            RtlCopyMemory(&priv, info->pPrivateDriverData, copySz);
+            if (priv.Magic == VC7_ALLOC_PRIV_MAGIC) {
+                if (priv.Version == VC7_ALLOC_PRIV_VERSION_1) {
+                    RtlZeroMemory((PUCHAR)&priv + VC7_ALLOC_PRIV_V1_SIZE,
+                                  sizeof(priv) - VC7_ALLOC_PRIV_V1_SIZE);
+                    validPriv = TRUE;
+                } else if (priv.Version == VC7_ALLOC_PRIV_VERSION_2 &&
+                           info->PrivateDriverDataSize >= sizeof(VC7_ALLOC_PRIV)) {
+                    validPriv = TRUE;
+                }
+            }
+        }
+
+        if (validPriv) {
+            BOOLEAN is2dSurface = (priv.Height > 1UL || (priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0);
+            if (priv.SizeBytes > (ULONGLONG)VC7_USER_GPU_VA_LIMIT ||
+                priv.Height > 16384UL ||
+                (is2dSurface && priv.Width > 16384UL) ||
+                (!is2dSurface && (ULONGLONG)priv.Width > (ULONGLONG)VC7_USER_GPU_VA_LIMIT)) {
+                for (UINT j = 0; j < i; j++) {
+                    if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
+                        ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                        pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
+                    }
+                }
+                return STATUS_INVALID_PARAMETER;
+            }
+            allocBytes = (SIZE_T)((priv.SizeBytes + 4095ULL) & ~4095ULL);
+            if (allocBytes == 0) {
+                allocBytes = 4096;
+            }
+            if ((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0) {
+                ULONG minPitch = (priv.PitchBytes > 0) ? priv.PitchBytes : (priv.Width * 4UL);
+                if (priv.Width == 0 || priv.Height == 0 || minPitch < (priv.Width * 4UL) ||
+                    ((ULONGLONG)minPitch * (ULONGLONG)priv.Height) > (ULONGLONG)allocBytes ||
+                    (ext->LocalVramBytes > 0 && allocBytes > ext->LocalVramBytes)) {
+                    for (UINT j = 0; j < i; j++) {
+                        if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
+                            ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                            pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
+                        }
+                    }
+                    return STATUS_INVALID_PARAMETER;
+                }
+                isPrimary = TRUE;
+            }
+        } else {
+            /* Generic allocation without valid VC7_ALLOC_PRIV */
+            RtlZeroMemory(&priv, sizeof(priv));
+            priv.Magic      = VC7_ALLOC_PRIV_MAGIC;
+            priv.Version    = VC7_ALLOC_PRIV_VERSION;
+            priv.Tier       = Vc7TierWriteCombined;
+            priv.SizeBytes  = 4096;
+            priv.Format     = D3DDDIFMT_A8R8G8B8;
+            priv.Layout     = Vc7LayoutLinear;
+            priv.MipLevels  = 1;
+            priv.ArraySize  = 1;
+            priv.TilingMode = VC7_TILING_RASTER;
+        }
+
+        alloc = (PVC7_ALLOCATION)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VC7_ALLOCATION), VC7_POOL_TAG);
+        if (alloc == NULL) {
+            for (UINT j = 0; j < i; j++) {
+                if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
+                    ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                    pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
+                }
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        alloc->Magic                 = VC7_ALLOC_PRIV_MAGIC;
+        alloc->Tier                  = priv.Tier;
+        alloc->Flags                 = priv.Flags;
+        alloc->SizeBytes             = allocBytes;
+        alloc->Width                 = priv.Width;
+        alloc->Height                = priv.Height;
+        alloc->PitchBytes            = priv.PitchBytes;
+        alloc->Format                = (D3DDDIFORMAT)priv.Format;
+        alloc->Layout                = priv.Layout;
+        alloc->VidPnSourceId         = priv.VidPnSourceId;
+        alloc->MipLevels             = (priv.MipLevels > 0) ? priv.MipLevels : 1;
+        alloc->ArraySize             = (priv.ArraySize > 0) ? priv.ArraySize : 1;
+        alloc->DxgiFormat            = priv.DxgiFormat;
+        alloc->TilingMode            = priv.TilingMode;
+        alloc->UifPaddedHeightBlocks = priv.UifPaddedHeightBlocks;
+        alloc->LayerStrideBytes      = priv.LayerStrideBytes;
+        alloc->Plane1OffsetBytes     = priv.Plane1OffsetBytes;
+        alloc->Plane1PitchBytes      = priv.Plane1PitchBytes;
+        alloc->ColorSpace            = priv.ColorSpace;
+        alloc->ModifierCookie        = priv.ModifierCookie;
+
+        info->Alignment        = 4096;
+        info->Size             = allocBytes;
+        info->PitchAlignedSize = 0;
+        info->HintedBank.Value = 0;
+        info->PreferredSegment.Value = 0;
+        info->Flags.Value      = 0;
+        info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
+        info->hAllocation      = alloc;
+
+        if (isPrimary ||
+            ((priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0 &&
+             priv.Tier == Vc7TierWriteCombined &&
+             ext->LocalVramVirt != NULL)) {
+            /* Segment 1 (0x1): Physically contiguous 40-bit AXI Write-Combined carveout
+             * (permanently mapped at Ext->LocalVramVirt -> O(1) zero-TLBI DPC command fetch!) */
+            alloc->SegmentId                         = 1;
+            info->SupportedReadSegmentSet            = 0x1;
+            info->SupportedWriteSegmentSet           = 0x1;
+            info->EvictionSegmentSet                 = 0;
+            info->PreferredSegment.SegmentId0        = 1;
+            info->FlagsWddm2.CpuVisible              = 1;
+            info->FlagsWddm2.Cached                  = 0;
+            info->FlagsWddm2.ExplicitResidencyNotification = isPrimary ? 1U : 0U;
+        } else {
+            /* Segment 2 (0x2): Aperture-upgraded Implicit System Memory Segment (4 KB GpuMmu pages) */
+            alloc->SegmentId                         = 2;
+            info->SupportedReadSegmentSet            = 0x2;
+            info->SupportedWriteSegmentSet           = 0x2;
+            info->EvictionSegmentSet                 = 0;
+            info->PreferredSegment.SegmentId0        = 2;
+            info->FlagsWddm2.CpuVisible              = 1;
+            /* Tier 3 readback allocations use MmCached (+ explicit DC CIVAC/IVAC); Tier 1 uses MmWriteCombined */
+            info->FlagsWddm2.Cached                  = (priv.Tier == Vc7TierCachedReadback) ? 1U : 0U;
+            info->FlagsWddm2.AccessedPhysically      = 0;
+        }
+    }
+
+    Vc7TraceSlot(ext, 9, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7DestroyAllocation(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_DESTROYALLOCATION pDestroyAllocation
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pDestroyAllocation != NULL && pDestroyAllocation->pAllocationList != NULL) {
+        for (UINT i = 0; i < pDestroyAllocation->NumAllocations; i++) {
+            HANDLE hAlloc = pDestroyAllocation->pAllocationList[i];
+            _Analysis_assume_(hAlloc != NULL || hAlloc == NULL);
+            if (hAlloc != NULL) {
+                ExFreePoolWithTag(hAlloc, VC7_POOL_TAG);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7DescribeAllocation(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_DESCRIBEALLOCATION pDescribeAllocation
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_ALLOCATION alloc;
+    UINT refreshNum = 60000U;
+    UINT refreshDen = 1000U;
+    D3DDDI_ROTATION rot = D3DDDI_ROTATION_IDENTITY;
+
+    if (pDescribeAllocation == NULL || pDescribeAllocation->hAllocation == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    alloc = (PVC7_ALLOCATION)pDescribeAllocation->hAllocation;
+    if (alloc->Magic != VC7_ALLOC_PRIV_MAGIC) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (ext != NULL && (alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
+        alloc->VidPnSourceId < VC7_MAX_DISPLAY_TARGETS) {
+        ULONG sid = alloc->VidPnSourceId;
+        switch (ext->Sources[sid].Rotation) {
+        case D3DKMDT_VPPR_ROTATE90:  rot = D3DDDI_ROTATION_90;       break;
+        case D3DKMDT_VPPR_ROTATE180: rot = D3DDDI_ROTATION_180;      break;
+        case D3DKMDT_VPPR_ROTATE270: rot = D3DDDI_ROTATION_270;      break;
+        case D3DKMDT_VPPR_IDENTITY:
+        default:                     rot = D3DDDI_ROTATION_IDENTITY; break;
+        }
+        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+            if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 &&
+                ext->Targets[t].ActiveTiming.VSyncFreqNum != 0 &&
+                ext->Targets[t].ActiveTiming.VSyncFreqDen != 0) {
+                refreshNum = ext->Targets[t].ActiveTiming.VSyncFreqNum;
+                refreshDen = ext->Targets[t].ActiveTiming.VSyncFreqDen;
+                break;
+            }
+        }
+    }
+
+    pDescribeAllocation->Width                                = (alloc->Width > 0) ? alloc->Width : 1;
+    pDescribeAllocation->Height                               = (alloc->Height > 0) ? alloc->Height : 1;
+    pDescribeAllocation->Format                               = (alloc->Format != 0) ? alloc->Format : D3DDDIFMT_A8R8G8B8;
+    pDescribeAllocation->MultisampleMethod.NumSamples         = 1;
+    pDescribeAllocation->MultisampleMethod.NumQualityLevels   = 0;
+    pDescribeAllocation->RefreshRate.Numerator                = refreshNum;
+    pDescribeAllocation->RefreshRate.Denominator              = refreshDen;
+    pDescribeAllocation->PrivateDriverFormatAttribute         = 0;
+    pDescribeAllocation->Rotation                             = rot;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7OpenAllocation(
+    IN_CONST_HANDLE hDevice,
+    IN_CONST_PDXGKARG_OPENALLOCATION pOpenAllocation
+)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    if (pOpenAllocation == NULL || pOpenAllocation->pOpenAllocation == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    for (UINT i = 0; i < pOpenAllocation->NumAllocations; i++) {
+        DXGK_OPENALLOCATIONINFO *oi = &pOpenAllocation->pOpenAllocation[i];
+        PVC7_ALLOCATION openObj = (PVC7_ALLOCATION)ExAllocatePool2(
+            POOL_FLAG_NON_PAGED,
+            sizeof(VC7_ALLOCATION),
+            VC7_POOL_TAG
+        );
+        if (openObj == NULL) {
+            for (UINT j = 0; j < i; j++) {
+                if (pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation != NULL) {
+                    ExFreePoolWithTag(pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation, VC7_POOL_TAG);
+                    pOpenAllocation->pOpenAllocation[j].hDeviceSpecificAllocation = NULL;
+                }
+            }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+        openObj->Magic = VC7_ALLOC_PRIV_MAGIC;
+        if (oi->pPrivateDriverData != NULL && oi->PrivateDriverDataSize >= VC7_ALLOC_PRIV_V1_SIZE) {
+            VC7_ALLOC_PRIV priv;
+            SIZE_T copySz = ((SIZE_T)oi->PrivateDriverDataSize < sizeof(VC7_ALLOC_PRIV))
+                                ? (SIZE_T)oi->PrivateDriverDataSize
+                                : sizeof(VC7_ALLOC_PRIV);
+            BOOLEAN validPriv = FALSE;
+            RtlZeroMemory(&priv, sizeof(priv));
+            RtlCopyMemory(&priv, oi->pPrivateDriverData, copySz);
+            if (priv.Magic == VC7_ALLOC_PRIV_MAGIC) {
+                if (priv.Version == VC7_ALLOC_PRIV_VERSION_1) {
+                    RtlZeroMemory((PUCHAR)&priv + VC7_ALLOC_PRIV_V1_SIZE,
+                                  sizeof(priv) - VC7_ALLOC_PRIV_V1_SIZE);
+                    validPriv = TRUE;
+                } else if (priv.Version == VC7_ALLOC_PRIV_VERSION_2 &&
+                           oi->PrivateDriverDataSize >= sizeof(VC7_ALLOC_PRIV)) {
+                    validPriv = TRUE;
+                }
+            }
+            if (validPriv) {
+                openObj->Tier                  = priv.Tier;
+                openObj->Flags                 = priv.Flags;
+                openObj->SizeBytes             = (SIZE_T)priv.SizeBytes;
+                openObj->Width                 = priv.Width;
+                openObj->Height                = priv.Height;
+                openObj->PitchBytes            = priv.PitchBytes;
+                openObj->Format                = (D3DDDIFORMAT)priv.Format;
+                openObj->Layout                = priv.Layout;
+                openObj->VidPnSourceId         = priv.VidPnSourceId;
+                openObj->MipLevels             = (priv.MipLevels > 0) ? priv.MipLevels : 1;
+                openObj->ArraySize             = (priv.ArraySize > 0) ? priv.ArraySize : 1;
+                openObj->DxgiFormat            = priv.DxgiFormat;
+                openObj->TilingMode            = priv.TilingMode;
+                openObj->UifPaddedHeightBlocks = priv.UifPaddedHeightBlocks;
+                openObj->LayerStrideBytes      = priv.LayerStrideBytes;
+                openObj->Plane1OffsetBytes     = priv.Plane1OffsetBytes;
+                openObj->Plane1PitchBytes      = priv.Plane1PitchBytes;
+                openObj->ColorSpace            = priv.ColorSpace;
+                openObj->ModifierCookie        = priv.ModifierCookie;
+            }
+        }
+        oi->hDeviceSpecificAllocation = openObj;
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CloseAllocation(
+    IN_CONST_HANDLE hDevice,
+    IN_CONST_PDXGKARG_CLOSEALLOCATION pCloseAllocation
+)
+{
+    UNREFERENCED_PARAMETER(hDevice);
+    if (pCloseAllocation != NULL && pCloseAllocation->pOpenHandleList != NULL) {
+        for (UINT i = 0; i < pCloseAllocation->NumAllocations; i++) {
+            HANDLE hOpen = pCloseAllocation->pOpenHandleList[i];
+            _Analysis_assume_(hOpen != NULL || hOpen == NULL);
+            if (hOpen != NULL) {
+                ExFreePoolWithTag(hOpen, VC7_POOL_TAG);
+            }
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+/* =========================================================================
+ * Paging, Command Submission, Monitored Fences & TDR DDIs
+ * ========================================================================= */
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7BuildPagingBuffer(
+    IN_CONST_HANDLE hAdapter,
+    IN_PDXGKARG_BUILDPAGINGBUFFER pBuildPagingBuffer
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+
+    if (ext == NULL || pBuildPagingBuffer == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    ext->LastDdiId = 0x10BUL;
+
+    switch (pBuildPagingBuffer->Operation) {
+    case DXGK_OPERATION_UPDATE_PAGE_TABLE: {
+        NTSTATUS st;
+        Vc7TraceSlot(ext, 10, VC7_TRACE_YELLOW);
+        st = Vc7MmuUpdatePageTable(ext, &pBuildPagingBuffer->UpdatePageTable);
+        Vc7TraceSlot(ext, 10, NT_SUCCESS(st) ? VC7_TRACE_GREEN : VC7_TRACE_RED);
+        return st;
+    }
+
+    case DXGK_OPERATION_FLUSH_TLB:
+        Vc7TraceSlot(ext, 10, VC7_TRACE_YELLOW);
+        Vc7MmuFlushTlb(ext, Vc7MmuNormalizePtAddr(ext, pBuildPagingBuffer->FlushTlb.RootPageTableAddress.SegmentOffset, 1));
+        Vc7TraceSlot(ext, 10, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+
+    case DXGK_OPERATION_NOTIFY_RESIDENCY: {
+        PVC7_ALLOCATION alloc = (PVC7_ALLOCATION)pBuildPagingBuffer->NotifyResidency.hAllocation;
+        Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
+        if (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC) {
+            if (pBuildPagingBuffer->NotifyResidency.Resident &&
+                pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentId == 1) {
+                ULONGLONG segOff = pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentOffset;
+                ULONG effW = (alloc->Width > 0) ? alloc->Width : 1UL;
+                ULONG effH = (alloc->Height > 0) ? alloc->Height : 1UL;
+                ULONG effP = (alloc->PitchBytes > 0) ? alloc->PitchBytes : (effW * 4UL);
+                if (segOff >= (ULONGLONG)ext->LocalVramBytes ||
+                    (ULONGLONG)alloc->SizeBytes > ((ULONGLONG)ext->LocalVramBytes - segOff)) {
+                    alloc->IsResidentInSeg1 = FALSE;
+                    return STATUS_INVALID_PARAMETER;
+                }
+                alloc->SegmentOffset    = segOff;
+                alloc->IsResidentInSeg1 = TRUE;
+                if ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
+                    alloc->VidPnSourceId < VC7_MAX_DISPLAY_TARGETS &&
+                    ext->LocalVramPhys.QuadPart != 0 &&
+                    Vc7ValidateSeg1ScanoutBounds(ext, segOff, effW, effH, effP)) {
+                    ULONG sid = alloc->VidPnSourceId;
+                    if (ext->Sources[sid].PrimarySurface.PhysAddr == 0ULL ||
+                        ext->Sources[sid].PrimarySurface.PhysAddr ==
+                            (ULONGLONG)ext->Sources[sid].ScanoutPhys.QuadPart) {
+                        ext->Sources[sid].PrimarySurface.PhysAddr =
+                            (ULONGLONG)ext->LocalVramPhys.QuadPart + alloc->SegmentOffset;
+                        ext->Sources[sid].CurrentPrimarySegOffset.QuadPart = (LONGLONG)alloc->SegmentOffset;
+                        if (alloc->Width > 0 && alloc->Height > 0) {
+                            ext->Sources[sid].PrimarySurface.Width      = alloc->Width;
+                            ext->Sources[sid].PrimarySurface.Height     = alloc->Height;
+                            ext->Sources[sid].PrimarySurface.PitchBytes =
+                                (alloc->PitchBytes > 0) ? alloc->PitchBytes : (alloc->Width * 4UL);
+                            ext->Sources[sid].PrimarySurface.Format     = alloc->Format;
+                            ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
+                        }
+                        if (ext->Sources[sid].Active) {
+                            if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
+                                (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
+                            } else {
+                                for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                                    if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 &&
+                                        ext->Targets[t].PoweredOn) {
+                                        Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                alloc->IsResidentInSeg1 = FALSE;
+            }
+        }
+        Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGK_OPERATION_VIRTUAL_FILL: {
+        VC7_CMD_PACKET pkt;
+        PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
+        PVOID endPtr;
+        Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
+        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        }
+        RtlZeroMemory(&pkt, sizeof(pkt));
+        pkt.Opcode               = Vc7CmdPagingFill;
+        pkt.SizeBytes            = sizeof(pkt);
+        pkt.u.Fill32.DstGpuVa    = pBuildPagingBuffer->FillVirtual.DestinationVirtualAddress;
+        pkt.u.Fill32.ByteCount   = pBuildPagingBuffer->FillVirtual.FillSizeInBytes;
+        pkt.u.Fill32.FillPattern = pBuildPagingBuffer->FillVirtual.FillPattern;
+        RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
+        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
+        pBuildPagingBuffer->pDmaBuffer = endPtr;
+        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        Vc7RecordKernelDmaPacket(
+            ext,
+            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
+                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
+                : NULL,
+            endPtr,
+            VC7_DMA_PRIV_FLAG_PAGING,
+            &pkt
+        );
+        Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGK_OPERATION_VIRTUAL_TRANSFER: {
+        VC7_CMD_PACKET pkt;
+        PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
+        PVOID endPtr;
+        Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
+        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        }
+        RtlZeroMemory(&pkt, sizeof(pkt));
+        pkt.Opcode                  = Vc7CmdPagingCopy;
+        pkt.SizeBytes               = sizeof(pkt);
+        pkt.u.PagingCopy.SrcGpuVa   = pBuildPagingBuffer->TransferVirtual.SourceVirtualAddress;
+        pkt.u.PagingCopy.DstGpuVa   = pBuildPagingBuffer->TransferVirtual.DestinationVirtualAddress;
+        pkt.u.PagingCopy.ByteCount  = pBuildPagingBuffer->TransferVirtual.TransferSizeInBytes;
+        pkt.u.PagingCopy.Direction  = (ULONG)pBuildPagingBuffer->TransferVirtual.TransferDirection;
+        RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
+        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
+        pBuildPagingBuffer->pDmaBuffer = endPtr;
+        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        Vc7RecordKernelDmaPacket(
+            ext,
+            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
+                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
+                : NULL,
+            endPtr,
+            VC7_DMA_PRIV_FLAG_PAGING,
+            &pkt
+        );
+        Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGK_OPERATION_SIGNAL_MONITORED_FENCE: {
+        VC7_CMD_PACKET pkt;
+        PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
+        PVOID endPtr;
+        Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
+        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+            return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+        }
+        RtlZeroMemory(&pkt, sizeof(pkt));
+        pkt.Opcode                            = Vc7CmdSignalFence;
+        pkt.SizeBytes                         = sizeof(pkt);
+        pkt.u.SignalFence.MonitoredFenceGpuVa = pBuildPagingBuffer->SignalMonitoredFence.MonitoredFenceGpuVa;
+        pkt.u.SignalFence.MonitoredFenceValue = pBuildPagingBuffer->SignalMonitoredFence.MonitoredFenceValue;
+        pkt.u.SignalFence.MonitoredFenceCpuVa = 0;
+        RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
+        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
+        pBuildPagingBuffer->pDmaBuffer = endPtr;
+        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        Vc7RecordKernelDmaPacket(
+            ext,
+            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
+                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
+                : NULL,
+            endPtr,
+            VC7_DMA_PRIV_FLAG_PAGING | VC7_DMA_PRIV_FLAG_FENCE,
+            &pkt
+        );
+        Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
+        return STATUS_SUCCESS;
+    }
+
+    case DXGK_OPERATION_MAP_APERTURE_SEGMENT:
+    case DXGK_OPERATION_UNMAP_APERTURE_SEGMENT:
+    case DXGK_OPERATION_INIT_CONTEXT_RESOURCE:
+    case DXGK_OPERATION_UPDATE_CONTEXT_ALLOCATION:
+    case DXGK_OPERATION_COPY_PAGE_TABLE_ENTRIES:
+        return STATUS_SUCCESS;
+
+    default:
+        return STATUS_SUCCESS;
+    }
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SignalMonitoredFence(
+    IN_CONST_HANDLE hContext,
+    INOUT_PDXGKARG_SIGNALMONITOREDFENCE pSignal
+)
+{
+    PVC7_GPU_CONTEXT ctx = (PVC7_GPU_CONTEXT)hContext;
+    PVC7_DEVICE_EXTENSION ext = (ctx != NULL && ctx->Device != NULL) ? ctx->Device->Ext : NULL;
+    VC7_CMD_PACKET pkt;
+    PVOID startPtr;
+    PVOID endPtr;
+
+    Vc7TraceSlot(ext, 12, VC7_TRACE_YELLOW);
+    if (pSignal == NULL || pSignal->pDmaBuffer == NULL || pSignal->DmaSize < sizeof(VC7_CMD_PACKET)) {
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
+
+    startPtr = pSignal->pDmaBuffer;
+
+    RtlZeroMemory(&pkt, sizeof(pkt));
+    pkt.Opcode                            = Vc7CmdSignalFence;
+    pkt.SizeBytes                         = sizeof(pkt);
+    pkt.u.SignalFence.MonitoredFenceGpuVa = pSignal->MonitoredFenceGpuVa;
+    pkt.u.SignalFence.MonitoredFenceValue = pSignal->MonitoredFenceValue;
+    pkt.u.SignalFence.MonitoredFenceCpuVa = (ULONGLONG)(ULONG_PTR)pSignal->MonitoredFenceCpuVa;
+
+    RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
+    endPtr              = (PUCHAR)startPtr + sizeof(pkt);
+    Vc7RecordKernelDmaPacket(
+        ext,
+        (pSignal->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
+            ? (PVC7_DMA_PRIV)pSignal->pDmaBufferPrivateData
+            : NULL,
+        endPtr,
+        VC7_DMA_PRIV_FLAG_FENCE,
+        &pkt
+    );
+    pSignal->pDmaBuffer = endPtr;
+    pSignal->DmaSize   -= sizeof(pkt);
+    Vc7TraceSlot(ext, 12, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SubmitCommandVirtual(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL pSubmitCommand
+)
+{
+    return Vc7Node0SubmitVirtual((PVC7_DEVICE_EXTENSION)hAdapter, pSubmitCommand);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ValidateSubmitCommand(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_VALIDATESUBMITCOMMAND pArgs
+)
+{
+    return Vc7Node0ValidateSubmit((PVC7_DEVICE_EXTENSION)hAdapter, pArgs);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7PreemptCommand(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_PREEMPTCOMMAND pPreemptCommand
+)
+{
+    return Vc7Node0Preempt((PVC7_DEVICE_EXTENSION)hAdapter, pPreemptCommand);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CancelCommand(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_CANCELCOMMAND pCancelCommand
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pCancelCommand);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7QueryCurrentFence(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_QUERYCURRENTFENCE pCurrentFence
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pCurrentFence == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pCurrentFence->CurrentFence = ext->Node0LastCompletedFence;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7Render(
+    IN_CONST_HANDLE hContext,
+    INOUT_PDXGKARG_RENDER pRender
+)
+{
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pRender);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7Present(
+    IN_CONST_HANDLE hContext,
+    INOUT_PDXGKARG_PRESENT pPresent
+)
+{
+    PVC7_GPU_CONTEXT ctx = (PVC7_GPU_CONTEXT)hContext;
+    PVC7_DEVICE_EXTENSION ext = (ctx != NULL && ctx->Device != NULL) ? ctx->Device->Ext : NULL;
+
+    if (ext != NULL && pPresent != NULL &&
+        pPresent->Flags.Blt && !pPresent->Flags.Flip &&
+        !pPresent->Flags.FlipWithMultiPlaneOverlay &&
+        pPresent->pAllocationInfo != NULL &&
+        ext->LocalVramPhys.QuadPart != 0) {
+        const DXGK_PRESENTALLOCATIONINFO *dstInfo =
+            &pPresent->pAllocationInfo[DXGK_PRESENT_DESTINATION_INDEX];
+        PVC7_ALLOCATION dstAlloc = (PVC7_ALLOCATION)dstInfo->hDeviceSpecificAllocation;
+        if (dstInfo->SegmentId == 1 && dstAlloc != NULL &&
+            dstAlloc->Magic == VC7_ALLOC_PRIV_MAGIC &&
+            (dstAlloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
+            dstAlloc->VidPnSourceId < VC7_MAX_DISPLAY_TARGETS) {
+            ULONG sid = dstAlloc->VidPnSourceId;
+            ULONGLONG segOff = (ULONGLONG)dstInfo->PhysicalAddress.QuadPart;
+            ULONG effW = (dstAlloc->Width > 0) ? dstAlloc->Width : ext->Sources[sid].Width;
+            ULONG effH = (dstAlloc->Height > 0) ? dstAlloc->Height : ext->Sources[sid].Height;
+            ULONG effP = (dstAlloc->PitchBytes > 0) ? dstAlloc->PitchBytes : (effW * 4UL);
+            if (!Vc7ValidateSeg1ScanoutBounds(ext, segOff, effW, effH, effP)) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            ULONGLONG newPhys = (ULONGLONG)ext->LocalVramPhys.QuadPart + segOff;
+            if (ext->Sources[sid].PrimarySurface.PhysAddr != newPhys) {
+                ext->Sources[sid].PrimarySurface.PhysAddr = newPhys;
+                ext->Sources[sid].CurrentPrimarySegOffset = dstInfo->PhysicalAddress;
+                if (dstAlloc->Width > 0 && dstAlloc->Height > 0) {
+                    ext->Sources[sid].PrimarySurface.Width      = dstAlloc->Width;
+                    ext->Sources[sid].PrimarySurface.Height     = dstAlloc->Height;
+                    ext->Sources[sid].PrimarySurface.PitchBytes =
+                        (dstAlloc->PitchBytes > 0) ? dstAlloc->PitchBytes : (dstAlloc->Width * 4UL);
+                    ext->Sources[sid].PrimarySurface.Format     = dstAlloc->Format;
+                    ext->Sources[sid].PrimarySurface.Layout     = dstAlloc->Layout;
+                }
+                if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
+                    (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
+                } else {
+                    for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                        if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 &&
+                            ext->Targets[t].PoweredOn) {
+                            Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+                        }
+                    }
+                }
+            }
+            (VOID)InterlockedIncrement(&ext->PrimaryFlips);
+        }
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7Patch(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_PATCH pPatch
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pPatch);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SubmitCommandLegacy(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SUBMITCOMMAND pSubmitCommand
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    DXGKARG_SUBMITCOMMANDVIRTUAL virt;
+    if (ext == NULL || pSubmitCommand == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&virt, sizeof(virt));
+    virt.hContext          = pSubmitCommand->hContext;
+    virt.DmaBufferSize     = 0;
+    virt.NodeOrdinal       = pSubmitCommand->NodeOrdinal;
+    virt.EngineOrdinal     = pSubmitCommand->EngineOrdinal;
+    virt.SubmissionFenceId = pSubmitCommand->SubmissionFenceId;
+    return Vc7Node0SubmitVirtual(ext, &virt);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7AcquireSwizzlingRange(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_ACQUIRESWIZZLINGRANGE pAcquire
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pAcquire);
+    return STATUS_NOT_SUPPORTED;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ReleaseSwizzlingRange(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_RELEASESWIZZLINGRANGE pRelease
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pRelease);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7QueryDependentEngineGroup(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_DXGKARG_QUERYDEPENDENTENGINEGROUP pArgs
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pArgs == NULL || pArgs->NodeOrdinal != 0 || pArgs->EngineOrdinal != 0) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pArgs->DependentNodeOrdinalMask = 1ULL;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7QueryEngineStatus(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_QUERYENGINESTATUS pArgs
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pArgs == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pArgs->EngineStatus.Value      = 0;
+    pArgs->EngineStatus.Responsive = (InterlockedCompareExchange(&ext->Node0EngineHung, 0, 0) == 0) ? 1U : 0U;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ResetEngine(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_RESETENGINE pResetEngine
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pResetEngine == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    return Vc7Node0ResetEngine(ext, &pResetEngine->LastAbortedFenceId);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ResetFromTimeout(
+    IN_CONST_HANDLE hAdapter
+)
+{
+    return Vc7Node0ResetEngine((PVC7_DEVICE_EXTENSION)hAdapter, NULL);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7RestartFromTimeout(
+    IN_CONST_HANDLE hAdapter
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext != NULL && ext->Started && ext->TfuReady && ext->Node0Ready) {
+        Vc7Node0EnableHwIrqs(ext);
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CalibrateGpuClock(
+    IN_CONST_HANDLE hAdapter,
+    UINT32 NodeOrdinal,
+    UINT32 EngineOrdinal,
+    OUT_PDXGKARG_CALIBRATEGPUCLOCK pClockCalibration
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    LARGE_INTEGER freq, qpc;
+    UNREFERENCED_PARAMETER(NodeOrdinal);
+    UNREFERENCED_PARAMETER(EngineOrdinal);
+
+    Vc7TraceSlot(ext, 25, VC7_TRACE_YELLOW);
+    if (pClockCalibration == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    qpc = KeQueryPerformanceCounter(&freq);
+    pClockCalibration->GpuFrequency    = (ext != NULL && ext->V3dClockHz != 0) ? ext->V3dClockHz : 800000000ULL;
+    pClockCalibration->GpuClockCounter = (ULONGLONG)qpc.QuadPart;
+    pClockCalibration->CpuClockCounter = (ULONGLONG)qpc.QuadPart;
+    pClockCalibration->Flags.Value     = 0;
+    Vc7TraceSlot(ext, 25, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static VOID
+Vc7SetStablePowerState(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SETSTABLEPOWERSTATE pArgs
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pArgs == NULL) {
+        return;
+    }
+    ext->StablePowerState = pArgs->Enabled ? TRUE : FALSE;
+    if (ext->StablePowerState) {
+        Vc7GpuClkRequestBoost(ext);
+    }
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7QueryDiagnosticTypesSupport(
+    IN_CONST_PVOID MiniportDeviceContext,
+    INOUT_PDXGKARG_QUERYDIAGNOSTICTYPESSUPPORT pArgs
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)MiniportDeviceContext;
+    if (ext != NULL) {
+        ext->LastDdiId = 0x102UL;
+    }
+    Vc7TraceSlot(ext, 20, VC7_TRACE_YELLOW);
+    if (pArgs == NULL) {
+        Vc7TraceSlot(ext, 20, VC7_TRACE_RED);
+        return STATUS_INVALID_PARAMETER;
+    }
+    RtlZeroMemory(&pArgs->NoninvasiveTypes, sizeof(pArgs->NoninvasiveTypes));
+    RtlZeroMemory(&pArgs->InvasiveTypes, sizeof(pArgs->InvasiveTypes));
+    Vc7TraceSlot(ext, 20, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ControlDiagnosticReporting(
+    IN_CONST_PVOID MiniportDeviceContext,
+    IN_PDXGKARG_CONTROLDIAGNOSTICREPORTING pArgs
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)MiniportDeviceContext;
+    UNREFERENCED_PARAMETER(pArgs);
+    Vc7TraceSlot(ext, 20, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CollectDiagnosticInfo(
+    IN_CONST_PDEVICE_OBJECT PhysicalDeviceObject,
+    INOUT_PDXGKARG_COLLECTDIAGNOSTICINFO pCollectDiagnosticInfo
+)
+{
+    UNREFERENCED_PARAMETER(PhysicalDeviceObject);
+    if (pCollectDiagnosticInfo != NULL) {
+        pCollectDiagnosticInfo->BufferSizeOut = 0;
+    }
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7BeginExclusiveAccess(
+    IN_CONST_HANDLE hAdapter,
+    IN_PDXGKARG_BEGINEXCLUSIVEACCESS pBeginExclusiveAccess
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pBeginExclusiveAccess);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7EndExclusiveAccess(
+    IN_CONST_HANDLE hAdapter,
+    IN_PDXGKARG_ENDEXCLUSIVEACCESS pEndExclusiveAccess
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pEndExclusiveAccess);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7FormatHistoryBuffer(
+    IN_CONST_HANDLE hContext,
+    IN DXGKARG_FORMATHISTORYBUFFER *pFormatData
+)
+{
+    UNREFERENCED_PARAMETER(hContext);
+    UNREFERENCED_PARAMETER(pFormatData);
+    return STATUS_SUCCESS;
+}
+
+/* =========================================================================
+ * Full WDDM Display Scanout & Interrupt Control DDIs
+ * ========================================================================= */
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SetVidPnSourceAddress(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESS pSetAddr
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    ULONG sid;
+    ULONGLONG physAddr;
+    PHYSICAL_ADDRESS segOffset = { 0 };
+    BOOLEAN hasSegOffset = FALSE;
+    KIRQL oldIrql;
+
+    if (ext == NULL || pSetAddr == NULL || pSetAddr->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Vc7TraceSlot(ext, 18, VC7_TRACE_YELLOW);
+    sid = pSetAddr->VidPnSourceId;
+    if (pSetAddr->PrimarySegment == 1 && ext->LocalVramPhys.QuadPart != 0) {
+        ULONGLONG segOff = (ULONGLONG)pSetAddr->PrimaryAddress.QuadPart;
+        PVC7_ALLOCATION alloc = (PVC7_ALLOCATION)pSetAddr->hAllocation;
+        ULONG effW = (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC && alloc->Width > 0)
+                         ? alloc->Width : ext->Sources[sid].Width;
+        ULONG effH = (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC && alloc->Height > 0)
+                         ? alloc->Height : ext->Sources[sid].Height;
+        ULONG effP = (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC && alloc->PitchBytes > 0)
+                         ? alloc->PitchBytes
+                         : ((effW > 0) ? (effW * 4UL) : ext->Sources[sid].Pitch);
+        if (effW > 0 && effH > 0 && !Vc7ValidateSeg1ScanoutBounds(ext, segOff, effW, effH, effP)) {
+            Vc7TraceSlot(ext, 18, VC7_TRACE_RED);
+            return STATUS_INVALID_PARAMETER;
+        }
+        physAddr     = (ULONGLONG)ext->LocalVramPhys.QuadPart + segOff;
+        segOffset    = pSetAddr->PrimaryAddress;
+        hasSegOffset = TRUE;
+    } else if (ext->FullWddmMode &&
+               pSetAddr->PrimarySegment == 0 &&
+               pSetAddr->PrimaryAddress.QuadPart == 0) {
+        /* WDDM NULL flip (VidSchiSetFlipDevice / VidSchFlushPresentReferencesAndDisableOverlays):
+         * Blank HVS6 plane cleanly and update CurrentPrimarySegOffset to 0 so the next
+         * DXGK_INTERRUPT_CRTC_VSYNC notifies PhysicalAddress=0 and unblocks VidSchiFlushPendingFlips. */
+        physAddr           = 0ULL;
+        segOffset.QuadPart = 0LL;
+        hasSegOffset       = TRUE;
+    } else if (!ext->FullWddmMode && pSetAddr->PrimaryAddress.QuadPart != 0) {
+        physAddr     = (ULONGLONG)pSetAddr->PrimaryAddress.QuadPart;
+        segOffset    = pSetAddr->PrimaryAddress;
+        hasSegOffset = TRUE;
+    } else if (!ext->FullWddmMode && ext->Sources[sid].ScanoutPhys.QuadPart != 0) {
+        physAddr = (ULONGLONG)ext->Sources[sid].ScanoutPhys.QuadPart;
+    } else {
+        Vc7TraceSlot(ext, 18, VC7_TRACE_RED);
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L ||
+        KeGetCurrentIrql() > DISPATCH_LEVEL ||
+        (ext->FullWddmMode && ext->Started && !ext->Removing)) {
+        if (hasSegOffset) {
+            ext->Sources[sid].CurrentPrimarySegOffset = segOffset;
+        }
+        if (pSetAddr->hAllocation != NULL) {
+            PVC7_ALLOCATION alloc = (PVC7_ALLOCATION)pSetAddr->hAllocation;
+            if (alloc->Magic == VC7_ALLOC_PRIV_MAGIC && alloc->Width > 0 && alloc->Height > 0) {
+                ext->Sources[sid].PrimarySurface.Width      = alloc->Width;
+                ext->Sources[sid].PrimarySurface.Height     = alloc->Height;
+                ext->Sources[sid].PrimarySurface.PitchBytes = (alloc->PitchBytes > 0) ? alloc->PitchBytes : (alloc->Width * 4UL);
+                ext->Sources[sid].PrimarySurface.Format     = alloc->Format;
+                ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
+            }
+        }
+        ext->Sources[sid].PrimarySurface.PhysAddr = physAddr;
+        __dmb(_ARM64_BARRIER_ISHST);
+        if ((ext->Targets[0].PoweredOn && (ext->Sources[sid].AttachedTargetMask & 1UL) != 0UL) ||
+            (ext->Targets[1].PoweredOn && (ext->Sources[sid].AttachedTargetMask & 2UL) != 0UL)) {
+            (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
+            if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                ext->Started && !ext->Removing) {
+                (VOID)KeInsertQueueDpc(&ext->HvsFlipDpc, NULL, NULL);
+            }
+        }
+    } else {
+        KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        if (hasSegOffset) {
+            ext->Sources[sid].CurrentPrimarySegOffset = segOffset;
+        }
+        ext->Sources[sid].PrimarySurface.PhysAddr = physAddr;
+        if (pSetAddr->hAllocation != NULL) {
+            PVC7_ALLOCATION alloc = (PVC7_ALLOCATION)pSetAddr->hAllocation;
+            if (alloc->Magic == VC7_ALLOC_PRIV_MAGIC && alloc->Width > 0 && alloc->Height > 0) {
+                ext->Sources[sid].PrimarySurface.Width      = alloc->Width;
+                ext->Sources[sid].PrimarySurface.Height     = alloc->Height;
+                ext->Sources[sid].PrimarySurface.PitchBytes = (alloc->PitchBytes > 0) ? alloc->PitchBytes : (alloc->Width * 4UL);
+                ext->Sources[sid].PrimarySurface.Format     = alloc->Format;
+                ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
+            }
+        }
+        KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+            if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 && ext->Targets[t].PoweredOn) {
+                Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
+            }
+        }
+    }
+
+    (VOID)InterlockedIncrement(&ext->PrimaryFlips);
+    Vc7TraceSlot(ext, 18, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SetVidPnSourceAddressMpo1(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY pSetMpo
+)
+{
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+
+    if (hAdapter == NULL || pSetMpo == NULL || pSetMpo->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = pSetMpo->VidPnSourceId;
+    legacy.Flags         = pSetMpo->Flags;
+
+    if (pSetMpo->pPlanes != NULL) {
+        for (UINT i = 0; i < pSetMpo->PlaneCount; i++) {
+            if (pSetMpo->pPlanes[i].Enabled) {
+                legacy.PrimarySegment = pSetMpo->pPlanes[i].AllocationSegment;
+                legacy.PrimaryAddress = pSetMpo->pPlanes[i].AllocationAddress;
+                legacy.hAllocation    = pSetMpo->pPlanes[i].hAllocation;
+                break;
+            }
+        }
+    }
+
+    return Vc7SetVidPnSourceAddress(hAdapter, &legacy);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SetVidPnSourceAddressMpo2(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2 pSetMpo2
+)
+{
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+
+    if (hAdapter == NULL || pSetMpo2 == NULL || pSetMpo2->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = pSetMpo2->VidPnSourceId;
+    legacy.Flags         = pSetMpo2->Flags;
+
+    if (pSetMpo2->pPlanes != NULL) {
+        for (UINT i = 0; i < pSetMpo2->PlaneCount; i++) {
+            if (pSetMpo2->pPlanes[i].Enabled) {
+                legacy.PrimarySegment = pSetMpo2->pPlanes[i].AllocationSegment;
+                legacy.PrimaryAddress = pSetMpo2->pPlanes[i].AllocationAddress;
+                legacy.hAllocation    = pSetMpo2->pPlanes[i].hAllocation;
+                break;
+            }
+        }
+    }
+
+    return Vc7SetVidPnSourceAddress(hAdapter, &legacy);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7SetVidPnSourceAddressMpo3(
+    IN_CONST_HANDLE hAdapter,
+    IN_OUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 pSetMpo3
+)
+{
+    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
+    BOOLEAN picked = FALSE;
+
+    if (hAdapter == NULL || pSetMpo3 == NULL || pSetMpo3->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    pSetMpo3->OutputFlags.Value = 0;
+    RtlZeroMemory(&legacy, sizeof(legacy));
+    legacy.VidPnSourceId = pSetMpo3->VidPnSourceId;
+
+    if (pSetMpo3->ppPlanes != NULL) {
+        for (UINT i = 0; i < pSetMpo3->PlaneCount; i++) {
+            DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = pSetMpo3->ppPlanes[i];
+            if (plane != NULL) {
+                plane->OutputFlags.Value = 0;
+                if (!picked &&
+                    plane->InputFlags.Enabled &&
+                    plane->ContextCount > 0 &&
+                    plane->ppContextData != NULL &&
+                    plane->ppContextData[0] != NULL) {
+                    legacy.Flags.FlipImmediate = plane->InputFlags.FlipImmediate ? 1U : 0U;
+                    legacy.PrimarySegment      = (UINT)plane->ppContextData[0]->SegmentId;
+                    legacy.PrimaryAddress      = plane->ppContextData[0]->SegmentAddress;
+                    legacy.hAllocation         = plane->ppContextData[0]->hAllocation;
+                    picked                     = TRUE;
+                }
+            }
+        }
+    }
+
+    return Vc7SetVidPnSourceAddress(hAdapter, &legacy);
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ControlInterrupt2(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_DXGKARG_CONTROLINTERRUPT2 InterruptControl
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    BOOLEAN enable;
+
+    if (ext == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
+    if (InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptControl.InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC) {
+        enable = (InterruptControl.CrtcVsyncState == DXGK_VSYNC_ENABLE) ? TRUE : FALSE;
+        ext->OsVsyncSourceEnabled[0] = enable;
+        ext->OsVsyncSourceEnabled[1] = enable;
+        Vc7RecomputeDesiredVsync(ext);
+        if (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
+            (ext->FullWddmMode && ext->Started && !ext->Removing)) {
+            (VOID)InterlockedExchange(&ext->PendingPvIrqSync, 1L);
+            if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                ext->Started && !ext->Removing) {
+                (VOID)KeInsertQueueDpc(&ext->HvsFlipDpc, NULL, NULL);
+            }
+        } else {
+            Vc7SyncVsyncHwAndTimer(ext);
+            if (InterlockedExchange(&ext->DeferNode0Kick, 0L) != 0L && ext->Node0Ready) {
+                (VOID)KeInsertQueueDpc(&ext->Node0Dpc, NULL, NULL);
+            }
+        }
+    }
+    Vc7TraceSlot(ext, 19, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7ControlInterrupt3(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_CONTROLINTERRUPT3 InterruptControl
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    BOOLEAN enable;
+
+    if (ext == NULL || InterruptControl == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
+    if (InterruptControl->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptControl->InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC) {
+        BOOLEAN deferSync;
+        enable = (InterruptControl->CrtcVsyncState == DXGK_VSYNC_ENABLE) ? TRUE : FALSE;
+        deferSync = (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
+                     (ext->FullWddmMode && ext->Started && !ext->Removing));
+        if (InterruptControl->VidPnSourceId < VC7_MAX_DISPLAY_TARGETS) {
+            ext->OsVsyncSourceEnabled[InterruptControl->VidPnSourceId] = enable;
+        } else {
+            ext->OsVsyncSourceEnabled[0] = enable;
+            ext->OsVsyncSourceEnabled[1] = enable;
+        }
+        Vc7RecomputeDesiredVsync(ext);
+        if (deferSync) {
+            (VOID)InterlockedExchange(&ext->PendingPvIrqSync, 1L);
+            if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                ext->Started && !ext->Removing) {
+                (VOID)KeInsertQueueDpc(&ext->HvsFlipDpc, NULL, NULL);
+            }
+        } else {
+            Vc7SyncVsyncHwAndTimer(ext);
+            if (InterlockedExchange(&ext->DeferNode0Kick, 0L) != 0L && ext->Node0Ready) {
+                (VOID)KeInsertQueueDpc(&ext->Node0Dpc, NULL, NULL);
+            }
+        }
+    }
+    Vc7TraceSlot(ext, 19, VC7_TRACE_GREEN);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7RecommendVidPnTopology(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_RECOMMENDVIDPNTOPOLOGY_CONST pArgs
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pArgs);
+    return STATUS_GRAPHICS_NO_RECOMMENDED_VIDPN_TOPOLOGY;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7UpdateMonitorLinkInfo(
+    IN_CONST_HANDLE hAdapter,
+    INOUT_PDXGKARG_UPDATEMONITORLINKINFO pUpdateMonitorLinkInfoArg
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    if (pUpdateMonitorLinkInfoArg == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pUpdateMonitorLinkInfoArg->MonitorLinkInfo.Capabilities.Value     = 0;
+    pUpdateMonitorLinkInfoArg->MonitorLinkInfo.DitheringSupport.Value = 0;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7StopCapture(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_STOPCAPTURE pStopCapture
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pStopCapture);
+    return STATUS_SUCCESS;
+}
+
+/* =========================================================================
+ * Full WDDM 2.7 Initialization & Unified DriverEntry Dispatcher
+ * ========================================================================= */
+
+static NTSTATUS
+Vc7InitializeFullWddm(
+    _In_ PDRIVER_OBJECT DriverObject,
+    _In_ PUNICODE_STRING RegistryPath
+)
+{
+    DRIVER_INITIALIZATION_DATA initData;
+
+    RtlZeroMemory(&initData, sizeof(initData));
+    initData.Version                                       = DXGKDDI_INTERFACE_VERSION_WDDM2_7;
+
+    /* Shared PnP, Display, VidPN, Cursor, Child, Power, Escape & BSOD SystemDisplay core */
+    initData.DxgkDdiAddDevice                              = Vc7AddDevice;
+    initData.DxgkDdiStartDevice                            = Vc7StartDevice;
+    initData.DxgkDdiStopDevice                             = Vc7StopDevice;
+    initData.DxgkDdiRemoveDevice                           = Vc7RemoveDevice;
+    initData.DxgkDdiDispatchIoRequest                      = Vc7DispatchIoRequest;
+    initData.DxgkDdiInterruptRoutine                       = Vc7InterruptRoutine;
+    initData.DxgkDdiDpcRoutine                             = Vc7DpcRoutine;
+    initData.DxgkDdiQueryChildRelations                    = Vc7QueryChildRelations;
+    initData.DxgkDdiQueryChildStatus                       = Vc7QueryChildStatus;
+    initData.DxgkDdiQueryDeviceDescriptor                  = Vc7QueryDeviceDescriptor;
+    initData.DxgkDdiSetPowerState                          = Vc7SetPowerState;
+    initData.DxgkDdiNotifyAcpiEvent                        = Vc7NotifyAcpiEvent;
+    initData.DxgkDdiResetDevice                            = Vc7ResetDevice;
+    initData.DxgkDdiUnload                                 = Vc7Unload;
+    initData.DxgkDdiQueryInterface                         = Vc7QueryInterface;
+    initData.DxgkDdiControlEtwLogging                      = Vc7ControlEtwLogging;
+    initData.DxgkDdiSetPalette                             = Vc7SetPalette;
+    initData.DxgkDdiSetPointerPosition                     = Vc7SetPointerPosition;
+    initData.DxgkDdiSetPointerShape                        = Vc7SetPointerShape;
+    initData.DxgkDdiEscape                                 = Vc7Escape;
+    initData.DxgkDdiCollectDbgInfo                         = Vc7CollectDbgInfo;
+    initData.DxgkDdiIsSupportedVidPn                       = Vc7IsSupportedVidPn;
+    initData.DxgkDdiRecommendFunctionalVidPn               = Vc7RecommendFunctionalVidPn;
+    initData.DxgkDdiEnumVidPnCofuncModality                = Vc7EnumVidPnCofuncModality;
+    initData.DxgkDdiSetVidPnSourceVisibility               = Vc7SetVidPnSourceVisibility;
+    initData.DxgkDdiCommitVidPn                            = Vc7CommitVidPn;
+    initData.DxgkDdiUpdateActiveVidPnPresentPath           = Vc7UpdateActiveVidPnPresentPath;
+    initData.DxgkDdiRecommendMonitorModes                  = Vc7RecommendMonitorModes;
+    initData.DxgkDdiRecommendVidPnTopology                 = Vc7RecommendVidPnTopology;
+    initData.DxgkDdiUpdateMonitorLinkInfo                  = Vc7UpdateMonitorLinkInfo;
+    initData.DxgkDdiGetScanLine                            = Vc7GetScanLine;
+    initData.DxgkDdiStopCapture                            = Vc7StopCapture;
+    initData.DxgkDdiQueryVidPnHWCapability                 = Vc7QueryVidPnHwCapability;
+    initData.DxgkDdiStopDeviceAndReleasePostDisplayOwnership = Vc7StopDeviceAndReleasePostDisplayOwnership;
+    initData.DxgkDdiSystemDisplayEnable                    = Vc7SystemDisplayEnable;
+    initData.DxgkDdiSystemDisplayWrite                     = Vc7SystemDisplayWrite;
+    initData.DxgkDdiGetChildContainerId                    = Vc7GetChildContainerId;
+    initData.DxgkDdiNotifySurpriseRemoval                  = Vc7NotifySurpriseRemoval;
+
+    /* Full WDDM 2.7 (HwSchMode = 0) Display + VidMm + VidSch + GpuMmu + Node 0 + TDR DDIs */
+    initData.DxgkDdiQueryAdapterInfo                       = Vc7QueryAdapterInfoFull;
+    initData.DxgkDdiCreateDevice                           = Vc7CreateDevice;
+    initData.DxgkDdiDestroyDevice                          = Vc7DestroyDevice;
+    initData.DxgkDdiCreateAllocation                       = Vc7CreateAllocation;
+    initData.DxgkDdiDestroyAllocation                      = Vc7DestroyAllocation;
+    initData.DxgkDdiDescribeAllocation                     = Vc7DescribeAllocation;
+    initData.DxgkDdiGetStandardAllocationDriverData        = Vc7GetStandardAllocationDriverData;
+    initData.DxgkDdiOpenAllocation                         = Vc7OpenAllocation;
+    initData.DxgkDdiCloseAllocation                        = Vc7CloseAllocation;
+    initData.DxgkDdiAcquireSwizzlingRange                  = Vc7AcquireSwizzlingRange;
+    initData.DxgkDdiReleaseSwizzlingRange                  = Vc7ReleaseSwizzlingRange;
+    initData.DxgkDdiPatch                                  = Vc7Patch;
+    initData.DxgkDdiSubmitCommand                          = Vc7SubmitCommandLegacy;
+    initData.DxgkDdiSubmitCommandVirtual                   = Vc7SubmitCommandVirtual;
+    initData.DxgkDdiValidateSubmitCommand                  = Vc7ValidateSubmitCommand;
+    initData.DxgkDdiPreemptCommand                         = Vc7PreemptCommand;
+    initData.DxgkDdiCancelCommand                          = Vc7CancelCommand;
+    initData.DxgkDdiBuildPagingBuffer                      = Vc7BuildPagingBuffer;
+    initData.DxgkDdiSignalMonitoredFence                   = Vc7SignalMonitoredFence;
+    initData.DxgkDdiQueryCurrentFence                      = Vc7QueryCurrentFence;
+    initData.DxgkDdiRender                                 = Vc7Render;
+    initData.DxgkDdiRenderKm                               = Vc7RenderKm;
+    initData.DxgkDdiRenderGdi                              = Vc7RenderGdi;
+    initData.DxgkDdiPresent                                = Vc7Present;
+    initData.DxgkDdiCreateContext                          = Vc7CreateContext;
+    initData.DxgkDdiDestroyContext                         = Vc7DestroyContext;
+    initData.DxgkDdiCreateProcess                          = Vc7CreateProcess;
+    initData.DxgkDdiDestroyProcess                         = Vc7DestroyProcess;
+    initData.DxgkDdiGetRootPageTableSize                   = Vc7GetRootPageTableSize;
+    initData.DxgkDdiSetRootPageTable                       = Vc7SetRootPageTable;
+    initData.DxgkDdiSetVidPnSourceAddress                  = Vc7SetVidPnSourceAddress;
+    initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay  = Vc7SetVidPnSourceAddressMpo1;
+    initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = Vc7SetVidPnSourceAddressMpo2;
+    initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = Vc7SetVidPnSourceAddressMpo3;
+    initData.DxgkDdiControlInterrupt                       = Vc7ControlInterrupt;
+    initData.DxgkDdiControlInterrupt2                      = Vc7ControlInterrupt2;
+    initData.DxgkDdiControlInterrupt3                      = Vc7ControlInterrupt3;
+    initData.DxgkDdiGetNodeMetadata                        = Vc7GetNodeMetadata;
+    initData.DxgkDdiCalibrateGpuClock                      = Vc7CalibrateGpuClock;
+    initData.DxgkDdiSetStablePowerState                    = Vc7SetStablePowerState;
+    initData.DxgkDdiFormatHistoryBuffer                    = Vc7FormatHistoryBuffer;
+    initData.DxgkDdiQueryDependentEngineGroup              = Vc7QueryDependentEngineGroup;
+    initData.DxgkDdiQueryEngineStatus                      = Vc7QueryEngineStatus;
+    initData.DxgkDdiResetEngine                            = Vc7ResetEngine;
+    initData.DxgkDdiResetFromTimeout                       = Vc7ResetFromTimeout;
+    initData.DxgkDdiRestartFromTimeout                     = Vc7RestartFromTimeout;
+    initData.DxgkDdiQueryDiagnosticTypesSupport            = Vc7QueryDiagnosticTypesSupport;
+    initData.DxgkDdiControlDiagnosticReporting             = Vc7ControlDiagnosticReporting;
+    initData.DxgkDdiCollectDiagnosticInfo                  = Vc7CollectDiagnosticInfo;
+    initData.DxgkDdiBeginExclusiveAccess                   = Vc7BeginExclusiveAccess;
+    initData.DxgkDdiEndExclusiveAccess                     = Vc7EndExclusiveAccess;
+
+    return DxgkInitialize(DriverObject, RegistryPath, &initData);
+}
+
+DRIVER_INITIALIZE DriverEntry;
+
+_Use_decl_annotations_
+NTSTATUS
+DriverEntry(
+    PDRIVER_OBJECT DriverObject,
+    PUNICODE_STRING RegistryPath
+)
+{
+    ULONG wddmMode;
+    if (DriverObject != NULL) {
+        g_Vc7DriverImageBase = (ULONG_PTR)DriverObject->DriverStart;
+    }
+    wddmMode = Vc7ReadServiceParamDword(L"WddmMode", 1UL);
+    if (wddmMode != 0UL) {
+        return Vc7InitializeFullWddm(DriverObject, RegistryPath);
+    }
+    return Vc7InitializeKmdod(DriverObject, RegistryPath);
+}

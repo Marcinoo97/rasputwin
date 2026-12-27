@@ -1,0 +1,21 @@
+armstub=RPI_EFI.fd
+device_tree_address=0x1f0000
+device_tree_end=0x210000
+
+# Force 32 bpp framebuffer allocation.
+framebuffer_depth=32
+
+# Disable compensation for displays with overscan.
+disable_overscan=1
+
+# Force maximum USB power regardless of the power supply.
+usb_max_current_enable=1
+
+# Boot at full 2.4 GHz for 20s, then hand dynamic 600-2400 MHz DVFS to OS ACPI CPPC.
+force_turbo=0
+initial_turbo=20
+
+# RasPutWin diagnostics & 2025+ bootloader compatibility
+os_check=0
+enable_uart=1
+uart_2ndstage=1

@@ -1,0 +1,75 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - CYW43455 SDIO Backplane & ARM CR4 Firmware Loader INF (FN_1 + FN_3)
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = brcmfmac_sdio.cat
+DriverVer   = 12/17/2026,1.0.7.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir   = 13
+BrcmSdio_CopySys = 13
+BrcmSdio_CopyFw  = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+brcmfmac_sdio.sys             = 1,,
+cyfmac43455-sdio-standard.bin = 1,,
+brcmfmac43455-sdio.txt        = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTarm64.10.0...16299
+
+[RasPutWin_Models.NTarm64.10.0...16299]
+%Fn1Desc% = BrcmSdio_Install, SD\VID_02D0&PID_4345&FN_1
+%Fn3Desc% = BrcmSdio_Install, SD\VID_02D0&PID_4345&FN_3
+
+[BrcmSdio_Install.NT]
+CopyFiles = BrcmSdio_CopySys, BrcmSdio_CopyFw
+
+[BrcmSdio_Install.NT.HW]
+AddReg = BrcmSdio_Hw_AddReg
+
+[BrcmSdio_Hw_AddReg]
+; Prevent Windows S0 idle power-off from dropping SDIO FN1/FN3 power
+HKR, , PnPCapabilities, 0x00010001, 0x00000018
+
+[BrcmSdio_CopySys]
+brcmfmac_sdio.sys
+
+[BrcmSdio_CopyFw]
+cyfmac43455-sdio-standard.bin
+brcmfmac43455-sdio.txt
+
+[BrcmSdio_Install.NT.Services]
+AddService = brcmfmac_sdio, 0x00000002, BrcmSdio_Service_Inst
+
+[BrcmSdio_Service_Inst]
+DisplayName    = %SvcDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\brcmfmac_sdio.sys
+LoadOrderGroup = Extended Base
+
+[BrcmSdio_Install.NT.Wdf]
+KmdfService = brcmfmac_sdio, BrcmSdio_wdfsect
+
+[BrcmSdio_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName = "RasPutWin Project"
+MfgName      = "Infineon / Cypress / Broadcom"
+DiskName     = "RasPutWin CYW43455 SDIO Backplane Installation Media"
+Fn1Desc      = "Cypress CYW43455 802.11ac SDIO Backplane & Firmware Controller (FN1)"
+Fn3Desc      = "Cypress CYW43455 SDIO Auxiliary Endpoint (FN3)"
+SvcDesc      = "RasPutWin CYW43455 SDIO Backplane & Firmware Driver"

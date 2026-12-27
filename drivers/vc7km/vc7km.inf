@@ -1,0 +1,80 @@
+; RasPutWin - BCM2712 / VideoCore VII WDDM 2.7 Display & Graphics Miniport INF
+; Copyright (c) 2026, RasPutWin Project.
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = Display
+ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = vc7km.cat
+DriverVer   = 12/26/2026,0.3.8.3
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+vc7km.sys = 1,,
+vc7umd11.dll = 1,,
+
+[Manufacturer]
+%ManufacturerName% = Standard,NTARM64.10.0...16299
+
+[Standard.NTARM64.10.0...16299]
+%Vc7Km.DeviceDesc% = Vc7Km_Install, ACPI\VEN_BRCM&DEV_2720
+%Vc7Km.DeviceDesc% = Vc7Km_Install, ACPI\BRCM2720
+
+[Vc7Km_Install.NTARM64]
+FeatureScore = D1
+CopyFiles    = Vc7Km_CopyFiles
+AddReg       = Vc7Km_SoftwareSettings
+
+[Vc7Km_Install.NTARM64.HW]
+AddReg       = Vc7Km_HW_AddReg
+
+[Vc7Km_HW_AddReg]
+; Pin VideoCore VII GIC SPIs to CPU 1 (isolated from CPU 0 BSP clock/XHCI and CPU 2 NVMe)
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\Affinity Policy", , 0x00000010
+HKR, "Interrupt Management\Affinity Policy", "DevicePolicy", 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", "AssignmentSetOverride", 0x00000001, 02,00,00,00,00,00,00,00
+HKR, "Interrupt Management\Affinity Policy", "DevicePriority", 0x00010001, 3
+
+[Vc7Km_CopyFiles]
+vc7km.sys
+vc7umd11.dll
+
+[Vc7Km_Install.NTARM64.Services]
+AddService = vc7km, 0x00000002, Vc7Km_Service_Inst
+
+[Vc7Km_Service_Inst]
+DisplayName   = %Vc7Km.ServiceDesc%
+ServiceType   = 1               ; SERVICE_KERNEL_DRIVER
+StartType     = 3               ; SERVICE_DEMAND_START
+ErrorControl  = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary = %13%\vc7km.sys
+AddReg        = Vc7Km_Service_AddReg
+
+[Vc7Km_Service_AddReg]
+HKR, "Parameters", "WddmMode", %REG_DWORD%, 1
+
+[Vc7Km_SoftwareSettings]
+HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, vc7km
+HKR,, UserModeDriverName, %REG_MULTI_SZ%, %13%\vc7umd11.dll, %13%\vc7umd11.dll, %13%\vc7umd11.dll, %13%\vc7umd11.dll
+HKR,, VgaCompatible, %REG_DWORD%, 0
+HKR,, HwSchMode, %REG_DWORD%, 0
+
+[Strings]
+ManufacturerName = "RasPutWin Project"
+DiskName         = "RasPutWin VideoCore VII Driver Media"
+Vc7Km.DeviceDesc = "Raspberry Pi 5 VideoCore VII Display & Graphics (BCM2712)"
+Vc7Km.ServiceDesc = "RasPutWin VideoCore VII Display & Graphics Miniport"
+REG_MULTI_SZ     = 0x00010000
+REG_DWORD        = 0x00010001

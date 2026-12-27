@@ -1,0 +1,136 @@
+;
+; RasPutWin - VideoCore VII Dual-HDMI Audio Driver (vc7aud.inf)
+; Copyright (c) 2026, RasPutWin Project.
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Media
+ClassGuid   = {4d36e96c-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = vc7aud.cat
+DriverVer   = 12/24/2026,1.0.0.0
+PnpLockdown = 1
+
+[SourceDisksNames]
+1 = %DiskName%,,,
+
+[SourceDisksFiles]
+vc7aud.sys = 1,,
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%MfgName% = Vc7Aud_Models,NTARM64.10.0...16299
+
+[Vc7Aud_Models.NTARM64.10.0...16299]
+%Vc7Aud.DeviceDesc% = Vc7Aud_Install, ACPI\VEN_BRCM&DEV_271D
+%Vc7Aud.DeviceDesc% = Vc7Aud_Install, ACPI\BRCM271D
+
+[Vc7Aud_Install.NT]
+Include   = ks.inf, wdmaudio.inf
+Needs     = KS.Registration, WDMAUDIO.Registration
+CopyFiles = Vc7Aud_CopyFiles
+AddReg    = Vc7Aud_AddReg
+
+[Vc7Aud_Install.NT.HW]
+AddReg    = Vc7Aud_HW_AddReg
+
+[Vc7Aud_HW_AddReg]
+HKR, "Interrupt Management", , 0x00000010
+HKR, "Interrupt Management\Affinity Policy", , 0x00000010
+HKR, "Interrupt Management\Affinity Policy", "DevicePolicy", 0x00010001, 4
+HKR, "Interrupt Management\Affinity Policy", "AssignmentSetOverride", 0x00000001, 08,00,00,00,00,00,00,00
+HKR, "Interrupt Management\Affinity Policy", "DevicePriority", 0x00010001, 3
+
+[Vc7Aud_CopyFiles]
+vc7aud.sys
+
+[Vc7Aud_AddReg]
+HKR,,AssociatedFilters,,"wdmaud"
+HKR,,Driver,,vc7aud.sys
+
+[Vc7Aud_Install.NT.Services]
+AddService = vc7aud, 0x00000002, Vc7Aud_Service_Inst
+
+[Vc7Aud_Service_Inst]
+DisplayName   = %Vc7Aud.SvcDesc%
+ServiceType   = 1
+StartType     = 3
+ErrorControl  = 1
+ServiceBinary = %13%\vc7aud.sys
+
+[Vc7Aud_Install.NT.Interfaces]
+AddInterface = %KSCATEGORY_AUDIO%,    %KSSTRING_WaveHdmi0%, Vc7Aud.I.Wave0
+AddInterface = %KSCATEGORY_RENDER%,   %KSSTRING_WaveHdmi0%, Vc7Aud.I.Wave0
+AddInterface = %KSCATEGORY_REALTIME%, %KSSTRING_WaveHdmi0%, Vc7Aud.I.Wave0
+AddInterface = %KSCATEGORY_AUDIO%,    %KSSTRING_TopoHdmi0%, Vc7Aud.I.Topo0
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSSTRING_TopoHdmi0%, Vc7Aud.I.Topo0
+AddInterface = %KSCATEGORY_AUDIO%,    %KSSTRING_WaveHdmi1%, Vc7Aud.I.Wave1
+AddInterface = %KSCATEGORY_RENDER%,   %KSSTRING_WaveHdmi1%, Vc7Aud.I.Wave1
+AddInterface = %KSCATEGORY_REALTIME%, %KSSTRING_WaveHdmi1%, Vc7Aud.I.Wave1
+AddInterface = %KSCATEGORY_AUDIO%,    %KSSTRING_TopoHdmi1%, Vc7Aud.I.Topo1
+AddInterface = %KSCATEGORY_TOPOLOGY%, %KSSTRING_TopoHdmi1%, Vc7Aud.I.Topo1
+
+[Vc7Aud.I.Wave0]
+AddReg = Vc7Aud.I.Wave0.AddReg
+
+[Vc7Aud.I.Wave0.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Vc7Aud.Wave0.szPname%
+
+[Vc7Aud.I.Topo0]
+AddReg = Vc7Aud.I.Topo0.AddReg
+
+[Vc7Aud.I.Topo0.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Vc7Aud.Topo0.szPname%
+HKR,"EP\0",%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,"EP\0",%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[Vc7Aud.I.Wave1]
+AddReg = Vc7Aud.I.Wave1.AddReg
+
+[Vc7Aud.I.Wave1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Vc7Aud.Wave1.szPname%
+
+[Vc7Aud.I.Topo1]
+AddReg = Vc7Aud.I.Topo1.AddReg
+
+[Vc7Aud.I.Topo1.AddReg]
+HKR,,CLSID,,%Proxy.CLSID%
+HKR,,FriendlyName,,%Vc7Aud.Topo1.szPname%
+HKR,"EP\0",%PKEY_AudioEndpoint_Association%,,%KSNODETYPE_ANY%
+HKR,"EP\0",%PKEY_AudioEndpoint_Supports_EventDriven_Mode%,0x00010001,0x1
+
+[Strings]
+ProviderName          = "RasPutWin Project"
+MfgName               = "Raspberry Pi Ltd / Broadcom / RasPutWin"
+DiskName              = "RasPutWin VideoCore VII HDMI Audio Installation Media"
+Vc7Aud.DeviceDesc     = "VideoCore VII Dual-HDMI Audio"
+Vc7Aud.SvcDesc        = "VideoCore VII Dual-HDMI Audio Driver"
+Vc7Aud.Wave0.szPname  = "VideoCore VII HDMI 0 Wave"
+Vc7Aud.Topo0.szPname  = "VideoCore VII HDMI 0 Topology"
+Vc7Aud.Wave1.szPname  = "VideoCore VII HDMI 1 Wave"
+Vc7Aud.Topo1.szPname  = "VideoCore VII HDMI 1 Topology"
+
+KSSTRING_WaveHdmi0    = "WaveHdmi0"
+KSSTRING_TopoHdmi0    = "TopoHdmi0"
+KSSTRING_WaveHdmi1    = "WaveHdmi1"
+KSSTRING_TopoHdmi1    = "TopoHdmi1"
+
+Proxy.CLSID           = "{17CCA71B-ECD7-11D0-B908-00A0C9223196}"
+KSCATEGORY_AUDIO      = "{6994AD04-93EF-11D0-A3CC-00A0C9223196}"
+KSCATEGORY_RENDER     = "{65E8773E-8F56-11D0-A3B9-00A0C9223196}"
+KSCATEGORY_REALTIME   = "{EB115FFC-10C8-4964-831D-6DCB02E6F23F}"
+KSCATEGORY_TOPOLOGY   = "{DDA54A40-1E4C-11D1-A050-405705C10000}"
+KSNODETYPE_ANY        = "{00000000-0000-0000-0000-000000000000}"
+
+PKEY_AudioEndpoint_Association               = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},2"
+PKEY_AudioEndpoint_Supports_EventDriven_Mode = "{1DA5D803-D492-4EDD-8C23-E0C0FFEE7F0E},7"

@@ -1,0 +1,55 @@
+/** @file
+ *
+ *  Platform Communications Channel Table (PCCT)
+ *  Subspace 0: BCM2712 Cortex-A76 CPPC DVFS (600 - 2400 MHz) via EL3 MIP0 Doorbell
+ *
+ *  Copyright (c) 2026, RasPutWin Contributors
+ *
+ *  SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ **/
+
+#include <IndustryStandard/Acpi.h>
+#include "AcpiTables.h"
+
+#pragma pack(1)
+
+typedef struct {
+  EFI_ACPI_6_3_PLATFORM_COMMUNICATION_CHANNEL_TABLE_HEADER Header;
+  EFI_ACPI_6_3_PCCT_SUBSPACE_GENERIC                       Subspace0;
+} RPI5_PCCT_ACPI_TABLE;
+
+STATIC RPI5_PCCT_ACPI_TABLE Pcct = {
+  {
+    ACPI_HEADER (
+      EFI_ACPI_6_3_PLATFORM_COMMUNICATIONS_CHANNEL_TABLE_SIGNATURE,
+      RPI5_PCCT_ACPI_TABLE,
+      EFI_ACPI_6_3_PLATFORM_COMMUNICATION_CHANNEL_TABLE_REVISION
+    ),
+    0,                                                      // Flags (0 = synchronous, no platform interrupt)
+    0                                                       // Reserved
+  },
+  {
+    EFI_ACPI_6_3_PCCT_SUBSPACE_TYPE_GENERIC,                // Type = 0
+    sizeof (EFI_ACPI_6_3_PCCT_SUBSPACE_GENERIC),            // Length = 62
+    { 0, 0, 0, 0, 0, 0 },                                   // Reserved[6]
+    0x0000000000219000ULL,                                  // BaseAddress (RPI5_PCCT_SHM_BASE)
+    0x0000000000001000ULL,                                  // AddressLength (4 KB)
+    {
+      EFI_ACPI_6_3_SYSTEM_MEMORY,                           // AddressSpaceId
+      32,                                                   // RegisterBitWidth
+      0,                                                    // RegisterBitOffset
+      EFI_ACPI_6_3_DWORD,                                   // AccessSize
+      0x0000001000130000ULL                                 // Address (BCM2712_MIP0_BASE + MIP_INT_RAISE)
+    },
+    0x0000000000000000ULL,                                  // DoorbellPreserve
+    0x000000000000003FULL,                                  // DoorbellWrite (MIP0 vector 63 -> EL3 FIQ 223)
+    500,                                                    // NominalLatency (500 us)
+    0,                                                      // MaximumPeriodicAccessRate (0 = unlimited)
+    0                                                       // MinimumRequestTurnaroundTime (0 us)
+  }
+};
+
+#pragma pack()
+
+VOID* CONST ReferenceAcpiTable = &Pcct;

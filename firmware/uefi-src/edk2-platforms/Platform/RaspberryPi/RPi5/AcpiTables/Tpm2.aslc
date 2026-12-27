@@ -1,0 +1,45 @@
+/** @file
+ *
+ *  Trusted Platform Module 2.0 (TPM2) ACPI Table
+ *  ARM TrustZone CRB over SMC (StartMethod = 11)
+ *
+ *  Copyright (c) 2026, RasPutWin Contributors
+ *
+ *  SPDX-License-Identifier: BSD-2-Clause-Patent
+ *
+ **/
+
+#include <IndustryStandard/Acpi.h>
+#include <IndustryStandard/Tpm2Acpi.h>
+#include "AcpiTables.h"
+
+#pragma pack(1)
+
+typedef struct {
+  EFI_TPM2_ACPI_TABLE                                    Header;
+  EFI_TPM2_ACPI_START_METHOD_SPECIFIC_PARAMETERS_ARM_SMC SmcParams;
+} RPI5_TPM2_ACPI_TABLE;
+
+STATIC RPI5_TPM2_ACPI_TABLE Tpm2 = {
+  {
+    ACPI_HEADER (
+      EFI_ACPI_6_3_TRUSTED_COMPUTING_PLATFORM_2_TABLE_SIGNATURE,
+      RPI5_TPM2_ACPI_TABLE,
+      EFI_TPM2_ACPI_TABLE_REVISION_4
+    ),
+    0,                                                                             // Flags (PlatformClass = 0 Client)
+    0x0000000000210040ULL,                                                         // AddressOfControlArea (CRB + 0x40)
+    EFI_TPM2_ACPI_TABLE_START_METHOD_COMMAND_RESPONSE_BUFFER_INTERFACE_WITH_SMC    // StartMethod = 11
+  },
+  {
+    0,                                                                             // Interrupt (0 = polling/synchronous)
+    0,                                                                             // Flags (0 = SMC, no interrupt)
+    0,                                                                             // OperationFlags (0 = synchronous)
+    { 0, 0 },                                                                      // Reserved[2]
+    0x82000001U                                                                    // SmcFunctionId (RPI5_SMC32_TPM2_START)
+  }
+};
+
+#pragma pack()
+
+VOID* CONST ReferenceAcpiTable = &Tpm2;

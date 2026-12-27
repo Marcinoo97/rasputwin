@@ -1,0 +1,147 @@
+/*
+ * RasPutWin - WDDM KMDOD Escape Diagnostic & Verification Contract (vc7_escape.h)
+ *
+ * Shared between kernel-mode vc7km.sys (Vc7Escape, strictly gated by
+ * SeLoadDriverPrivilege) and user-mode vc7_m1_test.exe (D3DKMTEscape).
+ *
+ * Copyright (c) 2026, RasPutWin Project.
+ * SPDX-License-Identifier: BSD-2-Clause-Patent
+ */
+
+#ifndef _VC7_ESCAPE_H_
+#define _VC7_ESCAPE_H_
+
+#include "../include/rasputwin_hw.h"
+
+#define VC7_ESCAPE_MAGIC            0x56433745UL /* 'VC7E' */
+#define VC7_ESCAPE_VERSION          1UL
+
+typedef enum _VC7_ESCAPE_OP {
+    Vc7EscapeQueryTelemetry      = 1,
+    Vc7EscapeResetCounters       = 2,
+    Vc7EscapeDrawPattern         = 3,
+    Vc7EscapeTestModeset         = 4,
+    Vc7EscapeRestoreVidPn        = 5,
+    Vc7EscapeTestDpms            = 6,
+    Vc7EscapeTestTfuBlit         = 7,
+    Vc7EscapeQueryWddm2Telemetry = 8,
+    Vc7EscapeTestHdmiAudio       = 9
+} VC7_ESCAPE_OP;
+
+typedef struct _VC7_TARGET_TELEMETRY {
+    ULONG   Connected;
+    ULONG   HasEdid;
+    ULONG   EdidSize;
+    ULONG   IsHdmiSink;
+    ULONG   SupportsScdc;
+    ULONG   ScramblingActive;
+    ULONG   PoweredOn;
+    ULONG   DpmsOff;
+    ULONG   ActiveW;
+    ULONG   ActiveH;
+    ULONG   ActiveHz;
+    ULONG   PixelClockHz;
+    ULONG   HvsDispStatus;
+    ULONG   PvVControl;
+    ULONG   HdmiScramblerCtl;
+    ULONG   HdFrameCount;
+} VC7_TARGET_TELEMETRY;
+
+typedef struct _VC7_ESCAPE_PACKET {
+    ULONG   Magic;
+    ULONG   Version;
+    ULONG   Op;         /* VC7_ESCAPE_OP */
+    ULONG   TargetId;
+    ULONG   Param0;     /* Width / RotationDeg / DpmsOff */
+    ULONG   Param1;     /* Height / ModeFlag */
+    ULONG   Param2;     /* Hz */
+    ULONG   Reserved;
+
+    /* Output telemetry fields populated on Vc7EscapeQueryTelemetry */
+    ULONG   HvsVersion;
+    ULONG   IsSteppingD0;
+    ULONG   TfuReady;
+    ULONG   TfuSelfTestPassed;
+    ULONGLONG IsrCount;
+    ULONGLONG DpcCount;
+    ULONGLONG VsyncCount[2];
+    ULONGLONG HpdCount;
+    ULONGLONG TfuBlitCount;
+    ULONG   MaxIsrTimeUs;
+    ULONG   MaxDpcTimeUs;
+    ULONG   SourceRotation[2];
+    ULONG   TfuDiagStage;
+    ULONG   TfuDiagSmsRee;
+    ULONG   TfuDiagHubIdent1;
+    ULONG   TfuDiagMmuCtl;
+    ULONG   TfuDiagIntSts;
+    ULONG   TfuDiagDivPack;
+    ULONG   TfuDiagSampleGot;
+    ULONG   TfuDiagSampleExp;
+    VC7_TARGET_TELEMETRY Targets[2];
+} VC7_ESCAPE_PACKET, *PVC7_ESCAPE_PACKET;
+
+/* Extended WDDM 2.7 / Node 0 telemetry packet (Op == Vc7EscapeQueryWddm2Telemetry) */
+typedef struct _VC7_WDDM2_ESCAPE_PACKET {
+    VC7_ESCAPE_PACKET Base;
+    ULONG             FullWddmActive;
+    ULONG             V3dCore0Ident0;
+    ULONG             V3dCore0Ident1;
+    ULONG             V3dCore0Ident2;
+    ULONG             V3dHubIdent2;
+    ULONG             V3dHubIdent3;
+    ULONG             Node0SubmittedFence;
+    ULONG             Node0CompletedFence;
+    ULONGLONG         Node0TfuJobs;
+    ULONGLONG         Node0CsdJobs;
+    ULONGLONG         Node0ClJobs;
+    ULONGLONG         Node0GdiJobs;
+    ULONGLONG         Node0PagingOps;
+    ULONGLONG         OutomemSpillCount;
+    ULONGLONG         MmuSyncCount;
+    ULONGLONG         MmuFaultCount;
+    ULONG             LastMmuVioAddr;
+    ULONG             Node0TdrResetCount;
+    ULONGLONG         CachedCleanBytes;
+    ULONGLONG         CachedInvalBytes;
+    ULONGLONG         LocalVramBytes;
+    ULONG             PrimaryFlips;
+    ULONG             ActiveProcesses;
+} VC7_WDDM2_ESCAPE_PACKET, *PVC7_WDDM2_ESCAPE_PACKET;
+
+typedef enum _VC7_HDMI_AUDIO_ESCAPE_SUBOP {
+    Vc7AudioEscQueryTelemetry = 0, /* Base.Param0 == 0 */
+    Vc7AudioEscPlayTestTone   = 1, /* Base.Param0 == 1: TargetId, Param1=HoldMs(0->1500), Param2=KeepActive */
+    Vc7AudioEscStopStream     = 2  /* Base.Param0 == 2: TargetId */
+} VC7_HDMI_AUDIO_ESCAPE_SUBOP;
+
+/* Dual-HDMI Audio diagnostic & ELD packet (Op == Vc7EscapeTestHdmiAudio) */
+typedef struct _VC7_HDMI_AUDIO_ESCAPE_PACKET {
+    VC7_ESCAPE_PACKET Base;
+    ULONG             AudioHwVerified;
+    ULONG             HsmClockHz;
+    ULONG             TxMaiChannelMapPor[2];
+    ULONG             MaiCtl[2];
+    ULONG             MaiThr[2];
+    ULONG             MaiFmt[2];
+    ULONG             MaiSmp[2];
+    ULONG             TxMaiConfig[2];
+    ULONG             TxAudioPktConfig[2];
+    ULONG             RamPacketConfig[2];
+    ULONG             RamPacketStatus[2];
+    ULONG             CrpCfg[2];
+    ULONG             Cts0[2];
+    ULONG             Cts1[2];
+    ULONG             ToneFramesTarget;
+    ULONG             ToneFramesPushed;
+    ULONG             ToneFifoTimeouts;
+    ULONG             ToneAcrN;
+    ULONG             ToneAcrCts;
+    ULONG             MidRamPacketStatus;
+    ULONG             MidMaiCtl;
+    ULONG             MidCrpCfg;
+    ULONG             MidCts0;
+    VC7_HDMI_ELD_INFO Eld[2];
+} VC7_HDMI_AUDIO_ESCAPE_PACKET, *PVC7_HDMI_AUDIO_ESCAPE_PACKET;
+
+#endif /* _VC7_ESCAPE_H_ */

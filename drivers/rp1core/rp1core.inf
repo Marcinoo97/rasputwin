@@ -1,0 +1,57 @@
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ManufacturerName%
+CatalogFile = rp1core.cat
+DriverVer   = 12/23/2026,1.0.2.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1core.sys = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%ManufacturerName% = RasPutWin,NTARM64.10.0...16299
+
+[RasPutWin.NTARM64.10.0...16299]
+%Rp1Core.DeviceDesc% = Rp1Core_Device, ACPI\VEN_RP1B&DEV_0000
+%Rp1Core.DeviceDesc% = Rp1Core_Device, ACPI\RP1B0000
+
+[Rp1Core_Device.NT]
+CopyFiles = Drivers_Dir
+
+[Drivers_Dir]
+rp1core.sys
+
+[Rp1Core_Device.NT.Services]
+AddService = rp1core,%SPSVCINST_ASSOCSERVICE%, Rp1Core_Service_Inst
+
+[Rp1Core_Service_Inst]
+DisplayName    = %Rp1Core.SVCDESC%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\rp1core.sys
+
+[Rp1Core_Device.NT.Wdf]
+KmdfService = rp1core, rp1core_wdfsect
+
+[rp1core_wdfsect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+SPSVCINST_ASSOCSERVICE = 0x00000002
+ManufacturerName       = "RasPutWin Project"
+DiskName               = "RasPutWin RP1 Core System Driver Disk"
+Rp1Core.DeviceDesc     = "Raspberry Pi RP1 Southbridge System & Interrupt Controller"
+Rp1Core.SVCDESC        = "Raspberry Pi RP1 Core System Driver"

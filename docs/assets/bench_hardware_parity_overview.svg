@@ -1,0 +1,142 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 1152" width="1040" height="1152" role="img" aria-label="RasPutWin Hardware Utilization Scorecard (% of Raspberry Pi OS)">
+<defs>
+  <linearGradient id="gradA" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+  <linearGradient id="gradB" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#be123c"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>
+  <filter id="cardShadow" x="-2%" y="-2%" width="104%" height="104%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#020617" flood-opacity="0.35"/></filter>
+</defs>
+<rect x="4" y="4" width="1032" height="1144" rx="14" fill="#0f172a" stroke="#334155" stroke-width="1.5" filter="url(#cardShadow)"/>
+<text x="28" y="38" fill="#f8fafc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="19" font-weight="700">RasPutWin Hardware Utilization Scorecard (% of Raspberry Pi OS)</text>
+<text x="28" y="60" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="12.5">Identical Raspberry Pi 5 (8 GB, 2.4 GHz), 512 GB NVMe, RP1 1GbE/USB3, CYW43455 Wi-Fi, Dual 720p60 &amp; Clean Chrome 159 ARM64</text>
+<rect x="28" y="73" width="14" height="14" rx="3" fill="url(#gradA)"/>
+<text x="48" y="84" fill="#e2e8f0" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">RasPutWin (Windows 11 26H2 ARM64 / Pi OS Ratio; + Encrypted OWE Wi-Fi where Pi OS fails)</text>
+<line x1="290.0" y1="102" x2="290.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="290.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">0%</text>
+<line x1="397.0" y1="102" x2="397.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="397.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">40%</text>
+<line x1="504.0" y1="102" x2="504.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="504.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">80%</text>
+<line x1="611.0" y1="102" x2="611.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="611.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">120%</text>
+<line x1="718.0" y1="102" x2="718.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="718.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">160%</text>
+<line x1="825.0" y1="102" x2="825.0" y2="1078" stroke="#1e293b" stroke-width="1"/>
+<text x="825.0" y="1096" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">200%</text>
+<text x="276" y="124" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">3D Geometry Stress (GPUScore)</text>
+<text x="276" y="140" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 WebGL @ 960 MHz V3D</text>
+<rect x="290" y="114" width="488.7" height="22" rx="5" fill="url(#gradA)"/>
+<text x="786.7" y="129" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">182.7%</text>
+<text x="1022" y="132.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">161.3 vs 88.3 fps</text>
+<rect x="16" y="148" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="170" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">WebGL Aquarium (20,000 Fish)</text>
+<text x="276" y="186" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159, 20k draw calls/frame</text>
+<rect x="290" y="160" width="449.4" height="22" rx="5" fill="url(#gradA)"/>
+<text x="747.4" y="175" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">168.0%</text>
+<text x="1022" y="178.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">25.15 vs 14.97 fps</text>
+<text x="276" y="216" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Wi-Fi 2.4 GHz Browser Down (WPA3)</text>
+<text x="276" y="232" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 OpenSpeedTest (WPA3-SAE)</text>
+<rect x="290" y="206" width="323.1" height="22" rx="5" fill="url(#gradA)"/>
+<text x="621.1" y="221" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">120.8%</text>
+<text x="1022" y="224.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">37.1 vs 30.7 Mbps</text>
+<rect x="16" y="240" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="262" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">PCIe Gen 3 NVMe 1T Seq Write</text>
+<text x="276" y="278" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">SEQ1M Q1T1 Direct I/O (8 GT/s)</text>
+<rect x="290" y="252" width="284.1" height="22" rx="5" fill="url(#gradA)"/>
+<text x="582.1" y="267" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">106.2%</text>
+<text x="1022" y="270.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">692.5 vs 652.3 MB/s</text>
+<text x="276" y="308" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2D Hardware Canvas (GPUScore)</text>
+<text x="276" y="324" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 D3D11 vs GaneshGL</text>
+<rect x="290" y="298" width="279.3" height="22" rx="5" fill="url(#gradA)"/>
+<text x="577.3" y="313" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">104.4%</text>
+<text x="1022" y="316.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">359.2 vs 344.2</text>
+<rect x="16" y="332" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="354" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Wi-Fi 2.4 GHz 1S TCP RX (WPA2)</text>
+<text x="276" y="370" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">brcmfmac 1.0.48 iperf3 (Hidden WPA2)</text>
+<rect x="290" y="344" width="273.9" height="22" rx="5" fill="url(#gradA)"/>
+<text x="571.9" y="359" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">102.4%</text>
+<text x="1022" y="362.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">38.7 vs 37.8 Mbps</text>
+<text x="276" y="400" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">3D QPU Raymarch (Volume Shader)</text>
+<text x="276" y="416" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 256x256 @ 960 MHz V3D</text>
+<rect x="290" y="390" width="272.8" height="22" rx="5" fill="url(#gradA)"/>
+<text x="570.8" y="405" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">102.0%</text>
+<text x="1022" y="408.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">4.04 vs 3.96 fps</text>
+<rect x="16" y="424" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="446" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">LPDDR4X-4267 DRAM Latency</text>
+<text x="276" y="462" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">PassMark 11 Random Access (lower=better)</text>
+<rect x="290" y="436" width="269.9" height="22" rx="5" fill="url(#gradA)"/>
+<text x="567.9" y="451" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">100.9%</text>
+<text x="1022" y="454.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">72.0 vs 72.7 ns</text>
+<text x="276" y="492" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">60 Hz Dual-HDMI VSync Scanout</text>
+<text x="276" y="508" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">60s Pacing (0 dropped frames)</text>
+<rect x="290" y="482" width="267.5" height="22" rx="5" fill="url(#gradA)"/>
+<text x="565.5" y="497" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">100.0%</text>
+<text x="1022" y="500.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">60.00 vs 60.00 fps</text>
+<rect x="16" y="516" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="538" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">RP1 USB 3.0 Sequential Read</text>
+<text x="276" y="554" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Blue Port SEQ1M Q8T1 Direct I/O</text>
+<rect x="290" y="528" width="266.2" height="22" rx="5" fill="url(#gradA)"/>
+<text x="564.2" y="543" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">99.5%</text>
+<text x="1022" y="546.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">209.3 vs 210.3 MB/s</text>
+<text x="276" y="584" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Gigabit LAN Download (Browser)</text>
+<text x="276" y="600" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 OpenSpeedTest (986 pk)</text>
+<rect x="290" y="574" width="265.4" height="22" rx="5" fill="url(#gradA)"/>
+<text x="563.4" y="589" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">99.2%</text>
+<text x="1022" y="592.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">968.6 vs 976.8 Mbps</text>
+<rect x="16" y="608" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="630" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Gigabit LAN TCP TX (iperf3)</text>
+<text x="276" y="646" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">rp1eth 1.1.2 HW TSO/LSOv2 + CSO</text>
+<rect x="290" y="620" width="265.1" height="22" rx="5" fill="url(#gradA)"/>
+<text x="563.1" y="635" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">99.1%</text>
+<text x="1022" y="638.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">927.9 vs 936.4 Mbps</text>
+<text x="276" y="676" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Gigabit LAN Upload (Browser)</text>
+<text x="276" y="692" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 OpenSpeedTest (967 pk)</text>
+<rect x="290" y="666" width="264.0" height="22" rx="5" fill="url(#gradA)"/>
+<text x="562.0" y="681" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">98.7%</text>
+<text x="1022" y="684.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">961.9 vs 974.8 Mbps</text>
+<rect x="16" y="700" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="722" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">CPU 4-Core Decompression</text>
+<text x="276" y="738" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">7-Zip 26.06 10-Pass Thermal Soak</text>
+<rect x="290" y="712" width="263.2" height="22" rx="5" fill="url(#gradA)"/>
+<text x="561.2" y="727" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">98.4%</text>
+<text x="1022" y="730.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">18,812 vs 19,117 MIPS</text>
+<text x="276" y="768" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">LPDDR4X-4267 4-Core Bandwidth</text>
+<text x="276" y="784" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">PassMark 11 Threaded Stream</text>
+<rect x="290" y="758" width="262.4" height="22" rx="5" fill="url(#gradA)"/>
+<text x="560.4" y="773" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">98.1%</text>
+<text x="1022" y="776.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">12.22 vs 12.45 GB/s</text>
+<rect x="16" y="792" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="814" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">CPU 1-Core Integer Compute</text>
+<text x="276" y="830" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">7-Zip 1T (99.3% @ equal 4K page)</text>
+<rect x="290" y="804" width="259.2" height="22" rx="5" fill="url(#gradA)"/>
+<text x="557.2" y="819" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">96.9%</text>
+<text x="1022" y="822.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">4,306 vs 4,442 MIPS</text>
+<text x="276" y="860" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">PCIe Gen 2 NVMe QD=512 4K Read</text>
+<text x="276" y="876" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">brcmnvme 1.6 4-Queue Random IOPS</text>
+<rect x="290" y="850" width="256.5" height="22" rx="5" fill="url(#gradA)"/>
+<text x="554.5" y="865" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">95.9%</text>
+<text x="1022" y="868.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">101.9k vs 106.2k IOPS</text>
+<rect x="16" y="884" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="906" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">3D WebGL 2.0 PBR Scene</text>
+<text x="276" y="922" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">GPUScore Web 4.0 @ 960 MHz V3D</text>
+<rect x="290" y="896" width="255.5" height="22" rx="5" fill="url(#gradA)"/>
+<text x="553.5" y="911" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">95.5%</text>
+<text x="1022" y="914.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">23.55 vs 24.65</text>
+<text x="276" y="952" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">PCIe Gen 3 NVMe Seq Read</text>
+<text x="276" y="968" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">SEQ1M Q8T1 @ 8.0 GT/s x1</text>
+<rect x="290" y="942" width="250.1" height="22" rx="5" fill="url(#gradA)"/>
+<text x="548.1" y="957" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">93.5%</text>
+<text x="1022" y="960.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">835.9 vs 893.8 MB/s</text>
+<rect x="16" y="976" width="1008" height="42" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="998" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2D Browser Compositing</text>
+<text x="276" y="1014" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Chrome 159 MotionMark 1.3.1</text>
+<rect x="290" y="988" width="247.7" height="22" rx="5" fill="url(#gradA)"/>
+<text x="545.7" y="1003" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">92.6%</text>
+<text x="1022" y="1006.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">513.9 vs 554.9</text>
+<text x="276" y="1044" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Wi-Fi 5 GHz VHT80 4S TCP RX / TX</text>
+<text x="276" y="1060" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">802.11ac Ch 161 (1 ms vs 4.9 ms ping)</text>
+<rect x="290" y="1034" width="225.5" height="22" rx="5" fill="url(#gradA)"/>
+<text x="523.5" y="1049" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12" font-weight="700">84.3%</text>
+<text x="1022" y="1052.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">182.7 / 216.1 Mbps</text>
+<line x1="557.5" y1="96" x2="557.5" y2="1080" stroke="#fbbf24" stroke-width="1.8" stroke-dasharray="5,4"/>
+<text x="563.5" y="106" fill="#fbbf24" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11" font-weight="700">100% = Pi OS Parity</text>
+<text x="28" y="1134" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">Values &gt; 100% indicate RasPutWin outperformed Official Raspberry Pi OS (64-bit Trixie, Kernel 6.18.65) on identical Pi 5 silicon.</text>
+</svg>

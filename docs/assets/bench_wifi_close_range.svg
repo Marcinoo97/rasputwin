@@ -1,0 +1,94 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 704" width="1040" height="704" role="img" aria-label="Onboard CYW43455 Close-Range Wi-Fi: RasPutWin (brcmfmac 1.0.48) vs. Pi OS (Mbps)">
+<defs>
+  <linearGradient id="gradA" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#0284c7"/><stop offset="100%" stop-color="#38bdf8"/></linearGradient>
+  <linearGradient id="gradB" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#be123c"/><stop offset="100%" stop-color="#fb7185"/></linearGradient>
+  <filter id="cardShadow" x="-2%" y="-2%" width="104%" height="104%"><feDropShadow dx="0" dy="2" stdDeviation="4" flood-color="#020617" flood-opacity="0.35"/></filter>
+</defs>
+<rect x="4" y="4" width="1032" height="696" rx="14" fill="#0f172a" stroke="#334155" stroke-width="1.5" filter="url(#cardShadow)"/>
+<text x="28" y="38" fill="#f8fafc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="19" font-weight="700">CYW43455 Close-Range Dual-Band Wi-Fi: RasPutWin (brcmfmac 1.0.48) vs. Pi OS</text>
+<text x="28" y="60" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,Helvetica,Arial,sans-serif" font-size="12.5">Wireless-only ~10-15 ft from TP-Link Omada EAP773 Wi-Fi 7 AP (5 GHz Ch 161 VHT80 &amp; 2.4 GHz Ch 11 HT20, 3-run medians)</text>
+<rect x="28" y="73" width="14" height="14" rx="3" fill="url(#gradA)"/>
+<text x="48" y="84" fill="#e2e8f0" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">RasPutWin (Windows 11 26H2, brcmfmac 1.0.48 WifiCx 1.1)</text>
+<rect x="445" y="73" width="14" height="14" rx="3" fill="url(#gradB)"/>
+<text x="465" y="84" fill="#e2e8f0" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">Official Raspberry Pi OS (Linux 6.18.65, brcmfmac cfg80211)</text>
+<line x1="290.0" y1="102" x2="290.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="290.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">0 Mbps</text>
+<line x1="397.0" y1="102" x2="397.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="397.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">60 Mbps</text>
+<line x1="504.0" y1="102" x2="504.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="504.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">120 Mbps</text>
+<line x1="611.0" y1="102" x2="611.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="611.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">180 Mbps</text>
+<line x1="718.0" y1="102" x2="718.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="718.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">240 Mbps</text>
+<line x1="825.0" y1="102" x2="825.0" y2="630" stroke="#1e293b" stroke-width="1"/>
+<text x="825.0" y="648" text-anchor="middle" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">300 Mbps</text>
+<text x="276" y="124" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">5 GHz VHT80 4S TCP TX (WPA3)</text>
+<text x="276" y="140" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Ch 161 WPA3-SAE (-39 vs -41 dBm)</text>
+<rect x="290" y="110" width="385.4" height="17" rx="4" fill="url(#gradA)"/>
+<text x="682.4" y="122.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">216.1 Mbps</text>
+<rect x="290" y="131" width="464.7" height="17" rx="4" fill="url(#gradB)"/>
+<text x="761.7" y="143.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">260.6 Mbps</text>
+<text x="1022" y="138.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">83.0%</text>
+<rect x="16" y="160" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="182" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">5 GHz VHT80 Browser Up (WPA3)</text>
+<text x="276" y="198" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Clean Chrome 159 OpenSpeedTest</text>
+<rect x="290" y="168" width="381.5" height="17" rx="4" fill="url(#gradA)"/>
+<text x="678.5" y="180.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">213.9 Mbps</text>
+<rect x="290" y="189" width="478.3" height="17" rx="4" fill="url(#gradB)"/>
+<text x="775.3" y="201.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">268.2 Mbps</text>
+<text x="1022" y="196.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">79.8%</text>
+<text x="276" y="240" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">5 GHz VHT80 1S TCP TX (WPA3)</text>
+<text x="276" y="256" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">20s x 3 iperf3 (0 retransmits)</text>
+<rect x="290" y="226" width="348.1" height="17" rx="4" fill="url(#gradA)"/>
+<text x="645.1" y="238.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">195.2 Mbps</text>
+<rect x="290" y="247" width="420.0" height="17" rx="4" fill="url(#gradB)"/>
+<text x="717.0" y="259.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">235.5 Mbps</text>
+<text x="1022" y="254.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">82.9%</text>
+<rect x="16" y="276" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="298" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">5 GHz VHT80 4S TCP RX (WPA3)</text>
+<text x="276" y="314" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">0 RxDrops (bus:rxglom=0 vs glom)</text>
+<rect x="290" y="284" width="325.8" height="17" rx="4" fill="url(#gradA)"/>
+<text x="622.8" y="296.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">182.7 Mbps</text>
+<rect x="290" y="305" width="386.4" height="17" rx="4" fill="url(#gradB)"/>
+<text x="683.4" y="317.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">216.7 Mbps</text>
+<text x="1022" y="312.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">84.3%</text>
+<text x="276" y="356" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2.4 GHz 4S TCP TX (Hidden WPA2)</text>
+<text x="276" y="372" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Hidden SSID Ch 11 (-36 vs -38 dBm)</text>
+<rect x="290" y="342" width="76.7" height="17" rx="4" fill="url(#gradA)"/>
+<text x="373.7" y="354.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">43.0 Mbps</text>
+<rect x="290" y="363" width="81.3" height="17" rx="4" fill="url(#gradB)"/>
+<text x="378.3" y="375.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">45.6 Mbps</text>
+<text x="1022" y="370.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">94.3%</text>
+<rect x="16" y="392" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="414" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2.4 GHz 1S TCP RX (Hidden WPA2)</text>
+<text x="276" y="430" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">6 ms Win11 vs 45.2 ms Pi OS ping</text>
+<rect x="290" y="400" width="69.0" height="17" rx="4" fill="url(#gradA)"/>
+<text x="366.0" y="412.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">38.7 Mbps</text>
+<rect x="290" y="421" width="67.4" height="17" rx="4" fill="url(#gradB)"/>
+<text x="364.4" y="433.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">37.8 Mbps</text>
+<text x="1022" y="428.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">102.4%</text>
+<text x="276" y="472" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2.4 GHz Browser Down (WPA3-SAE)</text>
+<text x="276" y="488" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Clean Chrome 159 OpenSpeedTest</text>
+<rect x="290" y="458" width="66.2" height="17" rx="4" fill="url(#gradA)"/>
+<text x="363.2" y="470.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">37.1 Mbps</text>
+<rect x="290" y="479" width="54.7" height="17" rx="4" fill="url(#gradB)"/>
+<text x="351.7" y="491.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">30.7 Mbps</text>
+<text x="1022" y="486.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">120.8%</text>
+<rect x="16" y="508" width="1008" height="54" rx="6" fill="#1e293b" fill-opacity="0.32"/>
+<text x="276" y="530" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">2.4 GHz Browser Up (WPA3-SAE)</text>
+<text x="276" y="546" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">Clean Chrome 159 OpenSpeedTest</text>
+<rect x="290" y="516" width="63.5" height="17" rx="4" fill="url(#gradA)"/>
+<text x="360.5" y="528.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">35.6 Mbps</text>
+<rect x="290" y="537" width="59.0" height="17" rx="4" fill="url(#gradB)"/>
+<text x="356.0" y="549.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">33.1 Mbps</text>
+<text x="1022" y="544.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">107.6%</text>
+<text x="276" y="588" text-anchor="end" fill="#f1f5f9" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="12.5" font-weight="600">5 GHz Encrypted OWE (Guest VAP)</text>
+<text x="276" y="604" text-anchor="end" fill="#94a3b8" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="10.8">CCMP-128 + BIP (~35M AP guest cap)</text>
+<rect x="290" y="574" width="63.3" height="17" rx="4" fill="url(#gradA)"/>
+<text x="360.3" y="586.5" fill="#7dd3fc" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="700">35.5 Mbps (OWE)</text>
+<rect x="290" y="595" width="2.2" height="17" rx="4" fill="url(#gradB)"/>
+<text x="299.2" y="607.5" fill="#fda4af" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11.5" font-weight="600">0 Mbps (OWE Failed)</text>
+<text x="1022" y="602.0" text-anchor="end" fill="#cbd5e1" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="11" font-weight="600">Win11 Only</text>
+<text x="28" y="686" fill="#64748b" font-family="system-ui,-apple-system,'Segoe UI',Roboto,sans-serif" font-size="11">brcmfmac 1.0.48 delivers 1 ms 5 GHz &amp; 6 ms 2.4 GHz ping (vs 4.9 ms &amp; 45.2 ms on Pi OS), 91-121% 2.4 GHz parity, and full 2.4/5 GHz OWE encryption.</text>
+</svg>

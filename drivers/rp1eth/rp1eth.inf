@@ -1,0 +1,218 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Raspberry Pi RP1 Cadence GEM Gigabit Ethernet Driver (rp1eth.inf)
+; Native Windows 11 ARM64 NetAdapterCx 2.1 NIC Driver for Raspberry Pi 5 Onboard RJ45
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = Net
+ClassGUID   = {4d36e972-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = rp1eth.cat
+DriverVer   = 12/26/2026,1.1.2.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+rp1eth.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Rp1Eth.DeviceDesc% = Rp1Eth_Device, ACPI\VEN_RP1B&DEV_0002
+%Rp1Eth.DeviceDesc% = Rp1Eth_Device, ACPI\RP1B0002
+
+[Rp1Eth_Device.NT]
+Characteristics     = 0x84 ; NCF_PHYSICAL | NCF_HAS_UI
+BusType             = 15   ; PNPBus
+*IfType             = 6    ; IF_TYPE_ETHERNET_CSMACD
+*MediaType          = 0    ; NdisMedium802_3
+*PhysicalMediaType  = 14   ; NdisPhysicalMedium802_3
+*IfConnectorPresent = 1
+*ConnectionType     = 1    ; NET_IF_CONNECTION_DEDICATED
+*DirectionType      = 0    ; NET_IF_DIRECTION_SENDRECEIVE
+*AccessType         = 2    ; NET_IF_ACCESS_BROADCAST
+*HardwareLoopback   = 0
+AddReg              = Rp1Eth_AddReg
+CopyFiles           = Rp1Eth_CopyFiles
+
+[Rp1Eth_CopyFiles]
+rp1eth.sys
+
+[Rp1Eth_AddReg]
+HKR, Ndi,            Service,    0, "rp1eth"
+HKR, Ndi\Interfaces, UpperRange, 0, "ndis5"
+HKR, Ndi\Interfaces, LowerRange, 0, "ethernet"
+
+; MAC Address Override
+HKR, Ndi\params\NetworkAddress, ParamDesc, 0, %NetworkAddressDesc%
+HKR, Ndi\params\NetworkAddress, Type,      0, "edit"
+HKR, Ndi\params\NetworkAddress, LimitText, 0, "12"
+HKR, Ndi\params\NetworkAddress, UpperCase, 0, "1"
+HKR, Ndi\params\NetworkAddress, Optional,  0, "1"
+
+; Speed & Duplex
+HKR, Ndi\params\*SpeedDuplex,       ParamDesc, 0, %SpeedDuplexDesc%
+HKR, Ndi\params\*SpeedDuplex,       Default,   0, "0"
+HKR, Ndi\params\*SpeedDuplex,       Type,      0, "enum"
+HKR, Ndi\params\*SpeedDuplex\enum,  "0",       0, %SpeedAutoDesc%
+HKR, Ndi\params\*SpeedDuplex\enum,  "1",       0, %Speed10HalfDesc%
+HKR, Ndi\params\*SpeedDuplex\enum,  "2",       0, %Speed10FullDesc%
+HKR, Ndi\params\*SpeedDuplex\enum,  "3",       0, %Speed100HalfDesc%
+HKR, Ndi\params\*SpeedDuplex\enum,  "4",       0, %Speed100FullDesc%
+HKR, Ndi\params\*SpeedDuplex\enum,  "6",       0, %Speed1000FullDesc%
+
+; IEEE 802.3x Flow Control
+HKR, Ndi\params\*FlowControl,       ParamDesc, 0, %FlowControlDesc%
+HKR, Ndi\params\*FlowControl,       Default,   0, "3"
+HKR, Ndi\params\*FlowControl,       Type,      0, "enum"
+HKR, Ndi\params\*FlowControl\enum,  "0",       0, %DisabledDesc%
+HKR, Ndi\params\*FlowControl\enum,  "1",       0, %FlowTxDesc%
+HKR, Ndi\params\*FlowControl\enum,  "2",       0, %FlowRxDesc%
+HKR, Ndi\params\*FlowControl\enum,  "3",       0, %FlowRxTxDesc%
+
+; Jumbo Packet
+HKR, Ndi\params\*JumboPacket,       ParamDesc, 0, %JumboPacketDesc%
+HKR, Ndi\params\*JumboPacket,       Default,   0, "1514"
+HKR, Ndi\params\*JumboPacket,       Type,      0, "enum"
+HKR, Ndi\params\*JumboPacket\enum,  "1514",    0, %JumboDisabledDesc%
+HKR, Ndi\params\*JumboPacket\enum,  "4088",    0, %Jumbo4088Desc%
+HKR, Ndi\params\*JumboPacket\enum,  "9014",    0, %Jumbo9014Desc%
+
+; Interrupt Moderation
+HKR, Ndi\params\*InterruptModeration,       ParamDesc, 0, %IntModDesc%
+HKR, Ndi\params\*InterruptModeration,       Default,   0, "1"
+HKR, Ndi\params\*InterruptModeration,       Type,      0, "enum"
+HKR, Ndi\params\*InterruptModeration\enum,  "0",       0, %DisabledDesc%
+HKR, Ndi\params\*InterruptModeration\enum,  "1",       0, %EnabledDesc%
+
+; Receive / Transmit Descriptor Ring Buffers
+HKR, Ndi\params\*ReceiveBuffers,            ParamDesc, 0, %RxBuffersDesc%
+HKR, Ndi\params\*ReceiveBuffers,            Default,   0, "1024"
+HKR, Ndi\params\*ReceiveBuffers,            Type,      0, "enum"
+HKR, Ndi\params\*ReceiveBuffers\enum,       "256",     0, "256"
+HKR, Ndi\params\*ReceiveBuffers\enum,       "512",     0, "512"
+HKR, Ndi\params\*ReceiveBuffers\enum,       "1024",    0, "1024"
+
+HKR, Ndi\params\*TransmitBuffers,           ParamDesc, 0, %TxBuffersDesc%
+HKR, Ndi\params\*TransmitBuffers,           Default,   0, "1024"
+HKR, Ndi\params\*TransmitBuffers,           Type,      0, "enum"
+HKR, Ndi\params\*TransmitBuffers\enum,      "256",     0, "256"
+HKR, Ndi\params\*TransmitBuffers\enum,      "512",     0, "512"
+HKR, Ndi\params\*TransmitBuffers\enum,      "1024",    0, "1024"
+
+; Large Send Offload v2 (Hardware Cadence GEM TSO)
+HKR, Ndi\params\*LsoV2IPv4,                 ParamDesc, 0, %LsoV2IPv4Desc%
+HKR, Ndi\params\*LsoV2IPv4,                 Default,   0, "1"
+HKR, Ndi\params\*LsoV2IPv4,                 Type,      0, "enum"
+HKR, Ndi\params\*LsoV2IPv4\enum,            "0",       0, %DisabledDesc%
+HKR, Ndi\params\*LsoV2IPv4\enum,            "1",       0, %EnabledDesc%
+
+HKR, Ndi\params\*LsoV2IPv6,                 ParamDesc, 0, %LsoV2IPv6Desc%
+HKR, Ndi\params\*LsoV2IPv6,                 Default,   0, "1"
+HKR, Ndi\params\*LsoV2IPv6,                 Type,      0, "enum"
+HKR, Ndi\params\*LsoV2IPv6\enum,            "0",       0, %DisabledDesc%
+HKR, Ndi\params\*LsoV2IPv6\enum,            "1",       0, %EnabledDesc%
+
+; Hardware Checksum Offloads
+HKR, Ndi\params\*IPChecksumOffloadIPv4,       ParamDesc, 0, %IpCsumV4Desc%
+HKR, Ndi\params\*IPChecksumOffloadIPv4,       Default,   0, "3"
+HKR, Ndi\params\*IPChecksumOffloadIPv4,       Type,      0, "enum"
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,  "0",       0, %DisabledDesc%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,  "1",       0, %TxEnabledDesc%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,  "2",       0, %RxEnabledDesc%
+HKR, Ndi\params\*IPChecksumOffloadIPv4\enum,  "3",       0, %RxTxEnabledDesc%
+
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,      ParamDesc, 0, %TcpCsumV4Desc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,      Default,   0, "3"
+HKR, Ndi\params\*TCPChecksumOffloadIPv4,      Type,      0, "enum"
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum, "0",       0, %DisabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum, "1",       0, %TxEnabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum, "2",       0, %RxEnabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv4\enum, "3",       0, %RxTxEnabledDesc%
+
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,      ParamDesc, 0, %TcpCsumV6Desc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,      Default,   0, "3"
+HKR, Ndi\params\*TCPChecksumOffloadIPv6,      Type,      0, "enum"
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum, "0",       0, %DisabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum, "1",       0, %TxEnabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum, "2",       0, %RxEnabledDesc%
+HKR, Ndi\params\*TCPChecksumOffloadIPv6\enum, "3",       0, %RxTxEnabledDesc%
+
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,      ParamDesc, 0, %UdpCsumV4Desc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,      Default,   0, "3"
+HKR, Ndi\params\*UDPChecksumOffloadIPv4,      Type,      0, "enum"
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum, "0",       0, %DisabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum, "1",       0, %TxEnabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum, "2",       0, %RxEnabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv4\enum, "3",       0, %RxTxEnabledDesc%
+
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,      ParamDesc, 0, %UdpCsumV6Desc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,      Default,   0, "3"
+HKR, Ndi\params\*UDPChecksumOffloadIPv6,      Type,      0, "enum"
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum, "0",       0, %DisabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum, "1",       0, %TxEnabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum, "2",       0, %RxEnabledDesc%
+HKR, Ndi\params\*UDPChecksumOffloadIPv6\enum, "3",       0, %RxTxEnabledDesc%
+
+[Rp1Eth_Device.NT.Services]
+AddService = rp1eth, 0x00000002, Rp1Eth_Service_Inst
+
+[Rp1Eth_Service_Inst]
+DisplayName    = %Rp1Eth.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\rp1eth.sys
+
+[Rp1Eth_Device.NT.Wdf]
+KmdfService = rp1eth, Rp1Eth_WdfSect
+
+[Rp1Eth_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName       = "RasPutWin Project"
+MfgName            = "Raspberry Pi Ltd / RasPutWin"
+DiskName           = "RasPutWin RP1 Gigabit Ethernet Installation Media"
+Rp1Eth.DeviceDesc  = "Raspberry Pi RP1 Gigabit Ethernet Adapter"
+Rp1Eth.SvcDesc     = "Raspberry Pi RP1 Cadence GEM Gigabit Ethernet Driver"
+NetworkAddressDesc = "Network Address (MAC Override)"
+SpeedDuplexDesc    = "Speed & Duplex"
+SpeedAutoDesc      = "Auto Negotiation"
+Speed10HalfDesc    = "10 Mbps Half Duplex"
+Speed10FullDesc    = "10 Mbps Full Duplex"
+Speed100HalfDesc   = "100 Mbps Half Duplex"
+Speed100FullDesc   = "100 Mbps Full Duplex"
+Speed1000FullDesc  = "1.0 Gbps Full Duplex"
+FlowControlDesc    = "Flow Control"
+FlowTxDesc         = "Tx Enabled"
+FlowRxDesc         = "Rx Enabled"
+FlowRxTxDesc       = "Rx & Tx Enabled"
+JumboPacketDesc    = "Jumbo Packet"
+JumboDisabledDesc  = "Disabled (1514 Bytes)"
+Jumbo4088Desc      = "4088 Bytes"
+Jumbo9014Desc      = "9014 Bytes"
+IntModDesc         = "Interrupt Moderation"
+RxBuffersDesc      = "Receive Buffers"
+TxBuffersDesc      = "Transmit Buffers"
+LsoV2IPv4Desc      = "Large Send Offload v2 (IPv4)"
+LsoV2IPv6Desc      = "Large Send Offload v2 (IPv6)"
+IpCsumV4Desc       = "IPv4 Checksum Offload"
+TcpCsumV4Desc      = "TCP Checksum Offload (IPv4)"
+TcpCsumV6Desc      = "TCP Checksum Offload (IPv6)"
+UdpCsumV4Desc      = "UDP Checksum Offload (IPv4)"
+UdpCsumV6Desc      = "UDP Checksum Offload (IPv6)"
+DisabledDesc       = "Disabled"
+EnabledDesc        = "Enabled"
+TxEnabledDesc      = "Tx Enabled"
+RxEnabledDesc      = "Rx Enabled"
+RxTxEnabledDesc    = "Rx & Tx Enabled"

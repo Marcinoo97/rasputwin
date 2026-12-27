@@ -1,0 +1,36 @@
+#include <winver.h>
+#include "resource.h"
+
+IDI_APP_ICON ICON "rasputwin_config.ico"
+
+1 24 "rasputwin_config.manifest"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    IDM_APP_VERSION_MAJOR,IDM_APP_VERSION_MINOR,IDM_APP_VERSION_PATCH,IDM_APP_VERSION_BUILD
+ PRODUCTVERSION IDM_APP_VERSION_MAJOR,IDM_APP_VERSION_MINOR,IDM_APP_VERSION_PATCH,IDM_APP_VERSION_BUILD
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       VFT_APP
+ FILESUBTYPE    0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "Comments",         "Native Windows 11 ARM64 hardware and firmware configuration utility for Raspberry Pi 5"
+            VALUE "CompanyName",      "RasPutWin Project"
+            VALUE "FileDescription",  "RasPutWin Raspberry Pi 5 Hardware Configuration"
+            VALUE "FileVersion",      IDM_APP_VERSION_STR
+            VALUE "InternalName",     "rasputwin_config.exe"
+            VALUE "LegalCopyright",   "Copyright (c) 2026 RasPutWin Project"
+            VALUE "OriginalFilename", "rasputwin_config.exe"
+            VALUE "ProductName",      "RasPutWin Config"
+            VALUE "ProductVersion",   IDM_APP_VERSION_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

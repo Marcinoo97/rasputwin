@@ -1,0 +1,59 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - Broadcom BCM2712 Power Management & Watchdog Driver (bcm2712pm.inf)
+; Copyright (c) 2026, RasPutWin Project.
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = bcm2712pm.cat
+DriverVer   = 12/23/2026,1.0.1.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcm2712pm.sys = 1,,
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%Bcm2712Pm.DeviceDesc% = Bcm2712Pm_Install, ACPI\VEN_BRCM&DEV_2719
+%Bcm2712Pm.DeviceDesc% = Bcm2712Pm_Install, ACPI\BRCM2719
+
+[Bcm2712Pm_Install.NTARM64]
+CopyFiles = Bcm2712Pm_CopyFiles
+
+[Bcm2712Pm_CopyFiles]
+bcm2712pm.sys
+
+[Bcm2712Pm_Install.NTARM64.Services]
+AddService = bcm2712pm, 0x00000002, Bcm2712Pm_Service_Inst
+
+[Bcm2712Pm_Service_Inst]
+DisplayName    = %Bcm2712Pm.SvcDesc%
+ServiceType    = 1
+StartType      = 3
+ErrorControl   = 1
+ServiceBinary  = %13%\bcm2712pm.sys
+
+[Bcm2712Pm_Install.NTARM64.Wdf]
+KmdfService = bcm2712pm, Bcm2712Pm_WdfSect
+
+[Bcm2712Pm_WdfSect]
+KmdfLibraryVersion = 1.33
+
+[Strings]
+ProviderName         = "RasPutWin Project"
+MfgName              = "Broadcom / RasPutWin"
+DiskName             = "RasPutWin BCM2712 Power Management & Watchdog Media"
+Bcm2712Pm.DeviceDesc = "Broadcom BCM2712 Power Management & Hardware Watchdog"
+Bcm2712Pm.SvcDesc    = "Broadcom BCM2712 Power Management & Watchdog Driver"

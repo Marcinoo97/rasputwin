@@ -1,0 +1,267 @@
+param(
+    [string]$RepoRoot = "",
+    [string]$DepsRoot = ""
+)
+$ErrorActionPreference = "Stop"
+
+if (-not $RepoRoot) {
+    $RepoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
+}
+if (-not $DepsRoot) {
+    if ($env:RASPUTWIN_DEPS) { $DepsRoot = $env:RASPUTWIN_DEPS }
+    elseif (Test-Path "C:\RasPutWin_deps") { $DepsRoot = "C:\RasPutWin_deps" }
+    else { $DepsRoot = Join-Path (Split-Path $RepoRoot -Parent) "RasPutWin_deps" }
+}
+
+$msvcRoot = (Get-ChildItem "C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Tools\MSVC\*" |
+    Sort-Object Name -Descending | Select-Object -First 1).FullName
+$clExe    = "$msvcRoot\bin\Hostx64\arm64\cl.exe"
+$linkExe  = "$msvcRoot\bin\Hostx64\arm64\link.exe"
+$dumpbin  = "$msvcRoot\bin\Hostx64\arm64\dumpbin.exe"
+$kitInc   = "C:\Program Files (x86)\Windows Kits\10\Include\10.0.26100.0"
+$kitLib   = "C:\Program Files (x86)\Windows Kits\10\Lib\10.0.26100.0"
+$fxcExe   = "C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
+
+$outDir   = Join-Path $RepoRoot "tools\windows\out\arm64"
+$vc7Lib   = Join-Path $RepoRoot "umd\vc7v3d\out\arm64\vc7v3d.lib"
+New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+# =============================================================================
+# 1. Compile embedded HLSL smoke shaders via WDK fxc.exe
+# =============================================================================
+Write-Host "=== [1/3] Compiling M2.3 D3D11 smoke shaders via fxc.exe ===" -ForegroundColor Cyan
+
+$gfxHlsl = @"
+struct VSIn {
+    float2 pos : POSITION;
+    float4 col : COLOR0;
+};
+struct VSOut {
+    float4 pos : SV_Position;
+    float4 col : COLOR0;
+};
+VSOut VSMain(VSIn i) {
+    VSOut o;
+    o.pos = float4(i.pos.x, i.pos.y, 0.5, 1.0);
+    o.col = i.col;
+    return o;
+}
+float4 PSMain(VSOut i) : SV_Target {
+    return i.col;
+}
+"@
+
+$csHlsl = @"
+RWByteAddressBuffer gOut : register(u0);
+[numthreads(8, 1, 1)]
+void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
+    uint idx = gid.x * 8u + gtid.x;
+    gOut.Store(idx * 4u, idx ^ 0xA5A55A5Au);
+}
+[numthreads(8, 2, 1)]
+void CSDispatchTid(uint3 tid : SV_DispatchThreadID) {
+    uint idx = tid.y * 32u + tid.x;
+    gOut.Store(idx * 4u, (tid.x << 16u) | (tid.y << 8u) | (idx ^ 0x5Au));
+}
+"@
+
+$fullHlsl = @"
+cbuffer TintCB : register(b0) {
+    float4 gTint;
+};
+struct VSColIn {
+    float3 pos : POSITION;
+    float4 col : COLOR0;
+};
+struct VSColOut {
+    float4 pos : SV_Position;
+    float4 col : COLOR0;
+};
+VSColOut VSFullColor(VSColIn i) {
+    VSColOut o;
+    o.pos = float4(i.pos, 1.0);
+    o.col = i.col;
+    return o;
+}
+float4 PSFullColor(VSColOut i) : SV_Target {
+    return i.col * gTint;
+}
+
+struct VSTexIn {
+    float3 pos : POSITION;
+    float2 uv  : TEXCOORD0;
+};
+struct VSTexOut {
+    float4 pos : SV_Position;
+    float2 uv  : TEXCOORD0;
+};
+Texture2D gTex2D : register(t0);
+SamplerState gSamp : register(s0);
+VSTexOut VSFullTex(VSTexIn i) {
+    VSTexOut o;
+    o.pos = float4(i.pos, 1.0);
+    o.uv  = i.uv;
+    return o;
+}
+float4 PSFullTex(VSTexOut i) : SV_Target {
+    return gTex2D.Sample(gSamp, i.uv);
+}
+
+struct VSCubeIn {
+    float3 pos : POSITION;
+    float3 dir : TEXCOORD0;
+};
+struct VSCubeOut {
+    float4 pos : SV_Position;
+    float3 dir : TEXCOORD0;
+};
+TextureCube gTexCube : register(t0);
+VSCubeOut VSFullCube(VSCubeIn i) {
+    VSCubeOut o;
+    o.pos = float4(i.pos, 1.0);
+    o.dir = i.dir;
+    return o;
+}
+float4 PSFullCube(VSCubeOut i) : SV_Target {
+    return gTexCube.Sample(gSamp, i.dir);
+}
+
+Texture2DMS<float4, 4> gTexMs : register(t0);
+float4 PSMsaaLoad(VSTexOut i) : SV_Target {
+    int2 xy = int2(i.pos.xy);
+    float4 c = gTexMs.Load(xy, 0) + gTexMs.Load(xy, 1) + gTexMs.Load(xy, 2) + gTexMs.Load(xy, 3);
+    return c * 0.25;
+}
+
+struct Mrt8Out {
+    float4 t0 : SV_Target0;
+    float4 t1 : SV_Target1;
+    float4 t2 : SV_Target2;
+    float4 t3 : SV_Target3;
+    float4 t4 : SV_Target4;
+    float4 t5 : SV_Target5;
+    float4 t6 : SV_Target6;
+    float4 t7 : SV_Target7;
+};
+Mrt8Out PSMrt8(VSTexOut i) {
+    Mrt8Out o;
+    o.t0 = float4(1.0, 0.0, 0.0, 1.0);
+    o.t1 = float4(0.0, 1.0, 0.0, 1.0);
+    o.t2 = float4(0.0, 0.0, 1.0, 1.0);
+    o.t3 = float4(1.0, 1.0, 0.0, 1.0);
+    o.t4 = float4(1.0, 0.0, 1.0, 1.0);
+    o.t5 = float4(0.0, 1.0, 1.0, 1.0);
+    o.t6 = float4(0.5, 0.25, 0.75, 1.0);
+    o.t7 = float4(0.25, 0.75, 0.5, 1.0);
+    return o;
+}
+
+Texture3D gTex3D : register(t0);
+float4 PSTex3D(VSTexOut i) : SV_Target {
+    return gTex3D.SampleLevel(gSamp, float3(i.uv, gTint.x), gTint.y);
+}
+"@
+
+$gfxPath  = Join-Path $outDir "d3d11_smoke_gfx.hlsl"
+$csPath   = Join-Path $outDir "d3d11_smoke_cs.hlsl"
+$fullPath = Join-Path $outDir "d3d11_full_shaders.hlsl"
+[System.IO.File]::WriteAllText($gfxPath,  $gfxHlsl,  [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($csPath,   $csHlsl,   [System.Text.UTF8Encoding]::new($false))
+[System.IO.File]::WriteAllText($fullPath, $fullHlsl, [System.Text.UTF8Encoding]::new($false))
+
+function Compile-FxcToCArray([string]$HlslPath, [string]$Profile, [string]$Entry, [string]$ArrayName) {
+    $binPath = Join-Path $outDir "$ArrayName.dxbc"
+    & $fxcExe /nologo /T $Profile /E $Entry /O3 /Fo $binPath $HlslPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "fxc failed for $ArrayName ($LASTEXITCODE)" }
+    $bytes = [System.IO.File]::ReadAllBytes($binPath)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine("static const unsigned char $ArrayName[$($bytes.Length)] = {")
+    for ($i = 0; $i -lt $bytes.Length; $i += 16) {
+        $end = [Math]::Min($i + 16, $bytes.Length)
+        $chunk = for ($j = $i; $j -lt $end; $j++) { "0x{0:X2}" -f $bytes[$j] }
+        [void]$sb.AppendLine("    " + ($chunk -join ", ") + ",")
+    }
+    [void]$sb.AppendLine("};")
+    return $sb.ToString()
+}
+
+$genH = New-Object System.Text.StringBuilder
+[void]$genH.AppendLine("/* Auto-generated by build_vc7_d3d11_test.ps1 via WDK fxc.exe */")
+[void]$genH.AppendLine("#pragma once")
+[void]$genH.AppendLine((Compile-FxcToCArray $gfxPath  "vs_4_0"           "VSMain"      "g_VsSmokeDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $gfxPath  "ps_4_0"           "PSMain"      "g_PsSmokeDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $csPath   "cs_4_0"           "CSMain"        "g_CsSmokeDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $csPath   "cs_4_0"           "CSDispatchTid" "g_CsDispatchTidDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0_level_9_3" "VSFullColor" "g_VsFullColorDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0_level_9_3" "PSFullColor" "g_PsFullColorDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0_level_9_3" "VSFullTex"   "g_VsFullTexDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0_level_9_3" "PSFullTex"   "g_PsFullTexDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0_level_9_3" "VSFullCube"  "g_VsFullCubeDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0_level_9_3" "PSFullCube"  "g_PsFullCubeDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSMsaaLoad"  "g_PsMsaaLoadDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSMrt8"      "g_PsMrt8Dxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSTex3D"     "g_PsTex3dDxbc"))
+[System.IO.File]::WriteAllText((Join-Path $outDir "vc7_d3d11_test_shaders_gen.h"), $genH.ToString(), [System.Text.UTF8Encoding]::new($false))
+
+# =============================================================================
+# 2. Compile vc7_d3d11_test.c + vc7umd_cache.cpp (unit harness) ARM64 /MT
+# =============================================================================
+Write-Host "=== [2/3] Compiling vc7_d3d11_test.c & vc7umd_cache unit obj (ARM64 /MT /W4 /WX) ===" -ForegroundColor Cyan
+
+& $clExe /nologo /c /O2 /MT /W4 /WX /wd4201 /wd4214 /utf-8 `
+  /D_ARM64_ /DARM64 /D_WIN64 /D_UNICODE /DUNICODE `
+  /external:anglebrackets /external:W0 `
+  "/I$(Join-Path $RepoRoot 'drivers\vc7km')" "/I$(Join-Path $RepoRoot 'umd\vc7v3d')" "/I$(Join-Path $RepoRoot 'umd\vc7umd11')" "/I$outDir" `
+  "/external:I$msvcRoot\include" "/external:I$kitInc\um" "/external:I$kitInc\shared" "/external:I$kitInc\ucrt" `
+  "/Fo$outDir\vc7_d3d11_test.obj" `
+  (Join-Path $RepoRoot "tools\windows\vc7_d3d11_test.c")
+if ($LASTEXITCODE -ne 0) { throw "cl failed on vc7_d3d11_test.c ($LASTEXITCODE)" }
+
+& $clExe /nologo /c /O2 /MT /W4 /WX /wd4201 /wd4214 /utf-8 `
+  /D_ARM64_ /DARM64 /D_WIN64 /D_UNICODE /DUNICODE `
+  /external:anglebrackets /external:W0 `
+  "/I$outDir" `
+  "/external:I$msvcRoot\include" "/external:I$kitInc\um" "/external:I$kitInc\shared" "/external:I$kitInc\ucrt" `
+  "/Fo$outDir\vc7_d3d11_full.obj" `
+  (Join-Path $RepoRoot "tools\windows\vc7_d3d11_full.c")
+if ($LASTEXITCODE -ne 0) { throw "cl failed on vc7_d3d11_full.c ($LASTEXITCODE)" }
+
+& $clExe /nologo /c /O2 /MT /W4 /WX /wd4201 /wd4214 /EHs-c- /GR- /Zc:sizedDealloc- /utf-8 `
+  /D_ARM64_ /DARM64 /D_WIN64 /D_UNICODE /DUNICODE `
+  /external:anglebrackets /external:W0 `
+  "/I$(Join-Path $RepoRoot 'drivers\vc7km')" "/I$(Join-Path $RepoRoot 'umd\vc7v3d')" "/I$(Join-Path $RepoRoot 'umd\vc7umd11')" `
+  "/external:I$msvcRoot\include" "/external:I$kitInc\um" "/external:I$kitInc\shared" "/external:I$kitInc\ucrt" `
+  "/Fo$outDir\vc7umd_cache_unit.obj" `
+  (Join-Path $RepoRoot "umd\vc7umd11\vc7umd_cache.cpp")
+if ($LASTEXITCODE -ne 0) { throw "cl failed on vc7umd_cache.cpp ($LASTEXITCODE)" }
+
+# =============================================================================
+# 3. Link vc7_d3d11_test.exe (ARM64 static /MT) & Verify Dependencies
+# =============================================================================
+Write-Host "=== [3/3] Linking vc7_d3d11_test.exe (ARM64 static /MT) ===" -ForegroundColor Cyan
+$exePath = Join-Path $outDir "vc7_d3d11_test.exe"
+
+& $linkExe /nologo /MACHINE:ARM64 /SUBSYSTEM:CONSOLE `
+  /NODEFAULTLIB:msvcrt /NODEFAULTLIB:msvcprt /NODEFAULTLIB:vcruntime /NODEFAULTLIB:ucrt `
+  "/LIBPATH:$msvcRoot\lib\arm64" "/LIBPATH:$kitLib\um\arm64" "/LIBPATH:$kitLib\ucrt\arm64" `
+  "/OUT:$exePath" `
+  "$outDir\vc7_d3d11_test.obj" `
+  "$outDir\vc7_d3d11_full.obj" `
+  "$outDir\vc7umd_cache_unit.obj" `
+  "$vc7Lib" `
+  "$DepsRoot\out_arm64\libmesa_v3d71_arm64.lib" `
+  "$DepsRoot\out_arm64\libdxbc_spirv_arm64.lib" `
+  libcmt.lib libcpmt.lib libvcruntime.lib libucrt.lib `
+  kernel32.lib user32.lib gdi32.lib d3d11.lib dxgi.lib bcrypt.lib Synchronization.lib wintrust.lib
+if ($LASTEXITCODE -ne 0) { throw "link failed ($LASTEXITCODE)" }
+
+$depsOut = & $dumpbin /NOLOGO /DEPENDENTS $exePath
+$depsOut | Write-Host
+$badDeps = $depsOut | Select-String -Pattern "vcruntime140|msvcp140|ucrtbase|ws2_32"
+if ($badDeps) {
+    throw "FATAL: vc7_d3d11_test.exe has forbidden DLL imports: $($badDeps -join ', ')"
+}
+
+Remove-Item "$outDir\vc7_d3d11_test.obj","$outDir\vc7_d3d11_full.obj","$outDir\vc7umd_cache_unit.obj","$outDir\d3d11_*.hlsl","$outDir\*.dxbc","$outDir\vc7_d3d11_test_shaders_gen.h" -Force -ErrorAction SilentlyContinue
+Get-Item $exePath | Format-List Name, Length
+Write-Host "=== BUILD SUCCESS: vc7_d3d11_test.exe (static /MT clean) ===" -ForegroundColor Green

@@ -1,0 +1,73 @@
+;
+; SPDX-License-Identifier: BSD-2-Clause-Patent
+; RasPutWin - BCM2712 High-Speed HCI UART & CYW43455 Bluetooth 5.0 Driver INF
+;
+
+[Version]
+Signature   = "$WINDOWS NT$"
+Class       = System
+ClassGuid   = {4d36e97d-e325-11ce-bfc1-08002be10318}
+Provider    = %ProviderName%
+CatalogFile = bcm2712bth.cat
+DriverVer   = 12/23/2026,1.0.8.0
+PnpLockdown = 1
+
+[DestinationDirs]
+DefaultDestDir = 13
+
+[SourceDisksNames]
+1 = %DiskName%,,,""
+
+[SourceDisksFiles]
+bcm2712bth.sys = 1,,
+BCM4345C0.hcd  = 1,,
+
+[ControlFlags]
+ExcludeFromSelect = *
+
+[Manufacturer]
+%MfgName% = RasPutWin_Models,NTARM64.10.0...16299
+
+[RasPutWin_Models.NTARM64.10.0...16299]
+%BthUartDesc% = Bcm2712Bth_Install, ACPI\BRCM7271
+%BthNodeDesc% = Bcm2712BthNode_Install, ACPI\BCM2E7E
+
+[Bcm2712Bth_Install.NT]
+CopyFiles = Bcm2712Bth_CopyFiles
+
+[Bcm2712Bth_CopyFiles]
+bcm2712bth.sys
+BCM4345C0.hcd
+
+[Bcm2712Bth_Install.NT.Services]
+AddService = bcm2712bth, 0x00000002, Bcm2712Bth_Service_Inst
+
+[Bcm2712Bth_Service_Inst]
+DisplayName    = %SvcDesc%
+ServiceType    = 1               ; SERVICE_KERNEL_DRIVER
+StartType      = 3               ; SERVICE_DEMAND_START
+ErrorControl   = 1               ; SERVICE_ERROR_NORMAL
+ServiceBinary  = %13%\bcm2712bth.sys
+
+[Bcm2712Bth_Install.NT.Wdf]
+KmdfService = bcm2712bth, Bcm2712Bth_WdfSect
+
+[Bcm2712Bth_WdfSect]
+KmdfLibraryVersion = 1.33
+
+; Companion null-driver binding for descriptive ACPI UartSerialBusV2 child node (BTH0)
+[Bcm2712BthNode_Install.NT]
+Include = machine.inf
+Needs   = NO_DRV
+
+[Bcm2712BthNode_Install.NT.Services]
+Include = machine.inf
+Needs   = NO_DRV.Services
+
+[Strings]
+ProviderName = "RasPutWin Project"
+MfgName      = "Raspberry Pi / Broadcom"
+DiskName     = "RasPutWin CYW43455 Bluetooth 5.0 Installation Media"
+BthUartDesc  = "Broadcom BCM7271 High-Speed Bluetooth 5.0 HCI Transport"
+BthNodeDesc  = "Raspberry Pi 5 CYW43455 Bluetooth ACPI Resource Node"
+SvcDesc      = "RasPutWin BCM2712 Bluetooth 5.0 HCI Transport Driver"
