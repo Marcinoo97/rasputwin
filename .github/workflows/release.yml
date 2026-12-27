@@ -237,6 +237,26 @@ jobs:
           echo "Published release: ${REL_URL} (prerelease=${IS_PRERELEASE})"
           echo "### Published Release: [${TAG}](${REL_URL}) (\`prerelease=${IS_PRERELEASE}\`)" >> "${GITHUB_STEP_SUMMARY}"
 
+          if [ "${IS_PRERELEASE}" = "false" ]; then
+            git fetch origin main
+            git checkout -B main origin/main
+            python3 ./tools/render_release_badge.py "${TAG}" docs/assets/release-badge.svg
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add docs/assets/release-badge.svg
+            if ! git diff --cached --quiet; then
+              git commit -m "docs(badge): update Latest release badge to ${TAG} [skip ci]"
+              git push origin main
+            fi
+            WIKI_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+            if git ls-remote "${WIKI_REMOTE}" >/dev/null 2>&1; then
+              python3 ./tools/sync_wiki.py --repo-root . --out-dir /tmp/wiki-stage --repo "${GITHUB_REPOSITORY}" --branch main
+              git clone --depth=1 "${WIKI_REMOTE}" /tmp/wiki-repo
+              rsync -a --delete --exclude='.git' /tmp/wiki-stage/ /tmp/wiki-repo/
+              (cd /tmp/wiki-repo && git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com" && git add -A && (git diff --cached --quiet || (git commit -m "docs(wiki): update release badge to ${TAG}" && git push origin HEAD)))
+            fi
+          fi
+
   # ---------------------------------------------------------------------------
   # Path B: Promote Verified Pre-Release -> Official Latest GA Release
   # ---------------------------------------------------------------------------
@@ -247,6 +267,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
       - name: Verify release assets, validate SHA256SUMS, and promote to Latest
         env:
           GH_TOKEN: ${{ github.token }}
@@ -291,3 +314,21 @@ jobs:
             echo ""
             echo "All release archives passed \`SHA256SUMS.txt\` verification prior to promotion."
           } >> "${GITHUB_STEP_SUMMARY}"
+
+          git fetch origin main
+          git checkout -B main origin/main
+          python3 ./tools/render_release_badge.py "${TAG}" docs/assets/release-badge.svg
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add docs/assets/release-badge.svg
+          if ! git diff --cached --quiet; then
+            git commit -m "docs(badge): update Latest release badge to ${TAG} [skip ci]"
+            git push origin main
+          fi
+          WIKI_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          if git ls-remote "${WIKI_REMOTE}" >/dev/null 2>&1; then
+            python3 ./tools/sync_wiki.py --repo-root . --out-dir /tmp/wiki-stage --repo "${GITHUB_REPOSITORY}" --branch main
+            git clone --depth=1 "${WIKI_REMOTE}" /tmp/wiki-repo
+            rsync -a --delete --exclude='.git' /tmp/wiki-stage/ /tmp/wiki-repo/
+            (cd /tmp/wiki-repo && git config user.name "github-actions[bot]" && git config user.email "41898282+github-actions[bot]@users.noreply.github.com" && git add -A && (git diff --cached --quiet || (git commit -m "docs(wiki): update release badge to ${TAG}" && git push origin HEAD)))
+          fi
