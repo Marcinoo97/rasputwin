@@ -71,6 +71,8 @@ For the best experience, use:
 - **Installer Stick:** A separate 16 GB to 128 GB USB 3.x flash drive to build the Windows 11 installer. All contents on this drive will be erased.
 - **Display & Input:** A micro-HDMI cable connected to HDMI0 — the port closest to the USB-C power connector — plus a USB keyboard and mouse. Dual monitors across HDMI0 and HDMI1 are also supported.
 
+If you are shopping for a Raspberry Pi 5 kit, NVMe HAT, or SSD, consider buying through the links on the **[Sponsor page](SPONSOR.md)** to help support RasPutWin development at no extra cost.
+
 ### What about Raspberry Pi 500 or Compute Module 5?
 
 RasPutWin is developed and tested on the Raspberry Pi 5 Model B. While the Raspberry Pi 500 and Compute Module 5 share the same BCM2712 SoC and some board-detection groundwork exists, they have not been formally verified yet and have hardware differences — for example, CM5 carrier boards use the BCM2712 on-die GENET Gigabit MAC rather than the RP1 Ethernet controller and may use onboard eMMC. Treat Pi 500 and CM5 as experimental and unsupported for now.
