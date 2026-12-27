@@ -93,12 +93,13 @@ def strip_leading_h1(md_text: str) -> str:
 
 def inject_visible_wiki_heading_anchors(md_text: str) -> str:
     """
-    GitHub Wiki renders heading permalinks as <a id="user-content-<slug>" class="anchor">
-    which are CSS-hidden (display:none / zero layout box) until hovered, and GitHub Wiki's
-    client-side hash-scroll script currently fails to scroll to hidden anchors.
-    Emitting a visible block <div id="<slug>"></div> (which GitHub sanitizes to
-    id="user-content-<slug>" with a non-null layout box) before each heading makes
-    #user-content-<slug> links scroll natively in all browsers without needing JS.
+    GitHub's Wiki HTML sanitizer strips `id` from `<div>`/`<span>` and only preserves `id`
+    on `<a>` elements (prefixing with `user-content-`), while GitHub Wiki's CSS sets
+    `.markdown-heading a.anchor { display: none }` until hovered so native browser hash
+    scrolling ignores GitHub's auto-generated permalink anchors.
+    Injecting `<a id="toc-<slug>">&#8203;</a>` (without `class="anchor"`, with a zero-width
+    space so it always has a non-null inline layout box inside the heading) makes
+    `#user-content-toc-<slug>` links scroll natively in all browsers.
     """
     segments = re.split(r"(```.*?```)", md_text, flags=re.S)
     out: list[str] = []
@@ -113,13 +114,14 @@ def inject_visible_wiki_heading_anchors(md_text: str) -> str:
         for line in seg.splitlines():
             m = re.match(r"^(#{2,6})\s+(.*)$", line)
             if m:
-                base_slug = heading_slug(m.group(2))
+                hashes, heading_body = m.group(1), m.group(2)
+                base_slug = heading_slug(heading_body)
                 cnt = seen_counts.get(base_slug, 0)
                 seen_counts[base_slug] = cnt + 1
                 slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
-                new_lines.append(f'<div id="{slug}"></div>')
-                new_lines.append("")
-            new_lines.append(line)
+                new_lines.append(f'{hashes} <a id="toc-{slug}">&#8203;</a>{heading_body}')
+            else:
+                new_lines.append(line)
         out.append("\n".join(new_lines))
 
     res = "".join(out)
@@ -131,8 +133,12 @@ def inject_visible_wiki_heading_anchors(md_text: str) -> str:
 def wiki_fragment(frag: str | None) -> str:
     if not frag:
         return ""
-    clean = frag[len("user-content-") :] if frag.startswith("user-content-") else frag
-    return f"#user-content-{clean}"
+    clean = frag
+    for prefix in ("user-content-toc-", "user-content-", "toc-"):
+        if clean.startswith(prefix):
+            clean = clean[len(prefix) :]
+            break
+    return f"#user-content-toc-{clean}"
 
 
 def rewrite_markdown(
@@ -326,17 +332,17 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
             branch=branch,
             local_Verify_collector=verify_targets,
         )
-        converted = inject_visible_wiki_heading_anchors(converted)
-        out_file = out_dir / f"{wiki_slug}.md"
-        out_file.write_text(converted, encoding="utf-8")
-
-        # Collect anchors present in the generated Wiki page
+        # Collect anchors present in the converted Markdown before injecting HTML <a> tags
         no_code = re.sub(r"```.*?```", "", converted, flags=re.S)
         wiki_anchors[wiki_slug] = {
             heading_slug(m.group(1))
             for line in no_code.splitlines()
             if (m := re.match(r"^#{1,6}\s+(.*)$", line))
         }
+
+        converted = inject_visible_wiki_heading_anchors(converted)
+        out_file = out_dir / f"{wiki_slug}.md"
+        out_file.write_text(converted, encoding="utf-8")
 
     (out_dir / "_Sidebar.md").write_text(build_sidebar(pages, repo_slug, branch), encoding="utf-8")
     (out_dir / "_Footer.md").write_text(build_footer(repo_slug, branch), encoding="utf-8")
