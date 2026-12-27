@@ -1,0 +1,81 @@
+name: Wiki — Sync README & Docs to GitHub Wiki
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "README.md"
+      - "docs/**"
+      - "tools/sync_wiki.py"
+      - ".github/workflows/sync-wiki.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-wiki-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync-wiki:
+    name: Build & Publish GitHub Wiki
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build and validate Wiki pages & assets
+        run: |
+          python3 ./tools/sync_wiki.py \
+            --repo-root . \
+            --out-dir /tmp/rasputwin-wiki-stage \
+            --repo "${GITHUB_REPOSITORY}" \
+            --branch "${GITHUB_REF_NAME}"
+
+      - name: Push generated pages & assets to GitHub Wiki repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          WIKI_REMOTE="https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.wiki.git"
+          WIKI_PUBLIC_URL="https://github.com/${GITHUB_REPOSITORY}/wiki"
+
+          if ! git ls-remote "${WIKI_REMOTE}" >/dev/null 2>&1; then
+            echo "::warning title=GitHub Wiki Not Yet Initialized::Visit ${WIKI_PUBLIC_URL}/_new and click 'Save Page' once so GitHub provisions ${GITHUB_REPOSITORY}.wiki.git, then re-run this workflow."
+            {
+              echo "### One-Time GitHub Wiki Initialization Needed"
+              echo ""
+              echo "GitHub only creates the backing \`.wiki.git\` repository after the first placeholder page is saved once in the Web UI:"
+              echo ""
+              echo "1. Open **[${WIKI_PUBLIC_URL}/_new](${WIKI_PUBLIC_URL}/_new)** and click **Save Page**."
+              echo "2. Re-run **Wiki — Sync README & Docs to GitHub Wiki** (or push any update to \`README.md\` / \`docs/\`)."
+            } >> "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          git clone --depth=1 "${WIKI_REMOTE}" /tmp/rasputwin-wiki-repo
+          rsync -a --delete --exclude='.git' /tmp/rasputwin-wiki-stage/ /tmp/rasputwin-wiki-repo/
+
+          pushd /tmp/rasputwin-wiki-repo >/dev/null
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+
+          if git diff --cached --quiet; then
+            echo "GitHub Wiki is already up to date with ${GITHUB_SHA}."
+            echo "### GitHub Wiki Already Up to Date ([View Wiki](${WIKI_PUBLIC_URL}))" >> "${GITHUB_STEP_SUMMARY}"
+          else
+            SHORT_SHA="${GITHUB_SHA:0:7}"
+            git commit -m "docs(wiki): sync README.md and docs/ from ${SHORT_SHA}"
+            git push origin HEAD
+            echo "Published updated Wiki to ${WIKI_PUBLIC_URL}"
+            {
+              echo "### Published GitHub Wiki ([View Wiki](${WIKI_PUBLIC_URL}))"
+              echo ""
+              echo "Synced \`README.md\` -> \`Home.md\`, all \`docs/*.md\` pages, \`_Sidebar.md\`, \`_Footer.md\`, and \`assets/\` from commit \`${SHORT_SHA}\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi
+          popd >/dev/null

@@ -8,7 +8,7 @@ This guide covers the RasPutWin repository layout, driver and firmware component
 
 ## Repository Layout
 
-- **[`.github/workflows/`](../.github/workflows)** — Native ARM64 GitHub Actions workflows for continuous integration (`ci.yml`) and release packaging/promotion (`release.yml`).
+- **[`.github/workflows/`](../.github/workflows)** — Native ARM64 GitHub Actions workflows for continuous integration (`ci.yml`), release packaging/promotion (`release.yml`), and automatic GitHub Wiki publishing (`sync-wiki.yml`).
 - **[`firmware/`](../firmware)** — Custom Trusted Firmware-A (`ftpm-el3` bare-metal Firmware TPM 2.0), EDK2 Raspberry Pi 5 platform drivers (`SpiFlashFvbRuntimeDxe`, `RpiPlatformDxe`, `PlatformSmbiosDxe`), ACPI tables (`Dsdt.asl`, `Ssdt.asl`, `Pcct.aslc`, `Rp1.asi`), and `firmware/out/RPI_EFI.fd` — see [`firmware/README.md`](../firmware/README.md).
 - **[`drivers/`](../drivers)** — Native Windows 11 ARM64 kernel-mode drivers across WDF, WDDM 2.7, PortCls WaveRT, StorPort, NetAdapterCx, WifiCx, BthX, GpioClx, SpbCx, and SerCx2, plus shared hardware headers in [`drivers/include/`](../drivers/include).
 - **[`umd/`](../umd)** — VideoCore VII `V3D 7.1.6` user-mode shader/TBDR/CSD core (`vc7v3d`) and Direct3D 11 user-mode display driver (`vc7umd11.dll`).
@@ -52,6 +52,8 @@ All firmware, kernel-mode drivers, user-mode graphics libraries, and utilities c
 - **Release Packaging & Promotion — [`.github/workflows/release.yml`](../.github/workflows/release.yml)**
   - **Pre-release staging:** Pushing a `-rc` / `-beta` tag or dispatching `create-prerelease` runs the full source build and test pipeline, packages `RasPutWin-Installer-Kit-<tag>.zip`, `RasPutWin-Bundle-ARM64.zip`, `RasPutWin-UEFI-Firmware-<tag>.zip`, PDB symbols, and `SHA256SUMS.txt` with SLSA build provenance attestations, and publishes a GitHub Pre-release.
   - **GA promotion:** Dispatching `promote-to-latest` downloads the staged release archives, verifies every asset against `SHA256SUMS.txt`, and promotes the release to **Latest**.
+- **Automatic GitHub Wiki Sync — [`.github/workflows/sync-wiki.yml`](../.github/workflows/sync-wiki.yml)**
+  - Watches `README.md` and `docs/**` on `main`, runs [`tools/sync_wiki.py`](../tools/sync_wiki.py) to generate `Home.md`, all Wiki subpages, `_Sidebar.md`, `_Footer.md`, and `assets/` with rewritten Wiki links and verified anchors, and pushes updates to `RasPutWin.wiki.git`.
 
 ---
 
