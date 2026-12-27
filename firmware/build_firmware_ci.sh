@@ -54,7 +54,7 @@ sync_pinned_repo() {
     fi
     echo "  Verified ${name} @ ${verified_sha}"
 
-    rsync -a --delete "${cache_repo}/" "${WORK_DIR}/${name}/"
+    rsync -a --delete --exclude='.git' "${cache_repo}/" "${WORK_DIR}/${name}/"
 }
 
 sync_pinned_repo "edk2"           "${EDK2_REPO}"           "${EDK2_COMMIT}"           1
