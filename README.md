@@ -6,9 +6,10 @@
 
 *Retail Windows 11 ARM64 on Raspberry Pi 5 with a standard PC install experience and full hardware support.*
 
-- **Genuine retail Windows 11:** Installs directly from official Microsoft Windows 11 26H2 ARM64 media with interactive edition choice, standard Windows Setup, OOBE, and Windows Update.
-- **Complete Raspberry Pi 5 hardware support:** Every onboard peripheral works out of the box with zero unknown devices in Device Manager.
+- **Windows 11 Installer:** Installs directly from official Windows 11 26H2 ARM64 media with interactive edition choice, standard Windows Setup, OOBE, and Windows Update.
+- **Rich Raspberry Pi 5 hardware support:**Onboard peripheral work out of the box with zero unknown devices in Device Manager.
 - **Fast desktop & browser graphics:** Hardware-accelerated Direct3D 11 powers a smooth 60 fps desktop, dual HDMI displays, WebGL2, and WebGPU.
+- **Onboard WiFi and Ethernet** Network connectivity during install and on first boot.
 - **Safe & reversible:** UEFI settings and TPM state live in onboard SPI flash with zero permanent OTP fuse changes.
 
 📖 **[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** · 🖼️ **[Image Showcase](docs/SHOWCASE.md)** · 📊 **[Performance Benchmarks](docs/BENCHMARKS.md)** · 🔀 **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** · ❓ **[FAQ](docs/FAQ.md)**
@@ -27,10 +28,10 @@ Browse native 1080p screenshots and external 60 fps HDMI captures across 3D grap
 
 | Area | What Works on Raspberry Pi 5 |
 | :--- | :--- |
-| **Graphics & Display** | Hardware-accelerated Direct3D 11, 60 fps desktop compositing, dual micro-HDMI monitors, screen rotation, WebGL2, and WebGPU |
-| **Audio** | Independent dual-HDMI digital audio outputs, USB audio devices, and Bluetooth audio |
-| **Storage** | Bootable M.2 PCIe NVMe SSDs at Gen 2 and Gen 3 speeds with TRIM and health monitoring, plus external USB 3 SSDs |
-| **Wired & Wireless Networking** | Full-speed Gigabit Ethernet during setup and desktop use, dual-band 802.11ac Wi-Fi with WPA2, WPA3, and Enhanced Open, plus Bluetooth 5.0 |
+| **Graphics & Display** | Hardware-accelerated Direct3D 11, 60 fps desktop compositing, dual HDMI output, screen rotation, WebGL2, and WebGPU |
+| **Audio** | Independent dual HDMI digital audio outputs, USB audio devices, and Bluetooth audio |
+| **Storage** | Bootable M.2 PCIe NVMe SSDs at Gen 2 or 3 speeds with TRIM and health monitoring, plus external USB 3 SSDs |
+| **Wired & Wireless Networking** | Gigabit Ethernet or dual-band Wi-Fi during setup and OOBE |
 | **Security & Firmware** | Built-in Firmware TPM 2.0, UEFI Secure Boot, persistent UEFI settings, and BitLocker drive encryption |
 | **CPU & Cooling** | Dynamic CPU frequency scaling from 600 MHz to 2.4 GHz+ and automatic 4-pin active cooler fan control |
 | **40-Pin Expansion Header** | Native Windows GPIO, I2C, SPI, and serial UART access across the 40-pin header with motherboard pin protection |
