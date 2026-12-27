@@ -96,6 +96,12 @@ Yes. Open **RasPutWin Config** from the Desktop or Start Menu:
 
 ## Installation & Setup
 
+### Where do I download RasPutWin, and how are releases versioned?
+
+Download **`RasPutWin-Installer-Kit-<version>.zip`** from **[GitHub Releases](https://github.com/jay0lee/RasPutWin/releases/latest)**.
+
+RasPutWin releases use UTC datetime tags in `vYYYY.MM.DD-HHMM` format — for example, `v2026.12.27-1853` — so it is immediately clear when a bundle was built, while individual Windows `.inf` driver versions increment independently.
+
 ### Why do I need a Windows PC to build the USB installer?
 
 Building the bootable installer uses Windows' built-in DISM and DiskPart tools to assemble boot.wim and install.wim and offline-inject the RasPutWin ARM64 driver stack into both WinPE and the target Windows 11 image. Any standard Windows 10 or Windows 11 PC — x64 or ARM64 — works. You do not need Visual Studio, the WDK, or third-party package managers like Chocolatey.
@@ -156,7 +162,7 @@ A few normal maintenance notes to keep in mind:
 
 ### How do I update RasPutWin drivers and firmware later?
 
-When a new RasPutWin release bundle is published:
+When a new RasPutWin release bundle is published on [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases/latest):
 
 - **Drivers:** Install updated signed driver packages from an Administrator Terminal with:
   ```powershell
@@ -200,7 +206,7 @@ Starting in Windows 11 24H2 and 26H2, Microsoft restricts command-line and API W
 
 ---
 
-## What Isn't Supported & Troubleshooting
+## What Isn't Supported
 
 ### What hardware features are not supported?
 
@@ -233,19 +239,38 @@ Display turn-off via DPMS works cleanly — monitors power down on idle and wake
 
 **Not while running RasPutWin's custom-signed drivers.** Although the UEFI firmware includes Secure Boot infrastructure, Windows enforces that Test Signing cannot be used while Secure Boot is enabled. Because RasPutWin's kernel drivers are signed by the project's CA rather than Microsoft WHQL, Secure Boot must remain disabled so Windows 11 can load the storage, bus, and graphics drivers at boot.
 
-### Something isn't working — how do I diagnose or report a bug?
+---
 
-For general questions or setup help, post in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**. To diagnose and report a reproducible driver or firmware bug:
+## Getting Help, Reporting Bugs & Contributing
 
-1. Open **Terminal (Admin)** or **PowerShell (Admin)** and run the built-in 18-subsystem diagnostic tool:
-   ```powershell
-   C:\Windows\RasPutWin\rasputwin_diag.exe
-   ```
-2. Open **RasPutWin Config** to check your board revision, RAM size, bootloader EEPROM date, live SoC temperature, and power-supply health.
-3. Check **Device Manager** for any warnings and **Event Viewer -> Windows Logs -> System** for errors.
-4. Open a report in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues)** and include:
-   - Your Raspberry Pi 5 RAM variant — 4 GB, 8 GB, or 16 GB — and cooling setup
-   - Power supply model and wattage
-   - NVMe HAT and SSD model, or USB SSD model
-   - Bootloader EEPROM date and `winver` build number
-   - Exact steps to reproduce and the output of `rasputwin_diag.exe`
+### I have a question or can't figure out how to get something working — where do I go?
+
+Start with the [Installation & Setup Guide](INSTALL_GUIDE.md) and this FAQ. If you are still stuck on installation, boot, dual-booting, or hardware setup — or just have a general question — post in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)** rather than opening an issue. Include your Pi 5 RAM size, power supply, and NVMe HAT or USB SSD model so others can help quickly.
+
+### I found a bug or want to request a feature — how do I report it?
+
+Use the structured forms in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues/new/choose)**:
+
+- **Reproducible driver, firmware, or installer bugs (`Bug Report`):**
+  1. Open **Terminal (Admin)** or **PowerShell (Admin)** and run the built-in 18-subsystem diagnostic tool:
+     ```powershell
+     C:\Windows\RasPutWin\rasputwin_diag.exe
+     ```
+  2. Open **RasPutWin Config** to check your board revision, RAM size, bootloader EEPROM date, live SoC temperature, and power-supply health.
+  3. Check **Device Manager** for warnings and **Event Viewer -> Windows Logs -> System** for errors.
+  4. Submit a **[Bug Report](https://github.com/jay0lee/rasputwin/issues/new?template=01-bug-report.yml)** with your RasPutWin release tag, Pi 5 RAM variant, power supply, SSD/HAT model, bootloader EEPROM date, `winver` build, steps to reproduce, and `rasputwin_diag.exe` output.
+- **Feature requests (`Feature Request`):** Check the planned milestones above first, then file a **[Feature Request](https://github.com/jay0lee/rasputwin/issues/new?template=02-feature-request.yml)** describing the hardware or use case.
+- **Broken links or guide fixes (`Documentation Issue`):** File a **[Documentation Issue](https://github.com/jay0lee/rasputwin/issues/new?template=03-documentation.yml)** noting the page and section.
+
+### How can I help or contribute to RasPutWin?
+
+Contributions of all kinds are welcome:
+
+- **Test hardware and share reports:** Try RasPutWin across different NVMe HATs, SSDs, monitors, 40-pin GPIO/I2C/SPI/UART devices, or untested boards such as the 4 GB Pi 5, Pi 500, and Compute Module 5, and share your findings in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**.
+- **Help others and improve documentation:** Answer setup questions in Discussions or submit pull requests improving guides under [docs/](../docs).
+- **Contribute driver, firmware, or tool code:** Check the **[Developer & Build Guide](DEVELOPMENT.md)** for the repository layout, native ARM64 build steps, and automated test suites. For large changes, open a thread in Discussions or an issue first to align on design. All first-party code must be clean-room original work compatible with [BSD-2-Clause-Patent](../LICENSE) — or MIT under [umd/](../umd) — with zero GPLv2 or LGPL code in any Windows driver.
+- **Sponsor the project:** Help fund ongoing development and test hardware through the **[Sponsor page](SPONSOR.md)**.
+
+### How can I sponsor or financially support the project?
+
+See **[Sponsor RasPutWin](SPONSOR.md)** for links to [GitHub Sponsors](https://github.com/sponsors/jay0lee?frequency=one-time&sponsor=jay0lee), [Ko-fi](https://ko-fi.com/jay0lee), and optional Amazon Associates links for Raspberry Pi 5 hardware that support the project at no extra cost.

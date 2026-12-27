@@ -59,7 +59,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasput
 > [!TIP]
 > Stock Windows 11 keeps PowerShell's system-wide `ExecutionPolicy` set to `Restricted` by default. Passing `-ExecutionPolicy Bypass` on the command line runs this script for the current session only without changing your PC's security settings.
 
-5. When prompted, select which official Retail GA Windows 11 `26H2` ARM64 edition(s) to include:
+4. When prompted, select which official Retail GA Windows 11 `26H2` ARM64 edition(s) to include:
    - `[1] Windows 11 Home` *(~6 min DISM driver servicing)*
    - `[2] Windows 11 Pro` *(~6 min DISM driver servicing)*
    - `[3] Windows 11 Home + Pro` *(~15 min DISM driver servicing — pick Home or Pro during Windows Setup)*

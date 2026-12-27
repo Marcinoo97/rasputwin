@@ -21,7 +21,7 @@ This guide covers the RasPutWin repository layout, driver and firmware component
   - [`rasputwin_config/`](../tools/windows/rasputwin_config) — Native Win32/Fluent desktop hardware configuration utility (`rasputwin_config.exe`).
   - [`rasputwin_diag.c`](../tools/windows/rasputwin_diag.c) — 18-subsystem live silicon and driver verification CLI (`rasputwin_diag.exe`).
   - [`rasputwin_pe_launcher.c`](../tools/windows/rasputwin_pe_launcher.c) & [`rasputwin_usb_boot.c`](../tools/windows/rasputwin_usb_boot.c) — WinPE EEPROM safety gate / ESP provisioner and 10-second UEFI USB boot handoff shim.
-- **[`docs/`](.)** — End-user installation, dual-boot, FAQ, image showcase, benchmark, and developer documentation.
+- **[`docs/`](.)** — End-user installation, dual-boot, FAQ, image showcase, benchmark, developer, and sponsorship documentation.
 
 ---
 
@@ -90,3 +90,11 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_all.ps
 # 3. Run unit, offline D3D11/V3D71 QPU shader, PE 0xAA64, and Authenticode verification gates
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\Test-RasPutWinBuild.ps1
 ```
+
+---
+
+## Contributing
+
+- **Questions vs. bugs:** Post setup and general questions in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**; use the structured forms in the **[Issue Tracker](https://github.com/jay0lee/rasputwin/issues/new/choose)** for reproducible bugs, feature requests, and documentation fixes.
+- **Pull requests:** For non-trivial driver or firmware changes, open an issue or Discussion thread first to align on approach. Ensure all native ARM64 checks in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) pass cleanly.
+- **Clean-room licensing:** First-party code under [`drivers/`](../drivers), [`firmware/`](../firmware), and [`tools/`](../tools) is licensed under **[BSD-2-Clause-Patent](../LICENSE)**, and first-party graphics code under [`umd/`](../umd) is licensed under **MIT**. Never copy GPLv2 or LGPL code into any Windows kernel-mode or user-mode driver.

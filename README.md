@@ -7,9 +7,9 @@
 *Retail Windows 11 ARM64 on Raspberry Pi 5 with a standard PC install experience and full hardware support.*
 
 - **Windows 11 Installer:** Installs directly from official Windows 11 26H2 ARM64 media with interactive edition choice, standard Windows Setup, OOBE, and Windows Update.
-- **Rich Raspberry Pi 5 hardware support:**Onboard peripheral work out of the box with zero unknown devices in Device Manager.
+- **Rich Raspberry Pi 5 hardware support:** Onboard peripherals work out of the box with zero unknown devices in Device Manager.
 - **Fast desktop & browser graphics:** Hardware-accelerated Direct3D 11 powers a smooth 60 fps desktop, dual HDMI displays, WebGL2, and WebGPU.
-- **Onboard WiFi and Ethernet** Network connectivity during install and on first boot.
+- **Onboard WiFi and Ethernet:** Network connectivity during install and on first boot.
 - **Safe & reversible:** UEFI settings and TPM state live in onboard SPI flash with zero permanent OTP fuse changes.
 
 **[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** · **[Image Showcase](docs/SHOWCASE.md)** · **[Performance Benchmarks](docs/BENCHMARKS.md)** · **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** · **[FAQ](docs/FAQ.md)** · **[Sponsor](docs/SPONSOR.md)**
