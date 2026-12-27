@@ -79,9 +79,9 @@ RasPutWin is developed and tested on the Raspberry Pi 5 Model B. While the Raspb
 
 ### Can I install Windows 11 onto a microSD card?
 
-**Not recommended.** Windows 11 generates heavy random 4K read and write traffic from OS paging, Windows Update, Defender, and NTFS journaling. That makes microSD cards painfully slow and wears them out rapidly. Use an M.2 NVMe SSD or an external USB 3.2 SSD as your Windows drive.
+**Not recommended.** Windows 11 generates heavy random 4K read and write traffic from OS paging, Windows Update, Defender, and NTFS journaling. That makes microSD cards and USB thumb drives painfully slow and wears them out rapidly. Use an M.2 NVMe SSD or an external USB 3.2 SSD as your Windows drive.
 
-You only need a spare microSD card briefly during Step 1 to update the Pi 5's bootloader EEPROM with [Raspberry Pi Imager](https://www.raspberrypi.com/software/).
+If you still want to install onto a microSD card or USB flash drive for temporary testing, an optional manual-load storage filter driver is included on the installer stick — expand **Not recommended: Install to a USB flash drive or microSD card** under Step 3 of the [Installation & Setup Guide](INSTALL_GUIDE.md#4-step-3--install-windows-11-on-raspberry-pi-5). Otherwise, you only need a spare microSD card briefly during Step 1 to update the Pi 5's bootloader EEPROM with [Raspberry Pi Imager](https://www.raspberrypi.com/software/).
 
 ### Does RasPutWin burn OTP fuses or permanently modify my Raspberry Pi 5?
 

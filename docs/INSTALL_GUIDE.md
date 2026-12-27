@@ -104,6 +104,23 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasput
      - *Note:* Because `AllowExternalUSBDeployment` is enabled so you can install Windows onto an external USB 3.2 SSD, your USB installer flash drive also appears in the disk list labeled **`RPI5_BOOT`** (`1.5 GB`) and **`WIN11_SETUP`**. Leave those two installer partitions untouched and select your target NVMe (`Disk 0`) or target external SSD.
      - Windows Setup will create Microsoft's standard 4-partition GPT layout (`EFI` + `MSR` + `Windows` + `Recovery`), copy files, and automatically stage `RPI_EFI.fd` onto the target EFI System Partition before rebooting.
 
+   <details>
+   <summary><strong>Not recommended: Install to a USB flash drive or microSD card</strong></summary>
+
+   Windows 11 generates heavy random 4K read/write traffic from paging, Windows Update, Defender, and NTFS journaling, which makes USB thumb drives and microSD cards sluggish and wears them out quickly. By default, Windows Setup blocks installing onto removable media (`RMB = 1`).
+
+   If you still want to install onto a **separate** USB 3.x flash drive or high-endurance A2 microSD card for testing, manually load the included fixed-disk filter driver at the disk-selection screen:
+
+   1. On the **Select location to install Windows 11** screen, click **Load driver** (or **Load Driver** in the classic Setup view).
+   2. Click **Browse**, expand the **`WIN11_SETUP`** volume on your RasPutWin installer stick, and select:
+      ```text
+      WIN11_SETUP\RasPutWin\Optional\UsbThumbInstall
+      ```
+   3. Select **`RasPutWin Removable-to-Fixed Disk Filter (Optional USB/SD Install)`** and click **Next** (or **Install**). Windows Setup will load `rasputwin_fixeddisk.sys` in WinPE and automatically include it as a boot-start driver in the installed OS.
+   4. Once the disk list refreshes, **carefully verify disk sizes and partition labels before deleting or formatting anything** — this filter also marks your RasPutWin installer stick (`RPI5_BOOT` + `WIN11_SETUP`) as a fixed disk. Leave the installer stick untouched, select your **target** USB flash drive or microSD card, and click **Next**.
+
+   </details>
+
 3. **Automatic First-Reboot Handoff:**
    - Leave the USB drive plugged in or remove it — if left plugged in, `RasPutWinUsbBoot.efi` will count down `10s` and **automatically hand boot off to your internal NVMe/SSD** so Stage 2 (`Getting devices ready`) continues seamlessly.
 
