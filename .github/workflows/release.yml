@@ -51,24 +51,24 @@ jobs:
       attestations: write
     steps:
       - name: Checkout repository at target ref
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Download built RasPutWin-Bundle-ARM64
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: RasPutWin-Bundle-ARM64
           path: dist/bundle
 
       - name: Download built UEFI firmware
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: rasputwin-uefi-firmware-arm64
           path: dist/firmware
 
       - name: Download built PDB symbols
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: RasPutWin-Symbols-ARM64
           path: dist/symbols
@@ -139,7 +139,7 @@ jobs:
           } >> "${GITHUB_OUTPUT}"
 
       - name: Attest SLSA build provenance for release artifacts
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: |
             release_out/RasPutWin-Bundle-ARM64.zip

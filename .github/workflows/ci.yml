@@ -46,7 +46,7 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Validate Markdown links, assets & anchors
         run: |
@@ -90,7 +90,7 @@ jobs:
           PY
 
       - name: Cache pinned EDK2 / edk2-platforms / edk2-non-osi upstream sources
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/rasputwin-edk2
           key: edk2-rpi5-arm64-${{ hashFiles('firmware/uefi-src/UPSTREAM_COMMITS.env') }}
@@ -123,7 +123,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload built UEFI firmware artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: rasputwin-uefi-firmware-arm64
           path: |
@@ -141,17 +141,17 @@ jobs:
     timeout-minutes: 45
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Download freshly built RPI_EFI.fd from firmware-arm64 job
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: rasputwin-uefi-firmware-arm64
           path: firmware/out
 
       - name: Cache Mesa 26.3.2 NIR/V3D 7.1 & dxbc-spirv ARM64 static libraries
         id: cache-shader-deps
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             C:\RasPutWin_deps\out_arm64
@@ -253,7 +253,7 @@ jobs:
           $lines | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
 
       - name: Upload RasPutWin-Bundle-ARM64 release artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RasPutWin-Bundle-ARM64
           path: |
@@ -263,7 +263,7 @@ jobs:
           retention-days: 30
 
       - name: Upload ARM64 PDB Symbol Store
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RasPutWin-Symbols-ARM64
           path: SymStore/
@@ -271,7 +271,7 @@ jobs:
           retention-days: 30
 
       - name: Upload ARM64 Hardware Verification Test Suite
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: RasPutWin-Tests-ARM64
           path: |

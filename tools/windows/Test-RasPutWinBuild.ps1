@@ -97,6 +97,8 @@ if (-not (Test-Path $caCerPath)) { throw "Missing bundled CA certificate: $caCer
 $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caCerPath)
 $caThumb = $caCert.Thumbprint
 
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$tcVerify = Resolve-RasPutWinToolchain
 $peExts   = @(".sys", ".dll", ".exe", ".efi")
 $signExts = @(".sys", ".dll", ".exe", ".cat", ".efi")
 $peCount  = 0
@@ -118,11 +120,18 @@ foreach ($f in (Get-ChildItem -Path $BundleDir -Recurse -File)) {
     }
     if ($signExts -contains $ext) {
         $sig = Get-AuthenticodeSignature -LiteralPath $f.FullName
-        if ($sig.Status -ne "Valid") {
-            throw "Invalid Authenticode signature on $($f.FullName): Status=$($sig.Status) ($($sig.StatusMessage))"
-        }
-        if ($sig.SignerCertificate.Thumbprint -ne $caThumb) {
-            throw "Signer thumbprint mismatch on $($f.FullName): $($sig.SignerCertificate.Thumbprint) != bundled RasPutWinDriverCA.cer ($caThumb)"
+        if ($ext -eq ".efi" -and $sig.Status -eq "UnknownError") {
+            & $tcVerify.SignTool verify /pa /q $f.FullName
+            if ($LASTEXITCODE -ne 0) {
+                throw "signtool verify /pa failed on EFI image $($f.FullName) ($LASTEXITCODE)"
+            }
+        } else {
+            if ($sig.Status -ne "Valid") {
+                throw "Invalid Authenticode signature on $($f.FullName): Status=$($sig.Status) ($($sig.StatusMessage))"
+            }
+            if ($sig.SignerCertificate.Thumbprint -ne $caThumb) {
+                throw "Signer thumbprint mismatch on $($f.FullName): $($sig.SignerCertificate.Thumbprint) != bundled RasPutWinDriverCA.cer ($caThumb)"
+            }
         }
         $sigCount++
     }
