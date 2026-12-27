@@ -119,7 +119,7 @@ def inject_visible_wiki_heading_anchors(md_text: str) -> str:
                 cnt = seen_counts.get(base_slug, 0)
                 seen_counts[base_slug] = cnt + 1
                 slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
-                new_lines.append(f'{hashes} <a id="toc-{slug}">{heading_body}</a>')
+                new_lines.append(f'{hashes} <a id="toc-{slug}"></a>{heading_body}')
             else:
                 new_lines.append(line)
         out.append("\n".join(new_lines))
@@ -138,7 +138,7 @@ def wiki_fragment(frag: str | None) -> str:
         if clean.startswith(prefix):
             clean = clean[len(prefix) :]
             break
-    return f"#user-content-toc-{clean}"
+    return f"#toc-{clean}"
 
 
 def rewrite_markdown(
