@@ -1,5 +1,8 @@
-blank_issues_enabled: true
+blank_issues_enabled: false
 contact_links:
-  - name: Questions & Setup Help
+  - name: I Have a Question or Can't Figure Something Out
     url: https://github.com/jay0lee/rasputwin/discussions
-    about: Ask questions, get installation help, and discuss hardware setups in GitHub Discussions rather than opening a bug report.
+    about: Need help installing, booting, dual-booting, or configuring hardware, or have a general question? Ask in GitHub Discussions instead of opening an issue.
+  - name: Documentation & FAQ
+    url: https://github.com/jay0lee/RasPutWin/wiki
+    about: Check the Installation & Setup Guide, Dual-Boot Guide, and FAQ before filing a report.

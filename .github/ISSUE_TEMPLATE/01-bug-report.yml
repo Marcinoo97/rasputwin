@@ -1,0 +1,94 @@
+name: Bug Report
+description: Report a reproducible RasPutWin driver, firmware, or installer bug on Raspberry Pi 5.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for reproducible driver, firmware, or installer defects. If you have a question or can't get setup working, post in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)** instead of opening an issue.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Installer / USB Media Builder
+        - UEFI Firmware / Boot / Firmware TPM 2.0
+        - Graphics & Display (Direct3D 11 / Dual HDMI)
+        - HDMI Audio
+        - NVMe / PCIe Storage
+        - Gigabit Ethernet
+        - Wi-Fi / Bluetooth
+        - USB Ports / RP1 Southbridge
+        - CPU Clocks / Thermal Fan Control
+        - 40-Pin Header (GPIO / I2C / SPI / UART)
+        - RasPutWin Config / Diagnostic Tools
+        - Other
+    validations:
+      required: true
+
+  - type: dropdown
+    id: board
+    attributes:
+      label: Raspberry Pi Model & RAM
+      options:
+        - Raspberry Pi 5 — 16 GB
+        - Raspberry Pi 5 — 8 GB
+        - Raspberry Pi 5 — 4 GB
+        - Raspberry Pi 500 (experimental)
+        - Compute Module 5 (experimental)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: release
+    attributes:
+      label: RasPutWin Release Version
+      description: Release tag or git commit SHA tested.
+      placeholder: e.g. v2026.12.27-1853
+    validations:
+      required: true
+
+  - type: input
+    id: hardware
+    attributes:
+      label: Power Supply, Storage & Display Setup
+      description: Include PSU wattage/model, NVMe HAT + SSD or USB SSD model, cooling, and connected displays.
+      placeholder: e.g. Official 27W PSU, Geekworm X1001 + Samsung 1TB NVMe, Active Cooler, 1080p HDMI0
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: Windows Build & Bootloader EEPROM Date
+      placeholder: e.g. Windows 11 26H2 Build 26300.xxxx, EEPROM 2026-12-02
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: What Happened & Steps to Reproduce
+      description: Describe the exact steps that trigger the issue, what you expected, and what actually happened.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Output & Logs
+      description: If Windows boots, run C:\Windows\RasPutWin\rasputwin_diag.exe in Admin PowerShell and paste the output here along with any relevant Event Viewer errors.
+      render: text
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Pre-Submission Checks
+      options:
+        - label: I checked the Installation & Setup Guide and FAQ first.
+          required: true
+        - label: This is a reproducible bug rather than a setup question (questions go to GitHub Discussions).
+          required: true

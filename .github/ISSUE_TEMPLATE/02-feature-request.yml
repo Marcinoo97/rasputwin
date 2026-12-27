@@ -1,0 +1,42 @@
+name: Feature Request
+description: Propose a new hardware driver capability, firmware option, or tool enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the **[FAQ](https://github.com/jay0lee/RasPutWin/wiki/FAQ)** for already-planned milestones (such as hardware video decode and Vulkan) before submitting. For open-ended brainstorming or general questions, start a thread in **[GitHub Discussions](https://github.com/jay0lee/rasputwin/discussions)**.
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Component / Area
+      options:
+        - Installer / USB Media Builder
+        - UEFI Firmware / Boot / ACPI
+        - Graphics / Display / Media
+        - Audio
+        - Storage (NVMe / USB)
+        - Networking (Ethernet / Wi-Fi / Bluetooth)
+        - 40-Pin Header (GPIO / I2C / SPI / UART)
+        - RasPutWin Config / Diagnostic Tools
+        - Other
+    validations:
+      required: true
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: Proposed Feature or Improvement
+      description: Concisely describe the capability or behavior you would like added.
+    validations:
+      required: true
+
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Use Case & Hardware Details
+      description: Explain how this would be used and list any specific Raspberry Pi 5 HATs, peripherals, or Windows APIs involved.
+    validations:
+      required: true
