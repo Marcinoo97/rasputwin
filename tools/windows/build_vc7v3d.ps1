@@ -70,6 +70,7 @@ $commonFlags = @(
     "-I$mesaSrc\src\gallium\include",
     "-I$mesaSrc\src\gallium\auxiliary",
     "-I$winCompat",
+    "-isystem", (Join-Path ((& $clang -print-resource-dir).Trim()) "include"),
     "-isystem", "$msvcRoot\include",
     "-isystem", "$kitInc\ucrt",
     "-isystem", "$kitInc\um",

@@ -101,7 +101,9 @@ function Quote-Cmd([string]$p) {
     return "`"$p`""
 }
 
+$clangResInc = Join-Path ((& $clang -print-resource-dir).Trim()) "include"
 $sysInc = @(
+    "-isystem", (Quote-Cmd $clangResInc),
     "-isystem", (Quote-Cmd "$msvcRoot\include"),
     "-isystem", (Quote-Cmd "$kitInc\ucrt"),
     "-isystem", (Quote-Cmd "$kitInc\um"),
