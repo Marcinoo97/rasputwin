@@ -91,16 +91,16 @@ def strip_leading_h1(md_text: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def inject_visible_wiki_heading_anchors(md_text: str) -> str:
+def inject_visible_wiki_heading_anchors(md_text: str, repo_slug: str) -> str:
     """
-    GitHub's Wiki HTML sanitizer strips `id` from `<div>`/`<span>` and only preserves `id`
-    on `<a>` elements (prefixing with `user-content-`), while GitHub Wiki's CSS sets
-    `.markdown-heading a.anchor { display: none }` until hovered so native browser hash
-    scrolling ignores GitHub's auto-generated permalink anchors.
-    Injecting `<a id="toc-<slug>">&#8203;</a>` (without `class="anchor"`, with a zero-width
-    space so it always has a non-null inline layout box inside the heading) makes
-    `#user-content-toc-<slug>` links scroll natively in all browsers.
+    GitHub's Wiki HTML sanitizer only preserves `id` on `<a>` elements (prefixing with
+    `user-content-`), while GitHub Wiki's CSS hides `.markdown-heading a.anchor` (`display: none`)
+    and empty `<a></a>` elements have a 0x0 layout box ignored by `scrollIntoView()`.
+    Injecting `<a id="toc-<slug>"><img src=".../px.svg" width="1" height="1" alt=""></a>`
+    provides a real 1x1 layout box at the heading's exact coordinates with zero underline,
+    so `#toc-<slug>` triggers GitHub's `core.js` scroller cleanly.
     """
+    px_url = f"https://raw.githubusercontent.com/wiki/{repo_slug}/assets/px.svg"
     segments = re.split(r"(```.*?```)", md_text, flags=re.S)
     out: list[str] = []
     seen_counts: dict[str, int] = {}
@@ -119,7 +119,9 @@ def inject_visible_wiki_heading_anchors(md_text: str) -> str:
                 cnt = seen_counts.get(base_slug, 0)
                 seen_counts[base_slug] = cnt + 1
                 slug = base_slug if cnt == 0 else f"{base_slug}-{cnt}"
-                new_lines.append(f'{hashes} <a id="toc-{slug}"></a>{heading_body}')
+                new_lines.append(
+                    f'{hashes} <a id="toc-{slug}"><img src="{px_url}" width="1" height="1" alt=""></a>{heading_body}'
+                )
             else:
                 new_lines.append(line)
         out.append("\n".join(new_lines))
@@ -340,7 +342,7 @@ def generate_wiki(repo_root: Path, out_dir: Path, repo_slug: str, branch: str) -
             if (m := re.match(r"^#{1,6}\s+(.*)$", line))
         }
 
-        converted = inject_visible_wiki_heading_anchors(converted)
+        converted = inject_visible_wiki_heading_anchors(converted, repo_slug)
         out_file = out_dir / f"{wiki_slug}.md"
         out_file.write_text(converted, encoding="utf-8")
 
