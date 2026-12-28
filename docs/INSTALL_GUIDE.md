@@ -45,7 +45,7 @@ RasPutWin stores UEFI NVRAM variables and firmware TPM 2.0 state safely inside t
 ## 3. Step 2 — Build the Windows 11 `26H2` USB Installer
 
 ### Option A: End-User Build (From GitHub Releases)
-1. Download **`RasPutWin-Installer-Kit-<version>.zip`** from [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases) and extract it on your Windows PC (for example, `C:\RasPutWin-Kit`, which creates a `RasPutWin-Installer-Kit-<version>` subfolder inside it), **or** clone this repository and place **`RasPutWin-Bundle-ARM64.zip`** in `tools\windows\` (or pass `-BundleZip C:\path\to\RasPutWin-Bundle-ARM64.zip`).
+1. Download **`RasPutWin-Installer-Kit-<version>.zip`** from [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases/latest) and extract it on your Windows PC (for example, `C:\RasPutWin-Kit`, which creates a `RasPutWin-Installer-Kit-<version>` subfolder inside it), **or** clone this repository and place **`RasPutWin-Bundle-ARM64.zip`** in `tools\windows\` (or pass `-BundleZip C:\path\to\RasPutWin-Bundle-ARM64.zip`).
 2. Plug in your **16 GB – 128 GB** target USB flash drive (disconnect any other non-system USB flash drives so the safety check selects your target drive unambiguously).
 3. Open **Windows PowerShell as Administrator** (`Win + X` -> **Terminal (Admin)** or **PowerShell (Admin)**), `cd` into the extracted kit folder containing `tools\windows\`, and run:
 
