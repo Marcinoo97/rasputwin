@@ -46,7 +46,7 @@ function Get-FreeDriveLetter {
 function Invoke-Checked {
     param([string]$Exe, [string[]]$ArgList)
     Write-Host ">> $Exe $($ArgList -join ' ')"
-    & $Exe @ArgList
+    & $Exe @ArgList | Out-Host
     if ($LASTEXITCODE -ne 0) {
         throw "$Exe failed with exit code $LASTEXITCODE"
     }
@@ -1052,7 +1052,7 @@ vSortEditions=
         Write-Host "Running convert-UUP.cmd non-interactively to build clean $($GaBuild.Build) Retail WIMs..."
         Push-Location $convDir
         try {
-            & cmd.exe /c "convert-UUP.cmd -qedit -elevated `"$uupDir`""
+            & cmd.exe /c "convert-UUP.cmd -qedit -elevated `"$uupDir`"" | Out-Host
             if ($LASTEXITCODE -ne 0) {
                 throw "convert-UUP.cmd failed with exit code $LASTEXITCODE"
             }

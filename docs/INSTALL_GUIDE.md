@@ -45,16 +45,19 @@ RasPutWin stores UEFI NVRAM variables and firmware TPM 2.0 state safely inside t
 ## 3. Step 2 — Build the Windows 11 `26H2` USB Installer
 
 ### Option A: End-User Build (From GitHub Releases)
-1. Download **`RasPutWin-Installer-Kit-<version>.zip`** from [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases) and extract it on your Windows PC (for example, `C:\RasPutWin-Kit`), **or** clone this repository and place **`RasPutWin-Bundle-ARM64.zip`** in `tools\windows\` (or pass `-BundleZip C:\path\to\RasPutWin-Bundle-ARM64.zip`).
+1. Download **`RasPutWin-Installer-Kit-<version>.zip`** from [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases) and extract it on your Windows PC (for example, `C:\RasPutWin-Kit`, which creates a `RasPutWin-Installer-Kit-<version>` subfolder inside it), **or** clone this repository and place **`RasPutWin-Bundle-ARM64.zip`** in `tools\windows\` (or pass `-BundleZip C:\path\to\RasPutWin-Bundle-ARM64.zip`).
 2. Plug in your **16 GB – 128 GB** target USB flash drive (disconnect any other non-system USB flash drives so the safety check selects your target drive unambiguously).
-3. Open **Windows PowerShell as Administrator** (`Win + X` -> **Terminal (Admin)** or **PowerShell (Admin)**) and run:
+3. Open **Windows PowerShell as Administrator** (`Win + X` -> **Terminal (Admin)** or **PowerShell (Admin)**), `cd` into the extracted kit folder containing `tools\windows\`, and run:
 
 ```powershell
-cd C:\RasPutWin-Kit
+cd C:\RasPutWin-Kit\RasPutWin-Installer-Kit-<version>
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasputwin_media.ps1
 ```
 
-*(Fastest option: if you already downloaded an official Retail **Windows 11 `26H2` ARM64 ISO** from `microsoft.com/software-download/windows11`, pass `-IsoPath C:\Users\You\Downloads\Win11_26H2_English_Arm64.iso` to seed directly from the local ISO offline and save ~20 minutes of UUP download/conversion time.)*
+*(Fastest option: if you already downloaded an official Retail **Windows 11 `26H2` ARM64 ISO** from `microsoft.com/software-download/windows11`, pass `-IsoPath C:\Users\You\Downloads\Win11_26H2_English_Arm64.iso` to seed directly from the local ISO offline — this skips the lengthy UUP download and update-integration conversion step and can save **1–2+ hours** depending on your PC.)*
+
+> [!NOTE]
+> **Build Time Expectations:** When building from UUP (without `-IsoPath`), downloading the official Microsoft UUP packages, integrating cumulative updates into `install.wim`, injecting RasPutWin drivers, and flashing the USB stick can take **a couple of hours or more** depending on your PC's CPU/disk speed, Internet bandwidth, and USB flash drive write speed. Long stretches inside `convert-UUP.cmd` / `DISM` are normal — let the script run to completion.
 
 > [!TIP]
 > Stock Windows 11 keeps PowerShell's system-wide `ExecutionPolicy` set to `Restricted` by default. Passing `-ExecutionPolicy Bypass` on the command line runs this script for the current session only without changing your PC's security settings.
