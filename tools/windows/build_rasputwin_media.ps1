@@ -687,7 +687,23 @@ function Ensure-UupConverter {
     Ensure-DirectoryClean $convDir
     $pkgZip = Join-Path $env:TEMP "uup_conv_bootstrap.zip"
     $pkgDir = Join-Path $env:TEMP "uup_conv_bootstrap"
-    Invoke-Checked "C:\Windows\System32\curl.exe" @("-sL", "--fail", "-o", $pkgZip, "https://uupdump.net/get.php?id=$UpdateId&pack=en-us&edition=professional&autodl=2")
+    $pkgUrl = "https://uupdump.net/get.php?id=$UpdateId&pack=en-us&edition=professional&autodl=2"
+    $downloaded = $false
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        if ($attempt -gt 1) {
+            $waitSec = 6 * $attempt
+            Write-Host "UUP converter bootstrap retry $attempt/5 in ${waitSec}s ($pkgUrl)..."
+            Start-Sleep -Seconds $waitSec
+        }
+        & "C:\Windows\System32\curl.exe" -sL --fail -o $pkgZip $pkgUrl | Out-Host
+        if ($LASTEXITCODE -eq 0 -and (Test-Path $pkgZip) -and ((Get-Item $pkgZip).Length -gt 0)) {
+            $downloaded = $true
+            break
+        }
+    }
+    if (-not $downloaded) {
+        throw "Failed to download UUP converter bootstrap from $pkgUrl after 5 attempts (last curl exit code $LASTEXITCODE)"
+    }
     Ensure-DirectoryClean $pkgDir
     Expand-Archive -Path $pkgZip -DestinationPath $pkgDir -Force
     $aria2 = Resolve-Aria2Exe
