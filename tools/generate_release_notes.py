@@ -453,6 +453,7 @@ def generate_release_notes(
     tag: str,
     manifest_path: Path | None,
     sha256_path: Path | None,
+    kit_sha256: str,
     git_ref: str | None,
     is_prerelease: bool,
 ) -> str:
@@ -495,12 +496,12 @@ def generate_release_notes(
     out.extend([
         "## Quick Start (Windows 10 / 11 PC + Raspberry Pi 5)",
         "",
-        f"1. **All-in-One Installer Kit:** Download and extract **`RasPutWin-Installer-Kit-{tag}.zip`** on any Windows 10 or Windows 11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **Administrator PowerShell**:",
+        f"1. **New USB Installer Build:** Download and extract **`RasPutWin-Installer-Kit-{tag}.zip`** on any Windows 10 or Windows 11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **Administrator PowerShell**:",
         "   ```powershell",
         "   powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\windows\\build_rasputwin_media.ps1",
         "   ```",
         f"   See the **[Installation & Setup Guide](https://github.com/{repo_slug}/wiki/Installation-and-Setup-Guide)** for full walkthrough details.",
-        f"2. **In-Place UEFI Firmware Upgrade Only:** Extract **`RasPutWin-UEFI-Firmware-{tag}.zip`** onto your Raspberry Pi 5's FAT32 EFI System Partition — suspend BitLocker first if enabled (see the **[FAQ](https://github.com/{repo_slug}/wiki/FAQ)**).",
+        f"2. **In-Place Driver or UEFI Update on an Existing Pi 5:** Extract **`RasPutWin-Installer-Kit-{tag}.zip`** directly on your Raspberry Pi 5: install updated drivers from **Administrator Terminal** with `pnputil /add-driver .\\ga_bundle\\drivers_os\\*.inf /subdirs /install`, or copy `.\\ga_bundle\\uefi\\*` onto the FAT32 EFI System Partition (suspend BitLocker first if enabled — see the **[FAQ](https://github.com/{repo_slug}/wiki/FAQ)**).",
         "",
         "---",
         "",
@@ -559,8 +560,18 @@ def generate_release_notes(
 
     out.append("")
 
-    # 4. SHA-256 Checksums
-    if sha256_path and sha256_path.is_file():
+    # 4. SHA-256 Checksum
+    if kit_sha256:
+        out.extend([
+            "---",
+            "",
+            "### SHA-256 Checksum",
+            "```text",
+            f"{kit_sha256.lower()}  RasPutWin-Installer-Kit-{tag}.zip",
+            "```",
+            "",
+        ])
+    elif sha256_path and sha256_path.is_file():
         sums_txt = sha256_path.read_text(encoding="utf-8").strip()
         out.extend([
             "---",
@@ -581,7 +592,8 @@ def main() -> None:
     parser.add_argument("--repo", default="jay0lee/rasputwin", help="GitHub owner/repo slug")
     parser.add_argument("--tag", required=True, help="Release tag (e.g. v2026.12.28-0153)")
     parser.add_argument("--manifest", default="", help="Path to bundle_manifest.json")
-    parser.add_argument("--sha256sums", default="", help="Path to SHA256SUMS.txt")
+    parser.add_argument("--sha256sums", default="", help="Optional path to legacy SHA256SUMS.txt")
+    parser.add_argument("--kit-sha256", default="", help="SHA-256 hex digest of RasPutWin-Installer-Kit-<tag>.zip")
     parser.add_argument("--ref", default="", help="Optional git ref/tag to inspect instead of working tree")
     parser.add_argument("--is-prerelease", default="auto", help="'true', 'false', or 'auto'")
     parser.add_argument("--out", required=True, help="Output markdown file path")
@@ -605,6 +617,7 @@ def main() -> None:
         tag=args.tag.strip(),
         manifest_path=manifest_p,
         sha256_path=sha256_p,
+        kit_sha256=args.kit_sha256.strip(),
         git_ref=git_ref,
         is_prerelease=is_pre,
     )

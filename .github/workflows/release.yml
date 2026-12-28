@@ -133,61 +133,35 @@ jobs:
           name: RasPutWin-Bundle-ARM64
           path: dist/bundle
 
-      - name: Download built UEFI firmware
-        uses: actions/download-artifact@v8
-        with:
-          name: rasputwin-uefi-firmware-arm64
-          path: dist/firmware
-
-      - name: Download built PDB symbols
-        uses: actions/download-artifact@v8
-        with:
-          name: RasPutWin-Symbols-ARM64
-          path: dist/symbols
-
-      - name: Assemble release archives & SHA256SUMS.txt
+      - name: Assemble all-in-one RasPutWin-Installer-Kit archive
+        id: kit
         env:
           TAG: ${{ needs.prepare-version.outputs.tag }}
         run: |
           set -euo pipefail
           mkdir -p release_out
-          REL_OUT_ABS="${PWD}/release_out"
 
-          # 1. Standalone RasPutWin-Bundle-ARM64.zip
           BUNDLE_ZIP_SRC="$(find dist/bundle -name 'RasPutWin-Bundle-ARM64.zip' | head -n 1)"
-          MANIFEST_SRC="$(find dist/bundle -name 'bundle_manifest.json' | head -n 1)"
-          cp -f "${BUNDLE_ZIP_SRC}" release_out/RasPutWin-Bundle-ARM64.zip
-          cp -f "${MANIFEST_SRC}"   "release_out/bundle_manifest-${TAG}.json"
-
-          # 2. All-in-one End-User Installer Kit (unzip + run build_rasputwin_media.ps1 without cloning git repo)
           KIT_DIR="RasPutWin-Installer-Kit-${TAG}"
-          mkdir -p "stage_kit/${KIT_DIR}/tools/windows" "stage_kit/${KIT_DIR}/docs"
+          mkdir -p "stage_kit/${KIT_DIR}/ga_bundle" "stage_kit/${KIT_DIR}/tools/windows" "stage_kit/${KIT_DIR}/docs"
+
+          unzip -q "${BUNDLE_ZIP_SRC}" -d "stage_kit/${KIT_DIR}/ga_bundle"
+          test -s "stage_kit/${KIT_DIR}/ga_bundle/bundle_manifest.json"
+          test -s "stage_kit/${KIT_DIR}/ga_bundle/uefi/RPI_EFI.fd"
+
           cp -f tools/windows/build_rasputwin_media.ps1 "stage_kit/${KIT_DIR}/tools/windows/"
-          cp -f "${BUNDLE_ZIP_SRC}"                     "stage_kit/${KIT_DIR}/tools/windows/RasPutWin-Bundle-ARM64.zip"
           cp -f LICENSE THIRD_PARTY_NOTICES.md README.md "stage_kit/${KIT_DIR}/"
           cp -f docs/INSTALL_GUIDE.md docs/FAQ.md docs/DUAL_BOOT_GUIDE.md "stage_kit/${KIT_DIR}/docs/"
+
           (cd stage_kit && zip -rq "../release_out/${KIT_DIR}.zip" "${KIT_DIR}")
+          KIT_SHA256="$(sha256sum "release_out/${KIT_DIR}.zip" | awk '{print $1}')"
+          echo "${KIT_SHA256}  ${KIT_DIR}.zip"
+          echo "kit_sha256=${KIT_SHA256}" >> "${GITHUB_OUTPUT}"
 
-          # 3. Standalone UEFI + EL3 fTPM 2.0 Firmware Archive (for in-place ESP upgrades)
-          FW_STAGE_DIR="$(dirname "$(find dist/firmware -name 'RPI_EFI.fd' | head -n 1)")"
-          (cd "${FW_STAGE_DIR}" && zip -rq "${REL_OUT_ABS}/RasPutWin-UEFI-Firmware-${TAG}.zip" .)
-
-          # 4. ARM64 PDB Symbol Store Archive
-          if [ -d dist/symbols ] && [ -n "$(ls -A dist/symbols 2>/dev/null)" ]; then
-            (cd dist/symbols && zip -rq "${REL_OUT_ABS}/RasPutWin-Symbols-ARM64-${TAG}.zip" .)
-          fi
-
-          # 5. SHA256SUMS.txt
-          (cd release_out && sha256sum *.zip *.json > SHA256SUMS.txt)
-          cat release_out/SHA256SUMS.txt
-
-      - name: Attest SLSA build provenance for release artifacts
+      - name: Attest SLSA build provenance for release archive
         uses: actions/attest-build-provenance@v4
         with:
-          subject-path: |
-            release_out/RasPutWin-Bundle-ARM64.zip
-            release_out/RasPutWin-Installer-Kit-${{ needs.prepare-version.outputs.tag }}.zip
-            release_out/RasPutWin-UEFI-Firmware-${{ needs.prepare-version.outputs.tag }}.zip
+          subject-path: release_out/RasPutWin-Installer-Kit-${{ needs.prepare-version.outputs.tag }}.zip
 
       - name: Create or update GitHub Release
         env:
@@ -195,6 +169,7 @@ jobs:
           TAG: ${{ needs.prepare-version.outputs.tag }}
           TITLE: ${{ needs.prepare-version.outputs.title }}
           IS_PRERELEASE: ${{ needs.prepare-version.outputs.is_prerelease }}
+          KIT_SHA256: ${{ steps.kit.outputs.kit_sha256 }}
         run: |
           set -euo pipefail
 
@@ -202,14 +177,14 @@ jobs:
             --repo-root . \
             --repo "${GITHUB_REPOSITORY}" \
             --tag "${TAG}" \
-            --manifest "release_out/bundle_manifest-${TAG}.json" \
-            --sha256sums "release_out/SHA256SUMS.txt" \
+            --manifest "stage_kit/RasPutWin-Installer-Kit-${TAG}/ga_bundle/bundle_manifest.json" \
+            --kit-sha256 "${KIT_SHA256}" \
             --is-prerelease "${IS_PRERELEASE}" \
             --out release_notes.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Updating existing release ${TAG}..."
-            gh release upload "${TAG}" release_out/* --clobber
+            gh release upload "${TAG}" "release_out/RasPutWin-Installer-Kit-${TAG}.zip" --clobber
             if [ "${IS_PRERELEASE}" = "true" ]; then
               gh release edit "${TAG}" --title "${TITLE}" --notes-file release_notes.md --prerelease
             else
@@ -222,7 +197,7 @@ jobs:
             else
               CREATE_FLAGS+=(--latest)
             fi
-            gh release create "${TAG}" release_out/* "${CREATE_FLAGS[@]}"
+            gh release create "${TAG}" "release_out/RasPutWin-Installer-Kit-${TAG}.zip" "${CREATE_FLAGS[@]}"
           fi
 
           REL_URL="$(gh release view "${TAG}" --json url --jq .url)"
@@ -280,29 +255,31 @@ jobs:
           gh release view "${TAG}" --json tagName,isDraft,isPrerelease,assets
 
           mkdir -p verify_rel
-          gh release download "${TAG}" --dir verify_rel
+          KIT_ZIP="verify_rel/RasPutWin-Installer-Kit-${TAG}.zip"
+          gh release download "${TAG}" --pattern "RasPutWin-Installer-Kit-${TAG}.zip" --dir verify_rel
+          if [ ! -s "${KIT_ZIP}" ]; then
+            echo "FATAL: Required release asset missing or empty: ${KIT_ZIP}" >&2
+            exit 1
+          fi
 
-          for req in \
-            "verify_rel/RasPutWin-Bundle-ARM64.zip" \
-            "verify_rel/RasPutWin-Installer-Kit-${TAG}.zip" \
-            "verify_rel/RasPutWin-UEFI-Firmware-${TAG}.zip" \
-            "verify_rel/SHA256SUMS.txt"; do
-            if [ ! -s "${req}" ]; then
-              echo "FATAL: Required release asset missing or empty: ${req}" >&2
-              exit 1
-            fi
-          done
-
-          echo "=== Verifying cryptographic SHA-256 integrity of all release assets ==="
-          (cd verify_rel && sha256sum -c SHA256SUMS.txt)
+          echo "=== Verifying archive & SHA-256 integrity of RasPutWin-Installer-Kit-${TAG}.zip ==="
+          KIT_SHA256="$(sha256sum "${KIT_ZIP}" | awk '{print $1}')"
+          EXPECTED_DIGEST="$(gh release view "${TAG}" --json assets --jq ".assets[] | select(.name == \"RasPutWin-Installer-Kit-${TAG}.zip\") | .digest // empty")"
+          if [ -n "${EXPECTED_DIGEST}" ] && [ "${EXPECTED_DIGEST}" != "sha256:${KIT_SHA256}" ]; then
+            echo "FATAL: SHA-256 digest mismatch! GitHub=${EXPECTED_DIGEST}, actual=sha256:${KIT_SHA256}" >&2
+            exit 1
+          fi
+          unzip -q "${KIT_ZIP}" -d verify_rel/unpacked
+          MANIFEST_PATH="$(find verify_rel/unpacked -name 'bundle_manifest.json' | head -n 1)"
+          test -s "${MANIFEST_PATH}"
 
           python3 ./tools/generate_release_notes.py \
             --repo-root . \
             --repo "${GITHUB_REPOSITORY}" \
             --tag "${TAG}" \
             --ref "${TAG}" \
-            --manifest "verify_rel/bundle_manifest-${TAG}.json" \
-            --sha256sums "verify_rel/SHA256SUMS.txt" \
+            --manifest "${MANIFEST_PATH}" \
+            --kit-sha256 "${KIT_SHA256}" \
             --is-prerelease false \
             --out release_notes.md
 
@@ -317,7 +294,7 @@ jobs:
           {
             echo "### Promoted Release to Latest GA: [${TAG}](${REL_URL})"
             echo ""
-            echo "All release archives passed \`SHA256SUMS.txt\` verification prior to promotion."
+            echo "Verified \`RasPutWin-Installer-Kit-${TAG}.zip\` (\`sha256:${KIT_SHA256}\`) prior to promotion."
           } >> "${GITHUB_STEP_SUMMARY}"
 
           git fetch origin main

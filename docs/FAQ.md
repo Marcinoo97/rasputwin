@@ -164,14 +164,14 @@ A few normal maintenance notes to keep in mind:
 
 ### How do I update RasPutWin drivers and firmware later?
 
-When a new RasPutWin release bundle is published on [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases/latest):
+When a new **`RasPutWin-Installer-Kit-<version>.zip`** release is published on [GitHub Releases](https://github.com/jay0lee/RasPutWin/releases/latest), extract it on your Raspberry Pi 5:
 
 - **Drivers:** Install updated signed driver packages from an Administrator Terminal with:
   ```powershell
-  pnputil /add-driver <path>\*.inf /subdirs /install
+  pnputil /add-driver <extracted-kit>\ga_bundle\drivers_os\*.inf /subdirs /install
   ```
   Boot-critical drivers such as the NVMe and RP1 bus drivers apply on the next reboot.
-- **UEFI Firmware:** Replace RPI_EFI.fd — and any updated config.txt or device tree files noted in the release notes — on the FAT32 EFI System Partition.
+- **UEFI Firmware:** Copy `<extracted-kit>\ga_bundle\uefi\RPI_EFI.fd` — and any updated `config.txt` or device tree files noted in the release notes — onto the FAT32 EFI System Partition.
 - **Verify:** Run `C:\Windows\RasPutWin\rasputwin_diag.exe` as Administrator after rebooting to confirm all 18 hardware subsystems pass.
 
 ### Does BitLocker work with the Firmware TPM 2.0?

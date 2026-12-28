@@ -271,7 +271,7 @@ jobs:
           name: RasPutWin-Symbols-ARM64
           path: SymStore/
           if-no-files-found: warn
-          retention-days: 30
+          retention-days: 90
 
       - name: Upload ARM64 Hardware Verification Test Suite
         uses: actions/upload-artifact@v7
