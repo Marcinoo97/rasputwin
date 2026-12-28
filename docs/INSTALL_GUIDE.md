@@ -54,10 +54,12 @@ cd C:\RasPutWin-Kit\RasPutWin-Installer-Kit-<version>
 powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasputwin_media.ps1
 ```
 
-*(Fastest option: if you already downloaded an official Retail **Windows 11 `26H2` ARM64 ISO** from `microsoft.com/software-download/windows11`, pass `-IsoPath C:\Users\You\Downloads\Win11_26H2_English_Arm64.iso` to seed directly from the local ISO offline — this skips the lengthy UUP download and update-integration conversion step and can save **1–2+ hours** depending on your PC.)*
+*(Fastest way to get a pre-updated image: if you already downloaded an official Retail **Windows 11 `26H2` ARM64 ISO** from `microsoft.com/software-download/windows11`, pass `-IsoPath C:\Users\You\Downloads\Win11_26H2_English_Arm64.iso` to seed directly from the local ISO offline.)*
 
 > [!NOTE]
-> **Build Time Expectations:** When building from UUP (without `-IsoPath`), downloading the official Microsoft UUP packages, integrating cumulative updates into `install.wim`, injecting RasPutWin drivers, and flashing the USB stick can take **a couple of hours or more** depending on your PC's CPU/disk speed, Internet bandwidth, and USB flash drive write speed. Long stretches inside `convert-UUP.cmd` / `DISM` are normal — let the script run to completion.
+> **Build Time vs. Post-Install Windows Updates:**
+> - **Default (fast base build, ~15–25 min):** Downloads only the core Windows 11 ARM64 base packages (~2.6 GB) and skips offline cumulative-update slipstreaming. This builds the USB installer much faster, with the tradeoff that Windows will need to download and install multiple cumulative updates via **Windows Update** after first boot (which also takes time on the Raspberry Pi 5).
+> - **Offline updates (`-IncludeUpdates`, ~2+ hours):** Pass `-IncludeUpdates` to download and slipstream the latest Microsoft cumulative updates directly into the USB installer (`build_rasputwin_media.ps1 -IncludeUpdates`). Building the USB stick takes **a couple of hours or more** depending on your PC's CPU/disk speed and USB flash drive write speed, but reduces post-install update time on the Pi 5.
 
 > [!TIP]
 > Stock Windows 11 keeps PowerShell's system-wide `ExecutionPolicy` set to `Restricted` by default. Passing `-ExecutionPolicy Bypass` on the command line runs this script for the current session only without changing your PC's security settings.

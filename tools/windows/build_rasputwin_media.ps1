@@ -15,6 +15,7 @@ param(
     [ValidateSet("", "Home", "Pro", "Home+Pro", "All")]
     [string]$Edition = "",
     [switch]$RefreshBaseMedia,
+    [switch]$IncludeUpdates,
     [switch]$SkipUsbFlash,
     [switch]$ResumeFromWorkDir,
     [switch]$UsbOnly,
@@ -868,12 +869,14 @@ function Ensure-RetailGaBaseMedia {
         [pscustomobject]$GaBuild,
         [pscustomobject]$EditionSpec,
         [string]$MediaRootDir,
-        [switch]$ForceRefresh
+        [switch]$ForceRefresh,
+        [switch]$IncludeUpdates
     )
 
-    $baseDir = Join-Path $MediaRootDir "Win11_GA_$($GaBuild.Build)_$($EditionSpec.CacheTag)_Arm64"
-    # Reuse legacy Pro cache path if present when building Pro
-    if ($EditionSpec.Name -eq "Pro" -and -not (Test-Path $baseDir)) {
+    $cacheSuffix = if ($IncludeUpdates) { "Arm64" } else { "Arm64_Base" }
+    $baseDir = Join-Path $MediaRootDir "Win11_GA_$($GaBuild.Build)_$($EditionSpec.CacheTag)_$cacheSuffix"
+    # Reuse legacy Pro cache path if present when building Pro with -IncludeUpdates
+    if ($IncludeUpdates -and $EditionSpec.Name -eq "Pro" -and -not (Test-Path $baseDir)) {
         $legacyProDir = Join-Path $MediaRootDir "Win11_GA_$($GaBuild.Build)_Arm64"
         if (Test-Path "$legacyProDir\base_install.wim") {
             $baseDir = $legacyProDir
@@ -951,7 +954,7 @@ function Ensure-RetailGaBaseMedia {
     if (-not $ForceRefresh) {
         $existingOut = Get-ChildItem -Path $convDir -Directory -ErrorAction SilentlyContinue |
             Where-Object {
-                $_.Name -like "$($GaBuild.Build)*" -and
+                ($_.Name -eq "ISOFOLDER" -or $_.Name -match '^26[123]\d\d\.') -and
                 (Test-Path (Join-Path $_.FullName "sources\install.wim")) -and
                 (Test-Path (Join-Path $_.FullName "sources\boot.wim"))
             } |
@@ -980,20 +983,29 @@ function Ensure-RetailGaBaseMedia {
                 }
             }
         }
+        $skippedUpdates = 0
         $ariaLines = New-Object System.Collections.Generic.List[string]
         foreach ($entry in $mergedFiles.GetEnumerator()) {
             $fName = $entry.Key
             $fInfo = $entry.Value
+            if (-not $IncludeUpdates -and $fName -match '^Windows11\.0-KB.*\.(msu|cab)$') {
+                $skippedUpdates++
+                continue
+            }
             $ariaLines.Add($fInfo.url)
             $ariaLines.Add("  out=$fName")
             if ($fInfo.sha1) {
                 $ariaLines.Add("  checksum=sha-1=$($fInfo.sha1)")
             }
         }
+        if ($skippedUpdates -gt 0) {
+            Write-Host "Fast base-media mode (default): skipping $skippedUpdates optional cumulative update packages (Windows Update will install them after setup). Pass -IncludeUpdates to slipstream them offline."
+        }
         $ariaInput = Join-Path $baseDir "aria2_uup.txt"
         [System.IO.File]::WriteAllLines($ariaInput, $ariaLines, (New-Object System.Text.UTF8Encoding($false)))
 
-        Write-Host "Downloading $($mergedFiles.Count) official Microsoft UUP files via aria2c..."
+        $dlCount = $mergedFiles.Count - $skippedUpdates
+        Write-Host "Downloading $dlCount official Microsoft UUP files via aria2c..."
         Invoke-Checked $aria2 @(
             "--no-conf", "--console-log-level=warn", "--summary-interval=30",
             "-x16", "-s16", "-j8", "--continue=true", "--check-integrity=true",
@@ -1002,14 +1014,15 @@ function Ensure-RetailGaBaseMedia {
         )
 
         Get-ChildItem -Path $convDir -Directory -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -eq "ISOFOLDER" -or $_.Name -like "$($GaBuild.Build)*" } |
+            Where-Object { $_.Name -eq "ISOFOLDER" -or $_.Name -match '^26[123]\d\d\.' } |
             ForEach-Object { Remove-Item $_.FullName -Recurse -Force }
         if (Test-Path "$convDir\UUPs") { Remove-Item "$convDir\UUPs\*" -Recurse -Force -ErrorAction SilentlyContinue }
 
+        $addUpdatesVal = if ($IncludeUpdates) { "1" } else { "0" }
         $convCfg = @"
 [convert-UUP]
 AutoStart    =1
-AddUpdates   =1
+AddUpdates   =$addUpdatesVal
 Cleanup      =0
 ResetBase    =0
 NetFx3       =0
@@ -1062,7 +1075,7 @@ vSortEditions=
 
         $outCand = Get-ChildItem -Path $convDir -Directory -ErrorAction SilentlyContinue |
             Where-Object {
-                ($_.Name -eq "ISOFOLDER" -or $_.Name -like "$($GaBuild.Build)*") -and
+                ($_.Name -eq "ISOFOLDER" -or $_.Name -match '^26[123]\d\d\.') -and
                 (Test-Path (Join-Path $_.FullName "sources\install.wim")) -and
                 (Test-Path (Join-Path $_.FullName "sources\boot.wim"))
             } |
@@ -1082,11 +1095,13 @@ vSortEditions=
 
     $imgs = @(Get-WindowsImage -ImagePath $convInstallWim)
     if ($imgs.Count -eq 0) { throw "No images found inside $convInstallWim" }
+    $expectedVerRegex = if ($IncludeUpdates) { 'Version\s*:\s*10\.0\.263\d\d' } else { 'Version\s*:\s*10\.0\.26[123]\d\d' }
+    $expectedVerLabel = if ($IncludeUpdates) { 'Windows 11 26H2 (10.0.263xx)' } else { 'Windows 11 24H2/25H2/26H2 Germanium (10.0.26xxx)' }
     foreach ($img in $imgs) {
         $wimInfo = (& dism.exe /Get-WimInfo /WimFile:$convInstallWim /Index:$($img.ImageIndex)) -join "`n"
         Write-Host "Verified index $($img.ImageIndex): $($img.ImageName)"
-        if ($wimInfo -notmatch 'Version\s*:\s*10\.0\.263\d\d') {
-            throw "Converted install.wim index $($img.ImageIndex) is NOT Windows 11 26H2 (10.0.263xx)! Output:`n$wimInfo"
+        if ($wimInfo -notmatch $expectedVerRegex) {
+            throw "Converted install.wim index $($img.ImageIndex) is NOT $expectedVerLabel! Output:`n$wimInfo"
         }
     }
 
@@ -1160,7 +1175,7 @@ if (-not $canResume) {
         if ([version]$gaBuild.Build -lt [version]"26300.1") {
             throw "Refusing to build legacy release $($gaBuild.Build); require >= 26300.1 (26H2)"
         }
-        $baseMedia = Ensure-RetailGaBaseMedia -GaBuild $gaBuild -EditionSpec $editionSpec -MediaRootDir $MediaDir -ForceRefresh:$RefreshBaseMedia
+        $baseMedia = Ensure-RetailGaBaseMedia -GaBuild $gaBuild -EditionSpec $editionSpec -MediaRootDir $MediaDir -ForceRefresh:$RefreshBaseMedia -IncludeUpdates:$IncludeUpdates
     }
 }
 

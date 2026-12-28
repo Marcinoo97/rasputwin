@@ -114,8 +114,8 @@ Once the USB flash drive is created, everything else happens directly on the Ras
 
 No, it is optional:
 
-- **Automatic:** Running [build_rasputwin_media.ps1](../tools/windows/build_rasputwin_media.ps1) with no ISO argument downloads the latest stable Retail GA Windows 11 26H2 ARM64 UUP packages directly from Microsoft servers and builds clean WIM images automatically. Expect the full build (UUP download, cumulative-update integration, driver injection, and USB flashing) to take **a couple of hours or more** depending on your PC and USB drive speed.
-- **Faster — Bring Your Own ISO:** If you already downloaded an official Retail Windows 11 26H2 ARM64 ISO from [Microsoft's Windows 11 download page](https://www.microsoft.com/software-download/windows11), pass `-IsoPath C:\path\to\Win11_26H2_Arm64.iso` to skip the UUP download and conversion step and save **1–2+ hours**.
+- **Automatic (fast base build, ~15–25 min):** Running [build_rasputwin_media.ps1](../tools/windows/build_rasputwin_media.ps1) with no ISO argument downloads the core Retail GA Windows 11 ARM64 base packages (~2.6 GB) and skips offline cumulative-update integration so the USB stick builds quickly, at the tradeoff of needing multiple **Windows Updates** after first boot (which also takes time on the Pi 5). Pass `-IncludeUpdates` if you prefer to slipstream cumulative updates offline into the USB installer instead (expect **a couple of hours or more** depending on your PC and USB drive speed).
+- **Bring Your Own ISO:** If you already downloaded an official Retail Windows 11 26H2 ARM64 ISO from [Microsoft's Windows 11 download page](https://www.microsoft.com/software-download/windows11), pass `-IsoPath C:\path\to\Win11_26H2_Arm64.iso` for the fastest way to get an already-updated image without UUP conversion.
 
 ### Why is a Pi 5 bootloader EEPROM dated 2026-12-02 or newer required?
 
