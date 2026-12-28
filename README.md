@@ -44,7 +44,7 @@ For unsupported interfaces such as MIPI cameras, DSI panels, and S3 sleep, see t
 ## Getting Started
 
 - **Prepare the Raspberry Pi 5:** Update the onboard bootloader EEPROM with Raspberry Pi Imager so NVMe boot and UEFI storage are ready.
-- **Create the USB installer:** Run the included media builder on any Windows 10 or Windows 11 PC using a 16 GB or larger USB 3 flash drive.
+- **Create the USB installer:** Run the included media builder on a 64-bit Windows 10 (22H2+) or Windows 11 PC using a 16 GB or larger USB 3 flash drive.
 - **Install Windows 11:** Boot the Raspberry Pi 5 from USB and install Windows 11 onto your NVMe SSD or USB SSD through standard Microsoft Windows Setup.
 
 Follow the **[Installation & Setup Guide](docs/INSTALL_GUIDE.md)** for full prerequisites and step-by-step instructions, or the **[Dual-Boot Guide](docs/DUAL_BOOT_GUIDE.md)** to share a single NVMe drive with Raspberry Pi OS.

@@ -106,7 +106,10 @@ RasPutWin releases use UTC datetime tags in `vYYYY.MM.DD-HHMM` format — for ex
 
 ### Why do I need a Windows PC to build the USB installer?
 
-Building the bootable installer uses Windows' built-in DISM and DiskPart tools to assemble boot.wim and install.wim and offline-inject the RasPutWin ARM64 driver stack into both WinPE and the target Windows 11 image. Any standard Windows 10 or Windows 11 PC — x64 or ARM64 — works. You do not need Visual Studio, the WDK, or third-party package managers like Chocolatey.
+Building the bootable installer uses Windows' built-in DISM, DiskPart, PowerShell 5.1, and `curl.exe` tools to assemble `boot.wim` and `install.wim`, offline-inject the RasPutWin ARM64 driver stack into both WinPE and the target Windows 11 image, and create a dual-partition removable USB flash drive (`RPI5_BOOT` FAT32 + `WIN11_SETUP` NTFS). You do not need Visual Studio, the WDK, or third-party package managers like Chocolatey.
+
+- **Minimum supported OS:** **64-bit Windows 10, version 22H2 (Build 19045) or newer**, or **Windows 11** (x64 or ARM64). Windows 11 is recommended, especially if you pass `-IncludeUpdates` to slipstream cumulative updates offline.
+- **Will Windows 7 or Windows 8/8.1 work?** **No.** Windows 7, Windows 8/8.1, 32-bit Windows, and early Windows 10 builds (`< 1803`) are not supported — the builder requires 64-bit Windows (for `aria2c`), native multi-partition removable USB support (added in Windows 10 `1703`), inbox `C:\Windows\System32\curl.exe` (added in Windows 10 `1803`), PowerShell 5.1 Storage/PKI/DISM/Archive cmdlets, and modern DISM + TLS 1.2+ support.
 
 Once the USB flash drive is created, everything else happens directly on the Raspberry Pi 5 just like installing Windows on a regular PC.
 

@@ -19,7 +19,9 @@ This guide walks through building a bootable **Retail GA Windows 11 ARM64 (`26H2
 - **Display & Input:** Micro-HDMI to HDMI cable (connected to `HDMI0`, closest to the USB-C power port) + USB keyboard and mouse.
 
 ### Windows Build PC (to create the USB stick)
-- Any **Windows 10 or Windows 11** PC (x64 or ARM64) with Administrator rights, an Internet connection, and **~25 GB of free disk space**.
+- **OS:** **64-bit Windows 10, version 22H2 (Build 19045) or newer**, or **Windows 11** (x64 or ARM64; Windows 11 recommended, especially if using `-IncludeUpdates`).
+  - *Not supported:* Windows 7, Windows 8/8.1, 32-bit Windows, and Windows 10 versions older than `1803` (the media builder requires 64-bit Windows, multi-partition removable USB support from Windows 10 `1703+`, inbox `curl.exe` from `1803+`, PowerShell 5.1 Storage/PKI/DISM/Archive cmdlets, and modern DISM).
+- **Permissions & Resources:** Administrator rights, an Internet connection, and **~25 GB of free disk space**.
 
 ---
 
