@@ -145,7 +145,20 @@ jobs:
           KIT_DIR="RasPutWin-Installer-Kit-${TAG}"
           mkdir -p "stage_kit/${KIT_DIR}/ga_bundle" "stage_kit/${KIT_DIR}/tools/windows" "stage_kit/${KIT_DIR}/docs"
 
-          unzip -q "${BUNDLE_ZIP_SRC}" -d "stage_kit/${KIT_DIR}/ga_bundle"
+          python3 - "${BUNDLE_ZIP_SRC}" "stage_kit/${KIT_DIR}/ga_bundle" << 'PY'
+          import sys, zipfile
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(src) as zf:
+              for info in zf.infolist():
+                  rel = info.filename.replace("\\", "/").lstrip("/")
+                  if not rel or rel.endswith("/"):
+                      continue
+                  out = (dst / rel).resolve()
+                  assert str(out).startswith(str(dst) + "/"), f"Unsafe zip path: {info.filename}"
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  out.write_bytes(zf.read(info))
+          PY
           test -s "stage_kit/${KIT_DIR}/ga_bundle/bundle_manifest.json"
           test -s "stage_kit/${KIT_DIR}/ga_bundle/uefi/RPI_EFI.fd"
 
@@ -269,7 +282,22 @@ jobs:
             echo "FATAL: SHA-256 digest mismatch! GitHub=${EXPECTED_DIGEST}, actual=sha256:${KIT_SHA256}" >&2
             exit 1
           fi
-          unzip -q "${KIT_ZIP}" -d verify_rel/unpacked
+          python3 - "${KIT_ZIP}" "verify_rel/unpacked" << 'PY'
+          import sys, zipfile
+          from pathlib import Path
+          src, dst = Path(sys.argv[1]), Path(sys.argv[2]).resolve()
+          with zipfile.ZipFile(src) as zf:
+              bad = zf.testzip()
+              assert bad is None, f"Corrupt entry in {src}: {bad}"
+              for info in zf.infolist():
+                  rel = info.filename.replace("\\", "/").lstrip("/")
+                  if not rel or rel.endswith("/"):
+                      continue
+                  out = (dst / rel).resolve()
+                  assert str(out).startswith(str(dst) + "/"), f"Unsafe zip path: {info.filename}"
+                  out.parent.mkdir(parents=True, exist_ok=True)
+                  out.write_bytes(zf.read(info))
+          PY
           MANIFEST_PATH="$(find verify_rel/unpacked -name 'bundle_manifest.json' | head -n 1)"
           test -s "${MANIFEST_PATH}"
 

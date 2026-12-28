@@ -292,7 +292,25 @@ if ($CreateZip) {
         $ZipOutputPath = Join-Path (Split-Path $BundleDir -Parent) "RasPutWin-Bundle-ARM64.zip"
     }
     if (Test-Path $ZipOutputPath) { Remove-Item -LiteralPath $ZipOutputPath -Force }
-    Compress-Archive -Path "$BundleDir\*" -DestinationPath $ZipOutputPath -CompressionLevel Optimal
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zipFs = [System.IO.File]::Open($ZipOutputPath, [System.IO.FileMode]::Create)
+    try {
+        $zipArch = New-Object System.IO.Compression.ZipArchive($zipFs, [System.IO.Compression.ZipArchiveMode]::Create, $false)
+        try {
+            $bundlePrefixLen = $BundleDir.TrimEnd('\').Length + 1
+            foreach ($bf in (Get-ChildItem -Path $BundleDir -Recurse -File | Sort-Object FullName)) {
+                $entryName = $bf.FullName.Substring($bundlePrefixLen) -replace '\\', '/'
+                [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
+                    $zipArch, $bf.FullName, $entryName, [System.IO.Compression.CompressionLevel]::Optimal
+                )
+            }
+        } finally {
+            $zipArch.Dispose()
+        }
+    } finally {
+        $zipFs.Dispose()
+    }
     $zipItem = Get-Item -LiteralPath $ZipOutputPath
     $zipHash = (Get-FileHash -LiteralPath $ZipOutputPath -Algorithm SHA256).Hash
     Write-Host "Created standalone bundle archive: $($zipItem.FullName) ($([math]::Round($zipItem.Length / 1MB, 2)) MB, SHA256=$zipHash)" -ForegroundColor Green
