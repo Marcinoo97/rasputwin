@@ -26,9 +26,10 @@ struct EspConfigTxtSettings {
     bool        uart2ndStage        = true;   // uart_2ndstage=1
     bool        hasUart2ndStage     = false;
 
-    // Optional Raspberry Pi 5 overclocking directives (0 = unset / stock defaults).
+    // Optional Raspberry Pi 5 CPU/GPU clock profile directives (0 = unset / 2400 MHz stock default).
+    // Supports both passive-cooling underclocking (e.g. 1500/1800/2000 MHz) and overclocking.
     // Never modifies force_turbo so no irreversible OTP fuses are burned.
-    int         armFreqMhz          = 0;      // arm_freq=<MHz> (stock 2400)
+    int         armFreqMhz          = 0;      // arm_freq=<MHz> (default 2400)
     bool        hasArmFreq          = false;
     int         gpuFreqMhz          = 0;      // gpu_freq=<MHz> (stock 800-910)
     bool        hasGpuFreq          = false;

@@ -898,6 +898,7 @@ void AppContext::LoadPreviewMockData() {
     hw.mbox.ThrottledFlags = 0UL;
     hw.hasBcmGioA          = true;
     hw.actLedOn            = true;
+    ResolveBoardIdentity(hw);
 
     uefiLoaded              = true;
     uefi.hasEepromInfo      = true;

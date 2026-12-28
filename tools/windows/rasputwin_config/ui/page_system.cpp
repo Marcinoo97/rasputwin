@@ -16,37 +16,47 @@ namespace {
 
 static constexpr int kIdBtnCopySerial  = 1101;
 static constexpr int kIdTglActLed      = 1102;
-static constexpr int kIdComboOverclock = 1103;
+static constexpr int kIdComboClock     = 1103;
 static constexpr int kIdBtnResetUefi   = 1104;
 static constexpr UINT_PTR kLiveTimerId = 1;
 
-struct OverclockPreset {
+static constexpr int kDefaultArmFreqMhz = 2400;
+
+struct ClockPreset {
     const wchar_t* label;
-    int            armFreqMhz;
+    int            armFreqMhz;         // 0 = Default (2400 MHz stock; removes arm_freq from config.txt)
     int            gpuFreqMhz;
     int            overVoltageDeltaUv;
 };
 
-static const OverclockPreset kOcPresets[] = {
-    { L"Stock (2400 MHz \u2014 Default)",            0,    0,     0 },
-    { L"Mild (2600 MHz, GPU 900, +25 mV)",        2600,  900, 25000 },
-    { L"Performance (2800 MHz, GPU 950, +50 mV)", 2800,  950, 50000 },
-    { L"Extreme (3000 MHz, GPU 1000, +50 mV)",    3000, 1000, 50000 },
+static const ClockPreset kClockPresets[] = {
+    { L"Underclock \u2014 Eco Passive (1500 MHz)",         1500,    0,     0 },
+    { L"Underclock \u2014 Cool Passive (1800 MHz)",        1800,    0,     0 },
+    { L"Underclock \u2014 Balanced Passive (2000 MHz)",    2000,    0,     0 },
+    { L"Default \u2014 2400 MHz (Stock)",                     0,    0,     0 },
+    { L"Overclock \u2014 Mild (2600 MHz, GPU 900)",        2600,  900, 25000 },
+    { L"Overclock \u2014 Performance (2800 MHz, GPU 950)", 2800,  950, 50000 },
+    { L"Overclock \u2014 Extreme (3000 MHz, GPU 1000)",    3000, 1000, 50000 },
 };
 
-int MatchOverclockPreset(int armMhz, int gpuMhz, int ovUv) {
-    if (armMhz <= 0 && gpuMhz <= 0 && ovUv == 0) {
-        return 0;
+static constexpr int kDefaultClockPresetIdx = 3;
+
+int MatchClockPreset(int armMhz, int gpuMhz, int ovUv) {
+    if ((armMhz <= 0 || armMhz == kDefaultArmFreqMhz) && gpuMhz <= 0 && ovUv == 0) {
+        return kDefaultClockPresetIdx;
     }
-    for (int i = 1; i < static_cast<int>(std::size(kOcPresets)); ++i) {
-        if (kOcPresets[i].armFreqMhz == armMhz &&
-            kOcPresets[i].gpuFreqMhz == gpuMhz &&
-            kOcPresets[i].overVoltageDeltaUv == ovUv)
+    for (int i = 0; i < static_cast<int>(std::size(kClockPresets)); ++i) {
+        if (i == kDefaultClockPresetIdx) {
+            continue;
+        }
+        if (kClockPresets[i].armFreqMhz == armMhz &&
+            kClockPresets[i].gpuFreqMhz == gpuMhz &&
+            kClockPresets[i].overVoltageDeltaUv == ovUv)
         {
             return i;
         }
     }
-    return static_cast<int>(std::size(kOcPresets)); // Custom
+    return static_cast<int>(std::size(kClockPresets)); // Custom
 }
 
 struct SystemPageState {
@@ -54,10 +64,10 @@ struct SystemPageState {
     PageScrollState scroll;
     HWND            btnCopy      = nullptr;
     HWND            tglActLed    = nullptr;
-    HWND            comboOc      = nullptr;
+    HWND            comboClock   = nullptr;
     HWND            btnReset     = nullptr;
-    int             lastOcSel    = 0;
-    bool            hasCustomOc  = false;
+    int             lastClockSel = kDefaultClockPresetIdx;
+    bool            hasCustomClk = false;
     bool            syncingUi    = false;
 };
 
@@ -92,13 +102,13 @@ std::vector<CardSectionDesc> BuildSystemCards(const AppContext& app) {
     identity.header = L"Raspberry Pi";
     identity.topY   = 78;
 
-    std::wstring modelStr = L"Raspberry Pi 5";
-    std::wstring serialStr = L"Unavailable";
-    if (hw.hasMbox) {
-        PiBoardInfo bi = DecodePiBoardRevision(hw.mbox.BoardRevision);
-        modelStr  = Utf8ToWide(bi.summary);
-        serialStr = FormatSerialLowerHex(hw.mbox.BoardSerial);
-    }
+    const std::wstring modelStr    = hw.modelDisplay.empty() ? L"Raspberry Pi 5" : hw.modelDisplay;
+    const std::wstring boardRevStr = hw.boardRevDisplay.empty() ? L"Unavailable" : hw.boardRevDisplay;
+    const ValueTone    boardRevTone= hw.boardRevDisplay.empty() ? ValueTone::Muted : ValueTone::Normal;
+    const std::wstring memoryStr   = hw.memoryDisplay.empty() ? L"Unavailable" : hw.memoryDisplay;
+    const ValueTone    memoryTone  = hw.memoryDisplay.empty() ? ValueTone::Muted : ValueTone::Normal;
+    const std::wstring serialStr   = FormatSerialLowerHex(hw.boardSerial);
+    const ValueTone    serialTone  = (hw.boardSerial != 0ULL) ? ValueTone::Normal : ValueTone::Muted;
 
     std::wstring bootloaderStr = L"Unknown";
     if (app.uefiLoaded && app.uefi.hasEepromInfo && app.uefi.eepromInfo.EepromEpoch != 0u) {
@@ -116,7 +126,9 @@ std::vector<CardSectionDesc> BuildSystemCards(const AppContext& app) {
 
     identity.rows = {
         { L"Model",            L"", modelStr,      ValueTone::Normal, 36, 0  },
-        { L"Serial Number",    L"", serialStr,     ValueTone::Muted,  36, 76 },
+        { L"Board Revision",   L"", boardRevStr,   boardRevTone,      36, 0  },
+        { L"Memory",           L"", memoryStr,     memoryTone,        36, 0  },
+        { L"Serial Number",    L"", serialStr,     serialTone,        36, 76 },
         { L"Bootloader",       L"", bootloaderStr, ValueTone::Normal, 36, 0  },
         { L"UEFI Secure Boot", L"", secBootStr,    secTone,           36, 0  },
     };
@@ -124,7 +136,7 @@ std::vector<CardSectionDesc> BuildSystemCards(const AppContext& app) {
     // Card 2: Live Status
     CardSectionDesc live;
     live.header = L"Live Status";
-    live.topY   = 258;
+    live.topY   = 330;
 
     std::wstring tempStr  = L"Unavailable";
     std::wstring clockStr = L"Unavailable";
@@ -135,7 +147,9 @@ std::vector<CardSectionDesc> BuildSystemCards(const AppContext& app) {
         swprintf_s(tBuf, L"%.1f \u00B0C", static_cast<double>(hw.mbox.SocTempMilliC) / 1000.0);
         ULONG curMhz = hw.mbox.ArmClockHz / 1000000UL;
         ULONG maxMhz = hw.mbox.ArmMaxClockHz / 1000000UL;
-        if (maxMhz > 2400UL) {
+        if (maxMhz > 0UL && maxMhz < 2400UL) {
+            swprintf_s(cBuf, L"%lu MHz (capped at %lu MHz)", curMhz, maxMhz);
+        } else if (maxMhz > 2400UL) {
             swprintf_s(cBuf, L"%lu MHz (max %lu MHz)", curMhz, maxMhz);
         } else {
             swprintf_s(cBuf, L"%lu MHz", curMhz);
@@ -154,11 +168,11 @@ std::vector<CardSectionDesc> BuildSystemCards(const AppContext& app) {
     // Card 3: Board & Firmware
     CardSectionDesc board;
     board.header = L"Board";
-    board.topY   = 402;
+    board.topY   = 474;
     board.rows   = {
-        { L"Activity LED",           L"Onboard green status LED (applies immediately)",                               L"", ValueTone::Normal, 52, 56  },
-        { L"Overclocking",           L"CPU / GPU boost via config.txt (active cooling & 27 W PSU required; risky)",   L"", ValueTone::Normal, 52, 266 },
-        { L"UEFI Firmware Defaults", L"Reset UEFI settings & boot entries (preserves fTPM 2.0 / BitLocker)",          L"", ValueTone::Normal, 52, 146 },
+        { L"Activity LED",           L"Onboard green status LED (applies immediately)",                      L"", ValueTone::Normal, 52, 56  },
+        { L"CPU Clock Speed",        L"Passive underclock or boost via config.txt (2400 MHz default)",       L"", ValueTone::Normal, 52, 300 },
+        { L"UEFI Firmware Defaults", L"Reset UEFI settings & boot entries (preserves fTPM 2.0 / BitLocker)", L"", ValueTone::Normal, 52, 146 },
     };
 
     return { identity, live, board };
@@ -177,8 +191,8 @@ void LayoutSystemControls(HWND hwnd, SystemPageState* st) {
     GetCardBounds(rc, t, left, right);
     int hPad = Sx(t, 18);
 
-    // Card 1 Row 1: Serial Copy button
-    int serialRowTop = Sx(t, 78 + 24 + 36) - sy;
+    // Card 1 Row 3: Serial Copy button
+    int serialRowTop = Sx(t, 78 + 24 + 3 * 36) - sy;
     if (st->btnCopy != nullptr) {
         MoveWindow(st->btnCopy,
                    right - hPad - Sx(t, 66),
@@ -187,7 +201,7 @@ void LayoutSystemControls(HWND hwnd, SystemPageState* st) {
     }
 
     // Card 3 Row 0: Activity LED toggle
-    int ledRowTop = Sx(t, 402 + 24) - sy;
+    int ledRowTop = Sx(t, 474 + 24) - sy;
     if (st->tglActLed != nullptr) {
         MoveWindow(st->tglActLed,
                    right - hPad - Sx(t, 44),
@@ -195,13 +209,13 @@ void LayoutSystemControls(HWND hwnd, SystemPageState* st) {
                    Sx(t, 44), Sx(t, 22), TRUE);
     }
 
-    // Card 3 Row 1: Overclocking combo
+    // Card 3 Row 1: CPU Clock Speed combo
     int ocRowTop = ledRowTop + Sx(t, 52);
-    if (st->comboOc != nullptr) {
-        MoveWindow(st->comboOc,
-                   right - hPad - Sx(t, 256),
+    if (st->comboClock != nullptr) {
+        MoveWindow(st->comboClock,
+                   right - hPad - Sx(t, 290),
                    ocRowTop + (Sx(t, 52) - Sx(t, 26)) / 2,
-                   Sx(t, 256), Sx(t, 160), TRUE);
+                   Sx(t, 290), Sx(t, 240), TRUE);
     }
 
     // Card 3 Row 2: Reset Defaults button
@@ -217,31 +231,38 @@ void LayoutSystemControls(HWND hwnd, SystemPageState* st) {
 void SyncSystemControls(SystemPageState* st) {
     st->syncingUi = true;
     const auto& hw = st->app->hw;
-    EnableWindow(st->btnCopy, (hw.hasMbox && hw.mbox.BoardSerial != 0ULL) ? TRUE : FALSE);
+    EnableWindow(st->btnCopy, (hw.boardSerial != 0ULL) ? TRUE : FALSE);
     EnableWindow(st->tglActLed, hw.hasBcmGioA ? TRUE : FALSE);
     SetToggleState(st->tglActLed, hw.actLedOn);
 
-    int ocSel = MatchOverclockPreset(st->app->armFreqMhz, st->app->gpuFreqMhz, st->app->overVoltageDeltaUv);
-    int customIdx = static_cast<int>(std::size(kOcPresets));
-    if (ocSel == customIdx && !st->hasCustomOc) {
-        wchar_t customLbl[64];
-        swprintf_s(customLbl, L"Custom (%d MHz)", st->app->armFreqMhz > 0 ? st->app->armFreqMhz : 2400);
-        SendMessageW(st->comboOc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(customLbl));
-        st->hasCustomOc = true;
+    int clkSel = MatchClockPreset(st->app->armFreqMhz, st->app->gpuFreqMhz, st->app->overVoltageDeltaUv);
+    int customIdx = static_cast<int>(std::size(kClockPresets));
+    if (clkSel == customIdx && !st->hasCustomClk) {
+        int effMhz = st->app->armFreqMhz > 0 ? st->app->armFreqMhz : kDefaultArmFreqMhz;
+        wchar_t customLbl[80];
+        if (effMhz < kDefaultArmFreqMhz) {
+            swprintf_s(customLbl, L"Underclock \u2014 Custom (%d MHz, Default 2400)", effMhz);
+        } else if (effMhz > kDefaultArmFreqMhz) {
+            swprintf_s(customLbl, L"Overclock \u2014 Custom (%d MHz, Default 2400)", effMhz);
+        } else {
+            swprintf_s(customLbl, L"Custom (%d MHz, Default 2400)", effMhz);
+        }
+        SendMessageW(st->comboClock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(customLbl));
+        st->hasCustomClk = true;
     }
-    SendMessageW(st->comboOc, CB_SETCURSEL, static_cast<WPARAM>(ocSel), 0);
-    st->lastOcSel = ocSel;
-    EnableWindow(st->comboOc, st->app->cfgLoaded ? TRUE : FALSE);
+    SendMessageW(st->comboClock, CB_SETCURSEL, static_cast<WPARAM>(clkSel), 0);
+    st->lastClockSel = clkSel;
+    EnableWindow(st->comboClock, st->app->cfgLoaded ? TRUE : FALSE);
 
     EnableWindow(st->btnReset, st->app->uefiLoaded ? TRUE : FALSE);
     st->syncingUi = false;
 }
 
 void CopySerialToClipboard(HWND hwnd, AppContext* app) {
-    if (!app->hw.hasMbox || app->hw.mbox.BoardSerial == 0ULL) {
+    if (app->hw.boardSerial == 0ULL) {
         return;
     }
-    std::wstring serial = FormatSerialLowerHex(app->hw.mbox.BoardSerial);
+    std::wstring serial = FormatSerialLowerHex(app->hw.boardSerial);
     if (OpenClipboard(hwnd)) {
         EmptyClipboard();
         size_t bytes = (serial.size() + 1) * sizeof(wchar_t);
@@ -285,13 +306,13 @@ LRESULT CALLBACK SystemWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(st));
 
             const AppTheme& t = st->app->theme;
-            st->btnCopy   = CreateButton(hwnd, t, L"Copy", 0, 0, 66, 24, kIdBtnCopySerial);
-            st->tglActLed = CreateToggleSwitch(hwnd, t, kIdTglActLed, 0, 0, st->app->hw.actLedOn);
-            st->comboOc   = CreateCombo(hwnd, t, 0, 0, 256, 160, kIdComboOverclock);
-            for (const auto& p : kOcPresets) {
-                SendMessageW(st->comboOc, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.label));
+            st->btnCopy    = CreateButton(hwnd, t, L"Copy", 0, 0, 66, 24, kIdBtnCopySerial);
+            st->tglActLed  = CreateToggleSwitch(hwnd, t, kIdTglActLed, 0, 0, st->app->hw.actLedOn);
+            st->comboClock = CreateCombo(hwnd, t, 0, 0, 290, 240, kIdComboClock);
+            for (const auto& p : kClockPresets) {
+                SendMessageW(st->comboClock, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(p.label));
             }
-            st->btnReset  = CreateButton(hwnd, t, L"Reset Defaults...", 0, 0, 134, 28, kIdBtnResetUefi);
+            st->btnReset   = CreateButton(hwnd, t, L"Reset Defaults...", 0, 0, 134, 28, kIdBtnResetUefi);
 
             LayoutSystemControls(hwnd, st);
             SyncSystemControls(st);
@@ -351,16 +372,17 @@ LRESULT CALLBACK SystemWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                         MessageBoxW(hwnd, err.c_str(), L"Activity LED", MB_OK | MB_ICONERROR);
                     }
 #endif
-                } else if (id == kIdComboOverclock && HIWORD(wParam) == CBN_SELCHANGE) {
-                    int sel = static_cast<int>(SendMessageW(st->comboOc, CB_GETCURSEL, 0, 0));
-                    if (sel >= 0 && sel < static_cast<int>(std::size(kOcPresets)) && sel != st->lastOcSel) {
+                } else if (id == kIdComboClock && HIWORD(wParam) == CBN_SELCHANGE) {
+                    int sel = static_cast<int>(SendMessageW(st->comboClock, CB_GETCURSEL, 0, 0));
+                    if (sel >= 0 && sel < static_cast<int>(std::size(kClockPresets)) && sel != st->lastClockSel) {
                         bool proceed = true;
-                        if (sel > 0) {
+                        const auto& preset = kClockPresets[sel];
+                        if (preset.armFreqMhz > kDefaultArmFreqMhz) {
                             wchar_t warnMsg[1024];
                             swprintf_s(
                                 warnMsg,
-                                L"WARNING: Enable Raspberry Pi 5 Overclocking (%ls)?\n\n"
-                                L"Running your BCM2712 silicon beyond its rated 2400 MHz specification can cause:\n"
+                                L"WARNING: Enable Raspberry Pi 5 Overclocking (%ls, +%d mV)?\n\n"
+                                L"Running your BCM2712 silicon beyond its rated %d MHz default specification can cause:\n"
                                 L"  \u2022 Random crashes, Windows BSODs, or failure to boot\n"
                                 L"  \u2022 NVMe / filesystem data corruption if a crash occurs mid-write\n"
                                 L"  \u2022 Excessive heat, thermal throttling, shortened lifespan, or localized nuclear meltdown\n\n"
@@ -369,20 +391,22 @@ LRESULT CALLBACK SystemWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                 L"  \u2022 force_turbo=0 is preserved so NO irreversible OTP fuses are burned.\n"
                                 L"  \u2022 If the Pi fails to boot, mount the EFI partition on another PC and remove arm_freq / over_voltage_delta from config.txt (or restore config.txt.bak).\n\n"
                                 L"Proceed at your own risk?",
-                                kOcPresets[sel].label);
+                                preset.label,
+                                preset.overVoltageDeltaUv / 1000,
+                                kDefaultArmFreqMhz);
                             proceed = (MessageBoxW(
                                 hwnd, warnMsg, L"Overclocking Risk Warning",
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES);
                         }
                         if (proceed) {
-                            st->app->armFreqMhz         = kOcPresets[sel].armFreqMhz;
-                            st->app->gpuFreqMhz         = kOcPresets[sel].gpuFreqMhz;
-                            st->app->overVoltageDeltaUv = kOcPresets[sel].overVoltageDeltaUv;
-                            st->lastOcSel               = sel;
+                            st->app->armFreqMhz         = preset.armFreqMhz;
+                            st->app->gpuFreqMhz         = preset.gpuFreqMhz;
+                            st->app->overVoltageDeltaUv = preset.overVoltageDeltaUv;
+                            st->lastClockSel            = sel;
                             st->app->MarkDirty(true, false, false);
                         } else {
                             st->syncingUi = true;
-                            SendMessageW(st->comboOc, CB_SETCURSEL, static_cast<WPARAM>(st->lastOcSel), 0);
+                            SendMessageW(st->comboClock, CB_SETCURSEL, static_cast<WPARAM>(st->lastClockSel), 0);
                             st->syncingUi = false;
                         }
                     }

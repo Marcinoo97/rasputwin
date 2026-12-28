@@ -47,18 +47,23 @@ int RunCliDumpMode() {
     QueryAllHwDiagnostics(hw);
 
     wprintf(L"[1] System & Live Telemetry:\n");
+    wprintf(L"    Model          : %ls\n", hw.modelDisplay.empty() ? L"Raspberry Pi 5" : hw.modelDisplay.c_str());
+    wprintf(L"    Board Revision : %ls\n", hw.boardRevDisplay.empty() ? L"Unavailable" : hw.boardRevDisplay.c_str());
+    wprintf(L"    Memory         : %ls\n", hw.memoryDisplay.empty() ? L"Unavailable" : hw.memoryDisplay.c_str());
+    if (hw.boardSerial != 0ULL) {
+        wprintf(L"    Serial Number  : %016llx\n", static_cast<unsigned long long>(hw.boardSerial));
+    } else {
+        wprintf(L"    Serial Number  : Unavailable\n");
+    }
     if (hw.hasMbox) {
-        PiBoardInfo bi = DecodePiBoardRevision(hw.mbox.BoardRevision);
-        wprintf(L"    Model=%ls  Serial=%016llx  FW=%ls\n",
-                Utf8ToWide(bi.summary).c_str(), hw.mbox.BoardSerial,
-                FormatEpochDate(hw.mbox.FirmwareRevision).c_str());
-        wprintf(L"    ARM=%lu/%lu MHz  Core=%lu MHz  Temp=%.1f C  Throttled=0x%08lX\n",
+        wprintf(L"    Live Telemetry : ARM=%lu/%lu MHz  Core=%lu MHz  Temp=%.1f C  Throttled=0x%08lX  VPU_FW=%ls\n",
                 hw.mbox.ArmClockHz / 1000000UL, hw.mbox.ArmMaxClockHz / 1000000UL,
                 hw.mbox.CoreClockHz / 1000000UL,
                 static_cast<double>(hw.mbox.SocTempMilliC) / 1000.0,
-                hw.mbox.ThrottledFlags);
+                hw.mbox.ThrottledFlags,
+                FormatEpochDate(hw.mbox.FirmwareRevision).c_str());
     } else {
-        wprintf(L"    [WARN] bcm2712mbox.sys unavailable\n");
+        wprintf(L"    Live Telemetry : [WARN] bcm2712mbox.sys unavailable\n");
     }
     wprintf(L"    Drivers: Mbox=%d Rp1Core=%d Rp1Clk=%d Rp1Gpio=%d BcmGio0=%d BcmGioA=%d Rp1Eth=%d Wifi=%d Bth=%d\n\n",
             hw.hasMbox, hw.hasRp1Core, hw.hasRp1Clk, hw.hasRp1Gpio,
@@ -286,7 +291,10 @@ void PaintMainChrome(MainWindowState* ms, HWND hwnd, HDC hdc) {
     SelectObject(memDc, t.fontCaption);
     SetTextColor(memDc, t.clrMuted);
     RECT rAppSub = { rpw::ui::Sx(t, 58), rpw::ui::Sx(t, 36), sideW - rpw::ui::Sx(t, 10), rpw::ui::Sx(t, 54) };
-    DrawTextW(memDc, L"Raspberry Pi 5", -1, &rAppSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    const wchar_t* subText = ms->app.hw.sidebarSubtitle.empty()
+                             ? L"Raspberry Pi 5"
+                             : ms->app.hw.sidebarSubtitle.c_str();
+    DrawTextW(memDc, subText, -1, &rAppSub, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
 
     // Nav labels
     for (int i = 0; i < kNavCount; ++i) {
@@ -694,7 +702,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR cmdLine, int nCmdShow)
     UINT dpi = GetDpiForSystem();
     if (dpi == 0u) dpi = 96u;
     int desiredW = MulDiv(880, static_cast<int>(dpi), 96);
-    int desiredH = MulDiv(696, static_cast<int>(dpi), 96);
+    int desiredH = MulDiv(756, static_cast<int>(dpi), 96);
 
     RECT workRc = { 0, 0, 1280, 720 };
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &workRc, 0);

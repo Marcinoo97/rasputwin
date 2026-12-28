@@ -10,12 +10,36 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 
 namespace rpw {
 
 namespace {
+
+uint16_t ReadLE16(const uint8_t* p) {
+    return static_cast<uint16_t>(p[0]) |
+           (static_cast<uint16_t>(p[1]) << 8);
+}
+
+uint32_t ReadLE32(const uint8_t* p) {
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t ReadBE64(const uint8_t* p) {
+    return (static_cast<uint64_t>(p[0]) << 56) |
+           (static_cast<uint64_t>(p[1]) << 48) |
+           (static_cast<uint64_t>(p[2]) << 40) |
+           (static_cast<uint64_t>(p[3]) << 32) |
+           (static_cast<uint64_t>(p[4]) << 24) |
+           (static_cast<uint64_t>(p[5]) << 16) |
+           (static_cast<uint64_t>(p[6]) << 8)  |
+           static_cast<uint64_t>(p[7]);
+}
 
 uint32_t ReadBE32(const uint8_t* p) {
     return (static_cast<uint32_t>(p[0]) << 24) |
@@ -64,6 +88,50 @@ bool ParseIntAutoBase(const std::string& val, uint32_t& out) {
         return false;
     }
     out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+bool ParseHexU32(const std::string& val, uint32_t& out) {
+    std::string t = Trim(val);
+    if (t.size() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+        t.erase(0, 2);
+    }
+    if (t.empty() || t.size() > 16) {
+        return false;
+    }
+    for (char c : t) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    char* endPtr = nullptr;
+    unsigned long long parsed = std::strtoull(t.c_str(), &endPtr, 16);
+    if (endPtr == t.c_str() || *endPtr != '\0' || parsed > 0xFFFFFFFFULL) {
+        return false;
+    }
+    out = static_cast<uint32_t>(parsed);
+    return true;
+}
+
+bool ParseHexU64(const std::string& val, uint64_t& out) {
+    std::string t = Trim(val);
+    if (t.size() >= 2 && t[0] == '0' && (t[1] == 'x' || t[1] == 'X')) {
+        t.erase(0, 2);
+    }
+    if (t.empty() || t.size() > 16) {
+        return false;
+    }
+    for (char c : t) {
+        if (!std::isxdigit(static_cast<unsigned char>(c))) {
+            return false;
+        }
+    }
+    char* endPtr = nullptr;
+    unsigned long long parsed = std::strtoull(t.c_str(), &endPtr, 16);
+    if (endPtr == t.c_str() || *endPtr != '\0') {
+        return false;
+    }
+    out = static_cast<uint64_t>(parsed);
     return true;
 }
 
@@ -402,42 +470,304 @@ const char* BootDeviceFriendlyName(BootDeviceCode code) {
 PiBoardInfo DecodePiBoardRevision(uint32_t boardRev) {
     PiBoardInfo info;
     if ((boardRev & (1u << 23)) == 0u) {
-        info.modelName = "Raspberry Pi 5";
-        info.summary   = "Raspberry Pi 5";
+        info.modelName  = "Raspberry Pi 5";
+        info.shortModel = "Pi 5";
+        info.summary    = "Raspberry Pi 5";
         return info;
     }
 
-    const uint32_t type    = (boardRev >> 4) & 0xFFu;
     const uint32_t ramCode = (boardRev >> 20) & 0x7u;
+    const uint32_t mfgCode = (boardRev >> 16) & 0xFu;
+    const uint32_t proc    = (boardRev >> 12) & 0xFu;
+    const uint32_t type    = (boardRev >> 4) & 0xFFu;
     const uint32_t pcb     = boardRev & 0xFu;
 
     switch (type) {
-        case 0x17u: info.modelName = "Raspberry Pi 5 Model B"; break;
-        case 0x18u: info.modelName = "Raspberry Pi Compute Module 5"; break;
-        case 0x19u: info.modelName = "Raspberry Pi 500"; break;
-        default:    info.modelName = "Raspberry Pi 5"; break;
+        case 0x17u:
+            info.modelName  = "Raspberry Pi 5 Model B";
+            info.shortModel = "Pi 5";
+            break;
+        case 0x18u:
+            info.modelName  = "Raspberry Pi Compute Module 5";
+            info.shortModel = "CM5";
+            break;
+        case 0x19u:
+            if (ramCode >= 6u) {
+                info.modelName  = "Raspberry Pi 500+";
+                info.shortModel = "Pi 500+";
+            } else {
+                info.modelName  = "Raspberry Pi 500";
+                info.shortModel = "Pi 500";
+            }
+            break;
+        case 0x1Au:
+            info.modelName  = "Raspberry Pi Compute Module 5 Lite";
+            info.shortModel = "CM5 Lite";
+            break;
+        default:
+            info.modelName  = "Raspberry Pi 5";
+            info.shortModel = "Pi 5";
+            break;
     }
 
     switch (ramCode) {
-        case 0u: info.memoryText = "256 MB"; break;
-        case 1u: info.memoryText = "512 MB"; break;
-        case 2u: info.memoryText = "1 GB"; break;
-        case 3u: info.memoryText = "2 GB"; break;
-        case 4u: info.memoryText = "4 GB"; break;
-        case 5u: info.memoryText = "8 GB"; break;
-        case 6u: info.memoryText = "16 GB"; break;
-        default: info.memoryText.clear(); break;
+        case 0u: info.memoryText = "256 MB"; info.memoryGb = 0u; break;
+        case 1u: info.memoryText = "512 MB"; info.memoryGb = 0u; break;
+        case 2u: info.memoryText = "1 GB";   info.memoryGb = 1u; break;
+        case 3u: info.memoryText = "2 GB";   info.memoryGb = 2u; break;
+        case 4u: info.memoryText = "4 GB";   info.memoryGb = 4u; break;
+        case 5u: info.memoryText = "8 GB";   info.memoryGb = 8u; break;
+        case 6u: info.memoryText = "16 GB";  info.memoryGb = 16u; break;
+        case 7u: info.memoryText = "32 GB";  info.memoryGb = 32u; break;
+        default: info.memoryText.clear();    info.memoryGb = 0u; break;
+    }
+
+    switch (mfgCode) {
+        case 0u: info.manufacturer = "Sony UK"; break;
+        case 1u: info.manufacturer = "Egoman"; break;
+        case 2u:
+        case 4u: info.manufacturer = "Embest"; break;
+        case 3u: info.manufacturer = "Sony Japan"; break;
+        case 5u: info.manufacturer = "Stadium"; break;
+        default: info.manufacturer.clear(); break;
     }
 
     info.pcbRevision = "Rev 1." + std::to_string(pcb);
 
-    info.summary = info.modelName;
-    if (!info.memoryText.empty()) {
-        info.summary += "  (" + info.memoryText + ", " + info.pcbRevision + ")";
-    } else {
-        info.summary += "  (" + info.pcbRevision + ")";
+    if (proc == 4u) {
+        // BCM2712 stepping: Pi 5 Model B Rev 1.0 (pcb == 0) is C1; Rev 1.1+ and CM5 / Pi 500 / 500+ are D0.
+        if (type == 0x17u && pcb == 0u) {
+            info.socStepping = "C1";
+        } else {
+            info.socStepping = "D0";
+        }
     }
+
+    info.summary = info.modelName + " (";
+    bool needSep = false;
+    if (!info.memoryText.empty()) {
+        info.summary += info.memoryText;
+        needSep = true;
+    }
+    if (!info.pcbRevision.empty()) {
+        if (needSep) info.summary += ", ";
+        info.summary += info.pcbRevision;
+        needSep = true;
+    }
+    if (!info.socStepping.empty()) {
+        if (needSep) info.summary += ", ";
+        info.summary += "BCM2712 " + info.socStepping;
+    }
+    info.summary += ")";
     return info;
+}
+
+uint32_t NormalizePiMemoryMbToGb(uint64_t totalMb) {
+    if (totalMb == 0ULL) {
+        return 0u;
+    }
+    if (totalMb >= 24576ULL) {
+        return 32u;
+    }
+    if (totalMb >= 12288ULL && totalMb <= 17408ULL) {
+        return 16u;
+    }
+    if (totalMb >= 6144ULL && totalMb <= 9216ULL) {
+        return 8u;
+    }
+    if (totalMb >= 3000ULL && totalMb <= 4608ULL) {
+        return 4u;
+    }
+    if (totalMb >= 1536ULL && totalMb <= 2560ULL) {
+        return 2u;
+    }
+    if (totalMb >= 768ULL && totalMb < 1536ULL) {
+        return 1u;
+    }
+    return static_cast<uint32_t>((totalMb + 512ULL) / 1024ULL);
+}
+
+SmbiosBoardIdentity ParseSmbiosTableData(const uint8_t* tableData, size_t tableLen) {
+    SmbiosBoardIdentity id;
+    if (tableData == nullptr || tableLen < 4u) {
+        return id;
+    }
+
+    uint32_t type17TotalMb = 0u;
+    uint32_t type16MaxMb   = 0u;
+
+    size_t offset = 0u;
+    while (offset + 4u <= tableLen) {
+        const uint8_t type   = tableData[offset];
+        const uint8_t hdrLen = tableData[offset + 1u];
+        if (hdrLen < 4u || offset + hdrLen > tableLen) {
+            break;
+        }
+
+        // Collect 1-indexed unformatted strings following the formatted section.
+        std::vector<std::string> strings;
+        size_t strPos  = offset + hdrLen;
+        size_t nextOff = tableLen;
+        bool foundTerminator = false;
+
+        if (strPos + 1u < tableLen && tableData[strPos] == 0u && tableData[strPos + 1u] == 0u) {
+            nextOff = strPos + 2u;
+            foundTerminator = true;
+        } else {
+            size_t curStart = strPos;
+            for (size_t i = strPos; i < tableLen; ++i) {
+                if (tableData[i] == 0u) {
+                    strings.emplace_back(
+                        reinterpret_cast<const char*>(tableData + curStart),
+                        i - curStart);
+                    if (i + 1u < tableLen && tableData[i + 1u] == 0u) {
+                        nextOff = i + 2u;
+                        foundTerminator = true;
+                        break;
+                    }
+                    curStart = i + 1u;
+                }
+            }
+        }
+
+        if (!foundTerminator) {
+            break;
+        }
+
+        auto getStr = [&strings](uint8_t idx) -> std::string {
+            if (idx == 0u || idx > strings.size()) {
+                return std::string();
+            }
+            return Trim(strings[idx - 1u]);
+        };
+
+        if (type == 1u) {
+            // SMBIOS Type 1: System Information (PlatformSmbiosDxe SysInfoUpdateSmbiosType1)
+            id.found = true;
+            if (hdrLen > 0x05u) {
+                std::string prod = getStr(tableData[offset + 0x05u]);
+                if (!prod.empty() && prod.find("Unknown") == std::string::npos) {
+                    id.productName = prod;
+                }
+            }
+            if (hdrLen > 0x06u) {
+                uint32_t rev = 0u;
+                if (ParseHexU32(getStr(tableData[offset + 0x06u]), rev) && (rev & (1u << 23)) != 0u) {
+                    id.boardRevision = rev;
+                }
+            }
+            if (id.boardRevision == 0u && hdrLen > 0x19u) {
+                uint32_t skuRev = 0u;
+                if (ParseHexU32(getStr(tableData[offset + 0x19u]), skuRev) && (skuRev & (1u << 23)) != 0u) {
+                    id.boardRevision = skuRev;
+                }
+            }
+            if (hdrLen > 0x07u) {
+                uint64_t ser = 0ULL;
+                if (ParseHexU64(getStr(tableData[offset + 0x07u]), ser) && ser != 0ULL) {
+                    id.boardSerial = ser;
+                }
+            }
+            // PlatformSmbiosDxe also encodes BoardRevision in Uuid.Data1 and BoardSerial (BE) in Uuid.Data4
+            if (hdrLen >= 0x18u) {
+                const uint16_t d2 = ReadLE16(tableData + offset + 0x0Cu);
+                const uint16_t d3 = ReadLE16(tableData + offset + 0x0Eu);
+                if (d2 == 0u && d3 == 0u) {
+                    const uint32_t uuidRev = ReadLE32(tableData + offset + 0x08u);
+                    if (id.boardRevision == 0u && (uuidRev & (1u << 23)) != 0u) {
+                        id.boardRevision = uuidRev;
+                    }
+                    const uint64_t uuidSer = ReadBE64(tableData + offset + 0x10u);
+                    if (id.boardSerial == 0ULL && uuidSer != 0ULL) {
+                        id.boardSerial = uuidSer;
+                    }
+                }
+            }
+        } else if (type == 2u) {
+            // SMBIOS Type 2: Baseboard Information
+            id.found = true;
+            if (hdrLen > 0x04u) {
+                std::string mfg = getStr(tableData[offset + 0x04u]);
+                if (!mfg.empty() && mfg.find("Unknown") == std::string::npos) {
+                    id.manufacturer = mfg;
+                }
+            }
+            if (id.productName.empty() && hdrLen > 0x05u) {
+                std::string prod = getStr(tableData[offset + 0x05u]);
+                if (!prod.empty() && prod.find("Unknown") == std::string::npos) {
+                    id.productName = prod;
+                }
+            }
+            if (id.boardRevision == 0u && hdrLen > 0x06u) {
+                uint32_t rev = 0u;
+                if (ParseHexU32(getStr(tableData[offset + 0x06u]), rev) && (rev & (1u << 23)) != 0u) {
+                    id.boardRevision = rev;
+                }
+            }
+            if (id.boardSerial == 0ULL && hdrLen > 0x07u) {
+                uint64_t ser = 0ULL;
+                if (ParseHexU64(getStr(tableData[offset + 0x07u]), ser) && ser != 0ULL) {
+                    id.boardSerial = ser;
+                }
+            }
+        } else if (type == 4u) {
+            // SMBIOS Type 4: Processor Information ("BCM2712C1 (Arm Cortex-A76)" / "BCM2712D0 (Arm Cortex-A76)")
+            if (hdrLen > 0x10u) {
+                std::string pv = getStr(tableData[offset + 0x10u]);
+                if (!pv.empty()) {
+                    id.processorVersion = pv;
+                    if (pv.find("BCM2712D0") != std::string::npos) {
+                        id.socStepping = "D0";
+                    } else if (pv.find("BCM2712C1") != std::string::npos) {
+                        id.socStepping = "C1";
+                    } else if (pv.find("BCM2712C0") != std::string::npos) {
+                        id.socStepping = "C0";
+                    }
+                }
+            }
+        } else if (type == 16u) {
+            // SMBIOS Type 16: Physical Memory Array (MaximumCapacity in KB at 0x07)
+            if (hdrLen >= 0x0Bu) {
+                const uint32_t maxCapKb = ReadLE32(tableData + offset + 0x07u);
+                if (maxCapKb != 0u && maxCapKb != 0x80000000u) {
+                    type16MaxMb = maxCapKb / 1024u;
+                }
+            }
+        } else if (type == 17u) {
+            // SMBIOS Type 17: Memory Device (Size at 0x0C, ExtendedSize at 0x1C)
+            if (hdrLen >= 0x10u) {
+                const uint16_t rawSize = ReadLE16(tableData + offset + 0x0Cu);
+                if (rawSize != 0u && rawSize != 0xFFFFu) {
+                    if (rawSize == 0x7FFFu && hdrLen >= 0x20u) {
+                        type17TotalMb += (ReadLE32(tableData + offset + 0x1Cu) & 0x7FFFFFFFu);
+                    } else if ((rawSize & 0x8000u) != 0u) {
+                        type17TotalMb += static_cast<uint32_t>(rawSize & 0x7FFFu) / 1024u;
+                    } else {
+                        type17TotalMb += static_cast<uint32_t>(rawSize);
+                    }
+                }
+            }
+        } else if (type == 127u) {
+            break;
+        }
+
+        offset = nextOff;
+    }
+
+    id.memoryMb = (type17TotalMb != 0u) ? type17TotalMb : type16MaxMb;
+    return id;
+}
+
+SmbiosBoardIdentity ParseRawSmbiosBuffer(const uint8_t* rawRsmb, size_t rawLen) {
+    if (rawRsmb == nullptr || rawLen <= 8u) {
+        return SmbiosBoardIdentity{};
+    }
+    const uint32_t declaredLen = ReadLE32(rawRsmb + 4u);
+    const size_t availLen = rawLen - 8u;
+    const size_t tableLen = (declaredLen > 0u && declaredLen <= availLen)
+                            ? static_cast<size_t>(declaredLen)
+                            : availLen;
+    return ParseSmbiosTableData(rawRsmb + 8u, tableLen);
 }
 
 bool PatchEepromBootConf(

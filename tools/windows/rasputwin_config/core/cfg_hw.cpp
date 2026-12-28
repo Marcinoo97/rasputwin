@@ -8,6 +8,7 @@
 #include "cfg_common.h"
 
 #include <setupapi.h>
+#include <cstdio>
 #include <cwctype>
 
 #pragma comment(lib, "setupapi.lib")
@@ -70,7 +71,169 @@ typedef int (WINAPI* PFN_DEVICE_PROPERTIES_W)(
     LPCWSTR DeviceID,
     BOOL    ShowDeviceTree);
 
+static constexpr DWORD kFirmwareTableSignatureRsmb = 0x52534D42UL; // 'RSMB'
+
+SmbiosBoardIdentity QueryLiveSmbiosIdentityCached() {
+    static bool                s_Queried = false;
+    static SmbiosBoardIdentity s_Cached  = {};
+    if (s_Queried) {
+        return s_Cached;
+    }
+    s_Queried = true;
+
+    UINT needed = GetSystemFirmwareTable(kFirmwareTableSignatureRsmb, 0, nullptr, 0);
+    if (needed <= 8u || needed > 1048576u) {
+        return s_Cached;
+    }
+    std::vector<uint8_t> raw(needed, 0u);
+    UINT got = GetSystemFirmwareTable(kFirmwareTableSignatureRsmb, 0, raw.data(), needed);
+    if (got > 8u && got <= needed) {
+        s_Cached = ParseRawSmbiosBuffer(raw.data(), got);
+    }
+    return s_Cached;
+}
+
+uint64_t QueryWindowsPhysicalMemoryMbCached() {
+    static bool     s_Queried = false;
+    static uint64_t s_MemMb   = 0ULL;
+    if (s_Queried) {
+        return s_MemMb;
+    }
+    s_Queried = true;
+
+    ULONGLONG installedKb = 0ULL;
+    if (GetPhysicallyInstalledSystemMemory(&installedKb) && installedKb > 0ULL) {
+        s_MemMb = installedKb / 1024ULL;
+        return s_MemMb;
+    }
+
+    MEMORYSTATUSEX ms = {};
+    ms.dwLength = sizeof(ms);
+    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys > 0ULL) {
+        s_MemMb = ms.ullTotalPhys / (1024ULL * 1024ULL);
+    }
+    return s_MemMb;
+}
+
 } // namespace
+
+void ResolveBoardIdentity(HwDiagnosticsSnapshot& snap, uint64_t fallbackOsMemoryMb) {
+    // 1. Unified OTP Board Revision (prefer valid new-style Mbox code, then UEFI SMBIOS)
+    if (snap.hasMbox && (snap.mbox.BoardRevision & (1UL << 23)) != 0UL) {
+        snap.boardRevision = static_cast<uint32_t>(snap.mbox.BoardRevision);
+    } else if ((snap.smbios.boardRevision & (1u << 23)) != 0u) {
+        snap.boardRevision = snap.smbios.boardRevision;
+    } else {
+        snap.boardRevision = 0u;
+    }
+
+    // 2. Unified 64-bit Serial Number (prefer non-zero Mbox serial, then UEFI SMBIOS)
+    if (snap.hasMbox && snap.mbox.BoardSerial != 0ULL) {
+        snap.boardSerial = snap.mbox.BoardSerial;
+    } else {
+        snap.boardSerial = snap.smbios.boardSerial;
+    }
+
+    PiBoardInfo bi = DecodePiBoardRevision(snap.boardRevision);
+
+    // 3. Model & short sidebar label
+    if (snap.boardRevision != 0u) {
+        snap.modelDisplay      = Utf8ToWide(bi.modelName);
+        snap.shortModelDisplay = Utf8ToWide(bi.shortModel);
+    } else if (!snap.smbios.productName.empty()) {
+        snap.modelDisplay = Utf8ToWide(snap.smbios.productName);
+        if (snap.smbios.productName.find("500+") != std::string::npos) {
+            snap.shortModelDisplay = L"Pi 500+";
+        } else if (snap.smbios.productName.find("500") != std::string::npos) {
+            snap.shortModelDisplay = L"Pi 500";
+        } else if (snap.smbios.productName.find("Compute Module 5 Lite") != std::string::npos) {
+            snap.shortModelDisplay = L"CM5 Lite";
+        } else if (snap.smbios.productName.find("Compute Module 5") != std::string::npos) {
+            snap.shortModelDisplay = L"CM5";
+        } else {
+            snap.shortModelDisplay = L"Pi 5";
+        }
+    } else {
+        snap.modelDisplay      = L"Raspberry Pi 5";
+        snap.shortModelDisplay = L"Pi 5";
+    }
+
+    // 4. BCM2712 silicon stepping (C1 vs D0) & Board Revision display string
+    if (!bi.socStepping.empty()) {
+        snap.socSteppingDisplay = Utf8ToWide(bi.socStepping);
+    } else if (!snap.smbios.socStepping.empty()) {
+        snap.socSteppingDisplay = Utf8ToWide(snap.smbios.socStepping);
+    } else if (snap.hasBcmGio0) {
+        snap.socSteppingDisplay = snap.bcmGio0.IsSteppingD0 ? L"D0" : L"C1";
+    } else if (snap.hasBcmGioA) {
+        snap.socSteppingDisplay = snap.bcmGioA.IsSteppingD0 ? L"D0" : L"C1";
+    } else {
+        snap.socSteppingDisplay.clear();
+    }
+
+    if (snap.boardRevision != 0u) {
+        wchar_t revHex[24];
+        swprintf_s(revHex, L"0x%06x", snap.boardRevision);
+        std::wstring revText = Utf8ToWide(bi.pcbRevision);
+        if (!snap.socSteppingDisplay.empty()) {
+            if (!revText.empty()) {
+                revText += L" \u2022 ";
+            }
+            revText += L"BCM2712 " + snap.socSteppingDisplay;
+        }
+        revText += L" (";
+        revText += revHex;
+        revText += L")";
+        snap.boardRevDisplay = revText;
+    } else if (!snap.socSteppingDisplay.empty()) {
+        snap.boardRevDisplay = L"BCM2712 " + snap.socSteppingDisplay;
+    } else {
+        snap.boardRevDisplay.clear();
+    }
+
+    // 5. Installed LPDDR4X RAM size (OTP revision -> SMBIOS Type 17/16 -> Windows physical memory)
+    if (snap.boardRevision != 0u && !bi.memoryText.empty()) {
+        snap.memoryGb      = bi.memoryGb;
+        snap.memoryDisplay = Utf8ToWide(bi.memoryText) + L" LPDDR4X";
+    } else if (snap.smbios.memoryMb != 0u) {
+        snap.memoryGb = NormalizePiMemoryMbToGb(snap.smbios.memoryMb);
+        if (snap.memoryGb > 0u) {
+            snap.memoryDisplay = std::to_wstring(snap.memoryGb) + L" GB LPDDR4X";
+        } else {
+            snap.memoryDisplay = std::to_wstring(snap.smbios.memoryMb) + L" MB LPDDR4X";
+        }
+    } else if (fallbackOsMemoryMb != 0ULL) {
+        snap.memoryGb = NormalizePiMemoryMbToGb(fallbackOsMemoryMb);
+        if (snap.memoryGb > 0u) {
+            snap.memoryDisplay = std::to_wstring(snap.memoryGb) + L" GB LPDDR4X";
+        } else {
+            snap.memoryDisplay.clear();
+        }
+    } else {
+        snap.memoryGb = 0u;
+        snap.memoryDisplay.clear();
+    }
+
+    // Upgrade Pi 500 -> Pi 500+ if SMBIOS/OS detected 16 GB when OTP revision was absent
+    if (snap.boardRevision == 0u && snap.shortModelDisplay == L"Pi 500" && snap.memoryGb >= 16u) {
+        snap.modelDisplay      = L"Raspberry Pi 500+";
+        snap.shortModelDisplay = L"Pi 500+";
+    }
+
+    // 6. Compact sidebar subtitle ("Pi 5 • 8 GB (D0)")
+    if (snap.memoryGb > 0u && !snap.socSteppingDisplay.empty()) {
+        snap.sidebarSubtitle = snap.shortModelDisplay + L" \u2022 " +
+                               std::to_wstring(snap.memoryGb) + L" GB (" +
+                               snap.socSteppingDisplay + L")";
+    } else if (snap.memoryGb > 0u) {
+        snap.sidebarSubtitle = snap.shortModelDisplay + L" \u2022 " +
+                               std::to_wstring(snap.memoryGb) + L" GB";
+    } else if (!snap.socSteppingDisplay.empty()) {
+        snap.sidebarSubtitle = snap.shortModelDisplay + L" (" + snap.socSteppingDisplay + L")";
+    } else {
+        snap.sidebarSubtitle = L"Raspberry Pi 5";
+    }
+}
 
 void QueryAllHwDiagnostics(HwDiagnosticsSnapshot& outSnap) {
     outSnap = HwDiagnosticsSnapshot{};
@@ -91,6 +254,9 @@ void QueryAllHwDiagnostics(HwDiagnosticsSnapshot& outSnap) {
         // Activity LED is GIO_AON Pin 9 (active-low: bit 9 == 0 means LED ON)
         outSnap.actLedOn = ((outSnap.bcmGioA.Bank0Data & (1UL << kBcmGioAonPinActLed)) == 0UL);
     }
+
+    outSnap.smbios = QueryLiveSmbiosIdentityCached();
+    ResolveBoardIdentity(outSnap, QueryWindowsPhysicalMemoryMbCached());
 
     outSnap.fixedDiskFilterInstalled = CheckServiceInstalled(L"rasputwin_fixeddisk");
 }

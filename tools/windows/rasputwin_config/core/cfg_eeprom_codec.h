@@ -101,13 +101,37 @@ const char* BootDeviceFriendlyName(BootDeviceCode code);
 
 struct PiBoardInfo {
     std::string modelName;
-    std::string memoryText;
-    std::string pcbRevision;
-    std::string summary;
+    std::string shortModel;     // e.g. "Pi 5", "CM5", "Pi 500", "Pi 500+"
+    std::string memoryText;     // e.g. "4 GB", "8 GB", "16 GB"
+    uint32_t    memoryGb = 0;   // e.g. 2, 4, 8, 16
+    std::string pcbRevision;    // e.g. "Rev 1.0", "Rev 1.1"
+    std::string socStepping;    // e.g. "C1", "D0"
+    std::string manufacturer;   // e.g. "Sony UK"
+    std::string summary;        // e.g. "Raspberry Pi 5 Model B (8 GB, Rev 1.0, BCM2712 C1)"
 };
 
-// Decode Raspberry Pi OTP board revision code (e.g. 0xD04170 -> "Raspberry Pi 5 Model B  (8 GB, Rev 1.0)").
+struct SmbiosBoardIdentity {
+    bool        found            = false;
+    uint32_t    boardRevision    = 0;
+    uint64_t    boardSerial      = 0;
+    uint32_t    memoryMb         = 0;
+    std::string productName;
+    std::string manufacturer;
+    std::string processorVersion;
+    std::string socStepping;     // "C0", "C1", or "D0" if reported in Type 4
+};
+
+// Decode Raspberry Pi OTP board revision code (e.g. 0xD04170 -> Pi 5 Model B, 8 GB, Rev 1.0, C1).
 PiBoardInfo DecodePiBoardRevision(uint32_t boardRev);
+
+// Parse raw SMBIOS table bytes (after the 8-byte Win32 RawSMBIOSData header) emitted by PlatformSmbiosDxe.
+SmbiosBoardIdentity ParseSmbiosTableData(const uint8_t* tableData, size_t tableLen);
+
+// Parse complete Win32 GetSystemFirmwareTable('RSMB', 0, ...) buffer (8-byte header + table bytes).
+SmbiosBoardIdentity ParseRawSmbiosBuffer(const uint8_t* rawRsmb, size_t rawLen);
+
+// Normalize total physical memory in MB (from SMBIOS or OS) to a Raspberry Pi tier in GB (2, 4, 8, 16, ...).
+uint32_t NormalizePiMemoryMbToGb(uint64_t totalMb);
 
 // Patch bootconf.txt into a copy of a live 2 MB SPI EEPROM image.
 // Preserves all other sections and byte-for-byte preserves [0x1D0000..0x1FFFFF].

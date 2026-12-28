@@ -175,6 +175,71 @@ bool QueryMboxSummary(BCM2712_MBOX_SUMMARY& outSummary, std::wstring& outErr) {
         &bytes,
         nullptr);
     DWORD err = GetLastError();
+
+    // On Raspberry Pi 5 pieeprom, batched GET_BOARD_* tags in older bcm2712mbox builds
+    // can leave ArmMaxClockHz / FirmwareRevision at 0; query them directly once and cache.
+    if (ok && bytes >= sizeof(outSummary)) {
+        static bool  s_ProbedFallback = false;
+        static ULONG s_CachedMaxArmHz = 0UL;
+        static ULONG s_CachedFwRev    = 0UL;
+
+        if (!s_ProbedFallback && (outSummary.ArmMaxClockHz == 0UL || outSummary.FirmwareRevision == 0UL)) {
+            s_ProbedFallback = true;
+
+            ULONG maxClkProp[8] = {};
+            maxClkProp[0] = sizeof(maxClkProp);
+            maxClkProp[1] = RPI_FIRMWARE_STATUS_REQUEST;
+            maxClkProp[2] = RPI_FIRMWARE_TAG_GET_MAX_CLOCK_RATE;
+            maxClkProp[3] = 8UL;
+            maxClkProp[4] = 4UL;
+            maxClkProp[5] = RPI_CLK_ID_ARM;
+            DWORD retBytes = 0;
+            if (DeviceIoControl(
+                    h,
+                    IOCTL_BCM2712_MBOX_PROPERTY,
+                    maxClkProp,
+                    sizeof(maxClkProp),
+                    maxClkProp,
+                    sizeof(maxClkProp),
+                    &retBytes,
+                    nullptr) &&
+                retBytes == sizeof(maxClkProp) &&
+                maxClkProp[1] == RPI_FIRMWARE_STATUS_SUCCESS)
+            {
+                s_CachedMaxArmHz = maxClkProp[6];
+            }
+
+            ULONG fwProp[8] = {};
+            fwProp[0] = 28UL; // 7 words: [size, status, tag, val_len=4, req=0, val=0, end=0]
+            fwProp[1] = RPI_FIRMWARE_STATUS_REQUEST;
+            fwProp[2] = RPI_FIRMWARE_TAG_GET_FW_REV;
+            fwProp[3] = 4UL;
+            fwProp[4] = 0UL;
+            retBytes = 0;
+            if (DeviceIoControl(
+                    h,
+                    IOCTL_BCM2712_MBOX_PROPERTY,
+                    fwProp,
+                    28UL,
+                    fwProp,
+                    28UL,
+                    &retBytes,
+                    nullptr) &&
+                retBytes == 28UL &&
+                fwProp[1] == RPI_FIRMWARE_STATUS_SUCCESS)
+            {
+                s_CachedFwRev = fwProp[5];
+            }
+        }
+
+        if (outSummary.ArmMaxClockHz == 0UL && s_CachedMaxArmHz != 0UL) {
+            outSummary.ArmMaxClockHz = s_CachedMaxArmHz;
+        }
+        if (outSummary.FirmwareRevision == 0UL && s_CachedFwRev != 0UL) {
+            outSummary.FirmwareRevision = s_CachedFwRev;
+        }
+    }
+
     CloseHandle(h);
 
     if (!ok || bytes < sizeof(outSummary)) {

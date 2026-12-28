@@ -413,8 +413,8 @@ static uint32_t rpi5_get_arm_max_clock_mhz(void)
 	mbox_unlock_irqrestore(daif);
 
 	mhz = (max_hz != 0U) ? (max_hz / 1000000U) : RPI5_CPU_NOMINAL_MHZ;
-	if (mhz < RPI5_CPU_NOMINAL_MHZ) {
-		mhz = RPI5_CPU_NOMINAL_MHZ;
+	if (mhz < RPI5_CPU_MIN_MHZ) {
+		mhz = RPI5_CPU_MIN_MHZ;
 	} else if (mhz > RPI5_CPU_ABS_MAX_MHZ) {
 		mhz = RPI5_CPU_ABS_MAX_MHZ;
 	}
@@ -447,10 +447,12 @@ static void rpi5_cppc_update_counters_locked(void)
 {
 	uint64_t now = read_cntpct_el0();
 	uint64_t delta = (now >= s_last_cntpct) ? (now - s_last_cntpct) : 0ULL;
+	uint32_t ref_mhz = (s_max_cpu_mhz < RPI5_CPU_NOMINAL_MHZ)
+			   ? s_max_cpu_mhz : RPI5_CPU_NOMINAL_MHZ;
 	s_last_cntpct = now;
 
 	/* Scale 54 MHz timer ticks into proportional reference & delivered counts */
-	s_ref_perf_acc   += delta * (uint64_t)RPI5_CPU_NOMINAL_MHZ;
+	s_ref_perf_acc   += delta * (uint64_t)ref_mhz;
 	s_deliv_perf_acc += delta * (uint64_t)s_cur_cpu_mhz;
 
 	mmio_write_64(RPI5_PCCT_SHM_BASE + PCC_REF_COUNTER_OFF, s_ref_perf_acc);

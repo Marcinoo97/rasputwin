@@ -56,7 +56,7 @@ DefinitionBlock ("Ssdt.aml", "SSDT", 2, "RPIFDN", "RPI5SSDT", 2)
   //
   // Collaborative Processor Performance Control (_CPC) & Shared Clock Domain (_PSD)
   // Scales Cortex-A76 cluster dynamically from 600 MHz up to the active VPU arm_freq
-  // ceiling (2400 MHz stock, or up to 3200 MHz when overclocked via config.txt).
+  // ceiling (underclocked 600..2399 MHz, 2400 MHz stock, or up to 3200 MHz boost).
   //
   OperationRegion (CPPM, SystemMemory, 0x00219024, 0x04)
   Field (CPPM, DWordAcc, NoLock, Preserve) {
@@ -66,8 +66,16 @@ DefinitionBlock ("Ssdt.aml", "SSDT", 2, "RPIFDN", "RPI5SSDT", 2)
   Method (GCPC, 0, Serialized) {
     Name (CPCP, RPI5_CPPC_PACKAGE)
     Local0 = MMAX
-    If (LAnd (LGreaterEqual (Local0, 2400), LLessEqual (Local0, 3200))) {
+    If (LAnd (LGreaterEqual (Local0, 600), LLessEqual (Local0, 3200))) {
       Index (CPCP, 2) = Local0
+      If (LLess (Local0, 2400)) {
+        Index (CPCP, 3)  = Local0
+        Index (CPCP, 20) = Local0
+        Index (CPCP, 22) = Local0
+        If (LLess (Local0, 1500)) {
+          Index (CPCP, 4) = Local0
+        }
+      }
     }
     Return (CPCP)
   }

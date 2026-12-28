@@ -178,6 +178,18 @@ struct HwDiagnosticsSnapshot {
     BRCMFMAC_WIFI_DIAG   wifi = {};
 
     bool                 fixedDiskFilterInstalled = false;
+
+    // Unified board identity resolved from Mailbox, UEFI SMBIOS ('RSMB'), OS RAM, and GPIO stepping
+    SmbiosBoardIdentity  smbios = {};
+    uint32_t             boardRevision = 0;
+    uint64_t             boardSerial = 0;
+    uint32_t             memoryGb = 0;
+    std::wstring         modelDisplay = L"Raspberry Pi 5";
+    std::wstring         shortModelDisplay = L"Pi 5";
+    std::wstring         boardRevDisplay;
+    std::wstring         socSteppingDisplay;
+    std::wstring         memoryDisplay;
+    std::wstring         sidebarSubtitle = L"Raspberry Pi 5";
 };
 
 // --- Helper conversions ---
@@ -220,7 +232,8 @@ EspVolumeInfo FindActiveEspVolume();
 bool LoadEspConfigTxt(const EspVolumeInfo& esp, EspConfigTxtSettings& outCfg, std::wstring& outErr);
 bool SaveEspConfigTxt(const EspVolumeInfo& esp, const EspConfigTxtSettings& cfg, std::wstring& outErr);
 
-// --- cfg_hw.cpp (Hardware Drivers, 40-Pin GPIO, Activity LED, Device Manager Deep-Link) ---
+// --- cfg_hw.cpp (Hardware Drivers, SMBIOS Identity, 40-Pin GPIO, Activity LED, Device Manager Deep-Link) ---
+void ResolveBoardIdentity(HwDiagnosticsSnapshot& snap, uint64_t fallbackOsMemoryMb = 0ULL);
 void QueryAllHwDiagnostics(HwDiagnosticsSnapshot& outSnap);
 bool ReadRp1GpioPin(uint32_t pin, RP1_GPIO_PIN_STATE& outState, std::wstring& outErr);
 bool WriteRp1HeaderGpioPin(const RP1_GPIO_PIN_CONFIG& cfg, std::wstring& outErr); // Strictly guards pins 0..27!
