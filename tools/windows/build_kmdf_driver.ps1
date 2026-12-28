@@ -154,17 +154,11 @@ Get-ChildItem -Path $SrcDir -File | Where-Object { $_.Extension -notin @(".c", "
 
 Write-Host "=== [3/3] Verifying INF, Generating Catalog & Signing $DriverName.sys + $DriverName.cat ===" -ForegroundColor Cyan
 if (Test-Path $infVerif) {
-    & $infVerif /v (Join-Path $OutDir "$DriverName.inf")
-    if ($LASTEXITCODE -ne 0) { throw "InfVerif /v failed on $DriverName.inf ($LASTEXITCODE)" }
+    Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", (Join-Path $OutDir "$DriverName.inf")) -FailureContext "InfVerif /v on $DriverName.inf"
 }
-& $inf2Cat "/driver:$OutDir" "/os:10_GE_ARM64" /uselocaltime
-if ($LASTEXITCODE -ne 0) {
-    & $inf2Cat "/driver:$OutDir" "/os:10_VB_ARM64" /uselocaltime
-    if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
-}
+Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $OutDir -AllowVbFallback
 
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 "$OutDir\$DriverName.sys" "$OutDir\$DriverName.cat"
-if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", "$OutDir\$DriverName.sys", "$OutDir\$DriverName.cat") -FailureContext "signtool sign $DriverName"
 
 Remove-Item "$OutDir\*.obj" -Force -ErrorAction SilentlyContinue
 Remove-Item "$OutDir\*.nativecodeanalysis.xml" -Force -ErrorAction SilentlyContinue
@@ -174,5 +168,5 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     & $symStore add /f "$OutDir\$DriverName.pdb" /s $SymStoreDir /t "RasPutWin" /c "$DriverName" | Out-Null
     Write-Host "Archived $DriverName.sys + $DriverName.pdb -> $SymStoreDir" -ForegroundColor DarkGray
 }
-Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($OutDir)
 Write-Host "=== BUILD SUCCESS: $DriverName ===" -ForegroundColor Green

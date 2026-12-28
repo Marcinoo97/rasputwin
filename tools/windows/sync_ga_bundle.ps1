@@ -185,7 +185,7 @@ foreach ($drv in $osDrivers) {
         Source  = $src
     }
 }
-$driverSummary | Format-Table -AutoSize | Out-String | Write-Host
+$driverSummary | Format-Table -AutoSize | Out-String | ForEach-Object { $_.Trim() } | Write-Host
 
 # Prune any retired/removed driver subdirectories from existing ga_bundle\drivers_os and drivers_winpe
 Get-ChildItem -Path "$BundleDir\drivers_os" -Directory -ErrorAction SilentlyContinue | Where-Object {

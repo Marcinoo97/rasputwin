@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Builds all 21 RasPutWin ARM64 kernel/user-mode drivers, UEFI boot shims,
+    Builds all 22 RasPutWin ARM64 kernel/user-mode drivers, UEFI boot shims,
     GUI/CLI userland tools, and optionally assembles ga_bundle + RasPutWin-Bundle-ARM64.zip.
 #>
 [CmdletBinding()]

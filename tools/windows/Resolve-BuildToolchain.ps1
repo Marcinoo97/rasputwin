@@ -218,3 +218,70 @@ function Resolve-RasPutWinToolchain {
         PythonExe   = $pythonExe
     }
 }
+
+function Invoke-QuietTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$FilePath,
+        [string[]]$ToolArgs = @(),
+        [string]$FailureContext = ""
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $FilePath @ToolArgs 2>&1
+        $rc = $LASTEXITCODE
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        foreach ($line in @($output)) {
+            if ($null -ne $line) {
+                Write-Host ($line.ToString()) -ForegroundColor Red
+            }
+        }
+        $ctx = if ($FailureContext) { $FailureContext } else { [System.IO.Path]::GetFileName($FilePath) }
+        throw "$ctx failed ($rc)"
+    }
+}
+
+function Invoke-Inf2Cat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string]$Inf2CatExe,
+        [Parameter(Mandatory = $true)][string]$DriverDir,
+        [switch]$AllowVbFallback
+    )
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        $output = & $Inf2CatExe "/driver:$DriverDir" "/os:10_GE_ARM64" "/uselocaltime" 2>&1
+        $rc = $LASTEXITCODE
+        if ($rc -ne 0 -and $AllowVbFallback) {
+            $output = & $Inf2CatExe "/driver:$DriverDir" "/os:10_VB_ARM64" "/uselocaltime" 2>&1
+            $rc = $LASTEXITCODE
+        }
+    } finally {
+        $ErrorActionPreference = $prevEap
+    }
+    if ($rc -ne 0) {
+        foreach ($line in @($output)) {
+            if ($null -ne $line) {
+                Write-Host ($line.ToString()) -ForegroundColor Red
+            }
+        }
+        throw "Inf2Cat failed on $DriverDir ($rc)"
+    }
+}
+
+function Write-ArtifactSummary {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)][string[]]$LiteralPaths
+    )
+    $items = @(Get-ChildItem -LiteralPath $LiteralPaths -File -ErrorAction SilentlyContinue | Sort-Object Name)
+    if ($items.Count -gt 0) {
+        $summary = ($items | ForEach-Object { "$($_.Name) ($($_.Length) B)" }) -join ", "
+        Write-Host "  Artifacts: $summary" -ForegroundColor Gray
+    }
+}

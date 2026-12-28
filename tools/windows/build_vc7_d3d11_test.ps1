@@ -257,12 +257,12 @@ $exePath = Join-Path $outDir "vc7_d3d11_test.exe"
 if ($LASTEXITCODE -ne 0) { throw "link failed ($LASTEXITCODE)" }
 
 $depsOut = & $dumpbin /NOLOGO /DEPENDENTS $exePath
-$depsOut | Write-Host
+($depsOut -join "`n").Trim() | Write-Host
 $badDeps = $depsOut | Select-String -Pattern "vcruntime140|msvcp140|ucrtbase|ws2_32"
 if ($badDeps) {
     throw "FATAL: vc7_d3d11_test.exe has forbidden DLL imports: $($badDeps -join ', ')"
 }
 
 Remove-Item "$outDir\vc7_d3d11_test.obj","$outDir\vc7_d3d11_full.obj","$outDir\vc7umd_cache_unit.obj","$outDir\d3d11_*.hlsl","$outDir\*.dxbc","$outDir\vc7_d3d11_test_shaders_gen.h" -Force -ErrorAction SilentlyContinue
-Get-Item $exePath | Format-List Name, Length
+Write-ArtifactSummary -LiteralPaths @($exePath)
 Write-Host "=== BUILD SUCCESS: vc7_d3d11_test.exe (static /MT clean) ===" -ForegroundColor Green

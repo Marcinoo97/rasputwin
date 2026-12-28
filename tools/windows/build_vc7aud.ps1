@@ -96,8 +96,9 @@ $linkArgs = @(
 if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
 
 Write-Host "=== [3/5] Auditing Imports & Validating Pure-ASCII Universal INFs ===" -ForegroundColor Cyan
-$depOut = & $dumpBin /dependents "$OutDir\vc7aud.sys"
-Write-Host ($depOut -join "`r`n")
+$depOut = & $dumpBin /NOLOGO /DEPENDENTS "$OutDir\vc7aud.sys"
+if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed on vc7aud.sys ($LASTEXITCODE)" }
+($depOut -join "`n").Trim() | Write-Host
 $dlls = @($depOut | ForEach-Object {
     if ($_ -match '^\s+(\S+\.(?:dll|sys|exe))\s*$') { $Matches[1].ToLowerInvariant() }
 })
@@ -110,6 +111,7 @@ foreach ($d in $dlls) {
 if ("portcls.sys" -notin $dlls -or "ntoskrnl.exe" -notin $dlls) {
     throw "Expected portcls.sys + ntoskrnl.exe imports missing: $($dlls -join ', ')"
 }
+Write-Host "PortCls import check PASSED: [$($dlls -join ', ')]" -ForegroundColor Green
 
 $infSrc = Join-Path $SrcDir "vc7aud.inf"
 $infBytes = [System.IO.File]::ReadAllBytes($infSrc)
@@ -121,32 +123,24 @@ foreach ($b in $infBytes) {
 }
 Copy-Item -Path $infSrc -Destination (Join-Path $OutDir "vc7aud.inf") -Force
 
-& $infVerif /v (Join-Path $OutDir "vc7aud.inf")
-if ($LASTEXITCODE -ne 0) { throw "InfVerif /v failed on vc7aud.inf ($LASTEXITCODE)" }
-& $infVerif /u (Join-Path $OutDir "vc7aud.inf")
-if ($LASTEXITCODE -ne 0) { throw "InfVerif /u failed on vc7aud.inf ($LASTEXITCODE)" }
-
-& $inf2Cat "/driver:$OutDir" "/os:10_GE_ARM64" /uselocaltime
-if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed on vc7aud ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", (Join-Path $OutDir "vc7aud.inf")) -FailureContext "InfVerif /v on vc7aud.inf"
+Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/u", (Join-Path $OutDir "vc7aud.inf")) -FailureContext "InfVerif /u on vc7aud.inf"
+Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $OutDir
 
 Write-Host "=== [4/5] Building & Verifying rasputwin_system (1.0.2.0) ===" -ForegroundColor Cyan
 Copy-Item -Path (Join-Path $SysInfSrcDir "rasputwin_system.inf") -Destination (Join-Path $SysInfOutDir "rasputwin_system.inf") -Force
-& $infVerif /v (Join-Path $SysInfOutDir "rasputwin_system.inf")
-if ($LASTEXITCODE -ne 0) { throw "InfVerif /v failed on rasputwin_system.inf ($LASTEXITCODE)" }
-& $inf2Cat "/driver:$SysInfOutDir" "/os:10_GE_ARM64" /uselocaltime
-if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed on rasputwin_system ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", (Join-Path $SysInfOutDir "rasputwin_system.inf")) -FailureContext "InfVerif /v on rasputwin_system.inf"
+Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $SysInfOutDir
 
 Write-Host "=== [5/5] Signing Artifacts & Archiving Symbols ===" -ForegroundColor Cyan
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 `
-    "$OutDir\vc7aud.sys" "$OutDir\vc7aud.cat" "$SysInfOutDir\rasputwin_system.cat"
-if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @(
+    "sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256",
+    "$OutDir\vc7aud.sys", "$OutDir\vc7aud.cat", "$SysInfOutDir\rasputwin_system.cat"
+) -FailureContext "signtool sign vc7aud + rasputwin_system"
 
-& $signTool verify /pa /q "$OutDir\vc7aud.sys"
-if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on vc7aud.sys ($LASTEXITCODE)" }
-& $signTool verify /pa /q "$OutDir\vc7aud.cat"
-if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on vc7aud.cat ($LASTEXITCODE)" }
-& $signTool verify /pa /q "$SysInfOutDir\rasputwin_system.cat"
-if ($LASTEXITCODE -ne 0) { throw "signtool verify failed on rasputwin_system.cat ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("verify", "/pa", "/q", "$OutDir\vc7aud.sys") -FailureContext "signtool verify vc7aud.sys"
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("verify", "/pa", "/q", "$OutDir\vc7aud.cat") -FailureContext "signtool verify vc7aud.cat"
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("verify", "/pa", "/q", "$SysInfOutDir\rasputwin_system.cat") -FailureContext "signtool verify rasputwin_system.cat"
 
 Remove-Item "$OutDir\*.obj" -Force -ErrorAction SilentlyContinue
 Remove-Item "$OutDir\*.nativecodeanalysis.xml" -Force -ErrorAction SilentlyContinue
@@ -158,6 +152,6 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     Write-Host "Archived vc7aud symbols -> $SymStoreDir" -ForegroundColor DarkGray
 }
 
-Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
-Get-ChildItem $SysInfOutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($OutDir)
+Write-ArtifactSummary -LiteralPaths @($SysInfOutDir)
 Write-Host "=== BUILD SUCCESS: vc7aud 1.0.0.0 + rasputwin_system 1.0.2.0 ===" -ForegroundColor Green

@@ -184,12 +184,12 @@ Write-Host "Static lib audit clean (vc7v3d + libmesa_v3d71 + libdxbc_spirv)" -Fo
 
 Write-Host "=== Checking DLL imports (dumpbin /dependents) ===" -ForegroundColor Cyan
 $depsOut = & $dumpbin /NOLOGO /DEPENDENTS "$outDir\vc7_m2_test.exe"
-$depsOut | Write-Host
+($depsOut -join "`n").Trim() | Write-Host
 $badDeps = $depsOut | Select-String -Pattern "vcruntime140|msvcp140|ucrtbase|ws2_32|user32"
 if ($badDeps) {
     throw "FATAL: vc7_m2_test.exe has forbidden DLL imports: $($badDeps -join ', ')"
 }
 
 Remove-Item "$outDir\vc7_m2_test.obj","$outDir\*_test.hlsl","$outDir\*.dxbc","$outDir\vc7_test_shaders_gen.h" -Force -ErrorAction SilentlyContinue
-Get-Item "$outDir\vc7_m2_test.exe" | Format-List Name, Length
+Write-ArtifactSummary -LiteralPaths @("$outDir\vc7_m2_test.exe")
 Write-Host "=== BUILD SUCCESS: vc7_m2_test.exe (static /MT clean) ===" -ForegroundColor Green

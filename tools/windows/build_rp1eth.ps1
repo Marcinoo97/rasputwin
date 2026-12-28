@@ -1,5 +1,6 @@
 param(
-    [switch]$Analyze = $true
+    [switch]$Analyze,
+    [string]$RepoRoot = ""
 )
 $ErrorActionPreference = "Stop"
 
@@ -35,6 +36,7 @@ Write-Host "Using netLibDir=$netLibDir Libs=$($netLibs -join ',')"
 
 & (Join-Path $PSScriptRoot "build_kmdf_driver.ps1") `
     -DriverName "rp1eth" `
+    -RepoRoot $RepoRoot `
     -ExtraIncludes $incList `
     -ExtraLibPaths @($netLibDir) `
     -ExtraLibs $netLibs `

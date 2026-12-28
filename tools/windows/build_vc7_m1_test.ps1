@@ -34,4 +34,4 @@ if ($LASTEXITCODE -ne 0) { throw "cl failed ($LASTEXITCODE)" }
 if ($LASTEXITCODE -ne 0) { throw "link failed ($LASTEXITCODE)" }
 
 Remove-Item $objFile -Force -ErrorAction SilentlyContinue
-Get-Item $exeFile | Format-List Name, Length
+Write-ArtifactSummary -LiteralPaths @($exeFile)

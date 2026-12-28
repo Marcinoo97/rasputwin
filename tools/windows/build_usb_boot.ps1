@@ -30,8 +30,7 @@ Remove-Item $obj -Force -ErrorAction SilentlyContinue
 
 $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } | Select-Object -First 1
 if (-not $cert) { throw "RasPutWin Kernel Driver Signing CA not found in LocalMachine\My" }
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 "$efi"
-if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", $efi) -FailureContext "signtool sign RasPutWinUsbBoot.efi"
 
 $bundleUefi = Join-Path $RepoRoot "ga_bundle\uefi"
 if (Test-Path $bundleUefi) {

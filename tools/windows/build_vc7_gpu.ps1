@@ -118,18 +118,15 @@ if ($DriverName -ieq "vc7km") {
 
 Write-Host "=== [3/4] Running InfVerif & Inf2Cat ===" -ForegroundColor Cyan
 if (Test-Path $infVerif) {
-    & $infVerif /v (Join-Path $OutDir "$DriverName.inf")
-    if ($LASTEXITCODE -ne 0) { throw "InfVerif failed ($LASTEXITCODE)" }
+    Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", (Join-Path $OutDir "$DriverName.inf")) -FailureContext "InfVerif /v on $DriverName.inf"
 }
-& $inf2Cat "/driver:$OutDir" "/os:10_GE_ARM64" /uselocaltime
-if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
+Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $OutDir
 
 Write-Host "=== [4/4] Signing & Archiving Symbols ===" -ForegroundColor Cyan
 $signFiles = @("$OutDir\$DriverName.sys")
 if ($umdDllOut) { $signFiles += $umdDllOut }
 $signFiles += "$OutDir\$DriverName.cat"
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 @signFiles
-if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs (@("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256") + $signFiles) -FailureContext "signtool sign $DriverName"
 
 Remove-Item "$OutDir\*.obj" -Force -ErrorAction SilentlyContinue
 Remove-Item "$OutDir\*.nativecodeanalysis.xml" -Force -ErrorAction SilentlyContinue
@@ -145,5 +142,5 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     }
     Write-Host "Archived $DriverName + vc7umd11 symbols -> $SymStoreDir" -ForegroundColor DarkGray
 }
-Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($OutDir)
 Write-Host "=== BUILD SUCCESS: $DriverName ===" -ForegroundColor Green

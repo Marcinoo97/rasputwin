@@ -124,11 +124,10 @@ foreach ($t in $targets) {
     }
 
     if (($Sign -or $t.Sign) -and $cert -and (Test-Path $signTool)) {
-        & $signTool sign /q /sm /s My /sha1 $cert.Thumbprint /fd SHA256 $exe
-        if ($LASTEXITCODE -ne 0) { throw "signtool failed on $exe ($LASTEXITCODE)" }
+        Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", $exe) -FailureContext "signtool sign $($t.Name).exe"
     }
 
-    Get-Item $exe | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+    Write-ArtifactSummary -LiteralPaths @($exe)
 }
 
 Write-Host "=== BUILD SUCCESS: RasPutWin Diagnostic & fTPM Tools ===" -ForegroundColor Green

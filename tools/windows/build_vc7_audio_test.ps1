@@ -62,7 +62,7 @@ Remove-Item -Path $objFile -Force -ErrorAction SilentlyContinue
 
 Write-Host "=== [3/3] Auditing DLL Imports (dumpbin /dependents Allowlist) ===" -ForegroundColor Cyan
 $depOut = & $dumpBin /NOLOGO /DEPENDENTS $exeFile
-$depOut | Write-Host
+($depOut -join "`n").Trim() | Write-Host
 
 $dlls = @($depOut | ForEach-Object {
     if ($_ -match '^\s+(\S+\.(?:dll|sys|exe))\s*$') { $Matches[1].ToLowerInvariant() }
@@ -86,7 +86,7 @@ foreach ($d in $dlls) {
     }
 }
 
-Get-Item $exeFile | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($exeFile)
 $hash = (Get-FileHash -Path $exeFile -Algorithm SHA256).Hash
 Write-Host "SHA256(test_vc7_audio.exe) = $hash" -ForegroundColor DarkGray
 Write-Host "=== BUILD SUCCESS: test_vc7_audio.exe (ARM64 /O2 /MT /W4 /WX clean) ===" -ForegroundColor Green

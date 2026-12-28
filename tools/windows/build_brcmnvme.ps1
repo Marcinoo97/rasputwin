@@ -94,7 +94,7 @@ if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
 Write-Host "=== [3/5] Enforcing Pure storport.sys Import Allowlist (dumpbin /dependents) ===" -ForegroundColor Cyan
 $dumpOut = & $dumpbin /NOLOGO /DEPENDENTS "$OutDir\$DriverName.sys"
 if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed ($LASTEXITCODE)" }
-$dumpOut | ForEach-Object { Write-Host $_ }
+($dumpOut -join "`n").Trim() | Write-Host
 
 $deps = @()
 $inDeps = $false
@@ -120,15 +120,11 @@ Copy-Item -Path (Join-Path $SrcDir "$DriverName.inf") -Destination (Join-Path $O
 
 Write-Host "=== [4/5] Running InfVerif (/v /u, DestinationDirs=12) & Inf2Cat ===" -ForegroundColor Cyan
 if (-not (Test-Path $infVerif)) { throw "infverif.exe not found at $infVerif" }
-& $infVerif /v /u (Join-Path $OutDir "$DriverName.inf")
-if ($LASTEXITCODE -ne 0) { throw "InfVerif /v /u failed ($LASTEXITCODE)" }
-
-& $inf2Cat "/driver:$OutDir" "/os:10_GE_ARM64" /uselocaltime
-if ($LASTEXITCODE -ne 0) { throw "Inf2Cat failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", "/u", (Join-Path $OutDir "$DriverName.inf")) -FailureContext "InfVerif /v /u on $DriverName.inf"
+Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $OutDir
 
 Write-Host "=== [5/5] Signing & Archiving Symbols ===" -ForegroundColor Cyan
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 "$OutDir\$DriverName.sys" "$OutDir\$DriverName.cat"
-if ($LASTEXITCODE -ne 0) { throw "signtool failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", "$OutDir\$DriverName.sys", "$OutDir\$DriverName.cat") -FailureContext "signtool sign $DriverName"
 
 Remove-Item "$OutDir\*.obj" -Force -ErrorAction SilentlyContinue
 Remove-Item "$OutDir\*.nativecodeanalysis.xml" -Force -ErrorAction SilentlyContinue
@@ -138,5 +134,5 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     & $symStore add /f "$OutDir\$DriverName.pdb" /s $SymStoreDir /t "RasPutWin" /c "$DriverName" | Out-Null
     Write-Host "Archived $DriverName symbols -> $SymStoreDir" -ForegroundColor DarkGray
 }
-Get-ChildItem $OutDir | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($OutDir)
 Write-Host "=== BUILD SUCCESS: $DriverName ===" -ForegroundColor Green

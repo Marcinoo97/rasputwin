@@ -42,45 +42,46 @@ $commonFlags = @(
     "-DWIN32", "-D_WIN32", "-D_WINDOWS", "-DNOMINMAX", "-DWIN32_LEAN_AND_MEAN",
     "-D_CRT_SECURE_NO_WARNINGS", "-DDXBC_SPV_ENABLE_SM5", "-DDXBC_SPV_ENABLE_SPIRV",
     "-DHAVE_STRUCT_TIMESPEC", "-DHAVE_WINDOWS_PLATFORM", "-DDETECT_OS_WINDOWS=1",
+    "-DHAVE_FUNC_ATTRIBUTE_UNUSED=1",
     "-DUSE_V3D_SIMULATOR=0", "-DV3D_BUILD_NEON", "-D_USE_MATH_DEFINES",
-    "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-gnu-anonymous-struct", "-Wno-nested-anon-types",
+    "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-Wno-missing-field-initializers", "-Wno-gnu-anonymous-struct", "-Wno-nested-anon-types",
     "-I$srcDir",
     "-I$(Join-Path $RepoRoot 'drivers\vc7km')",
-    "-I$dxbcSrc",
-    "-I$dxbcSrc\submodules\spirv_headers\include",
-    "-I$mesaGen\src",
-    "-I$mesaGen\src\util",
-    "-I$mesaGen\src\util\format",
-    "-I$mesaGen\src\compiler",
-    "-I$mesaGen\src\compiler\nir",
-    "-I$mesaGen\src\compiler\spirv",
-    "-I$mesaGen\src\broadcom",
-    "-I$mesaGen\src\broadcom\cle",
-    "-I$mesaGen\src\broadcom\compiler",
-    "-I$mesaSrc\include",
-    "-I$mesaSrc\src",
-    "-I$mesaSrc\src\util",
-    "-I$mesaSrc\src\util\format",
-    "-I$mesaSrc\src\compiler",
-    "-I$mesaSrc\src\compiler\nir",
-    "-I$mesaSrc\src\compiler\spirv",
-    "-I$mesaSrc\src\broadcom",
-    "-I$mesaSrc\src\broadcom\cle",
-    "-I$mesaSrc\src\broadcom\compiler",
-    "-I$mesaSrc\src\gallium\include",
-    "-I$mesaSrc\src\gallium\auxiliary",
-    "-I$winCompat",
+    "-isystem", "$dxbcSrc",
+    "-isystem", "$dxbcSrc\submodules\spirv_headers\include",
+    "-isystem", "$mesaGen\src",
+    "-isystem", "$mesaGen\src\util",
+    "-isystem", "$mesaGen\src\util\format",
+    "-isystem", "$mesaGen\src\compiler",
+    "-isystem", "$mesaGen\src\compiler\nir",
+    "-isystem", "$mesaGen\src\compiler\spirv",
+    "-isystem", "$mesaGen\src\broadcom",
+    "-isystem", "$mesaGen\src\broadcom\cle",
+    "-isystem", "$mesaGen\src\broadcom\compiler",
+    "-isystem", "$mesaSrc\include",
+    "-isystem", "$mesaSrc\src",
+    "-isystem", "$mesaSrc\src\util",
+    "-isystem", "$mesaSrc\src\util\format",
+    "-isystem", "$mesaSrc\src\compiler",
+    "-isystem", "$mesaSrc\src\compiler\nir",
+    "-isystem", "$mesaSrc\src\compiler\spirv",
+    "-isystem", "$mesaSrc\src\broadcom",
+    "-isystem", "$mesaSrc\src\broadcom\cle",
+    "-isystem", "$mesaSrc\src\broadcom\compiler",
+    "-isystem", "$mesaSrc\src\gallium\include",
+    "-isystem", "$mesaSrc\src\gallium\auxiliary",
+    "-isystem", "$winCompat",
     "-isystem", "$msvcRoot\include",
     "-isystem", "$kitInc\ucrt",
     "-isystem", "$kitInc\um",
     "-isystem", "$kitInc\shared"
 )
 
-Write-Host "=== Compiling vc7v3d_shader.cpp (ARM64 /MT) ===" -ForegroundColor Cyan
+Write-Host "=== Compiling vc7v3d_shader.cpp (ARM64 /MT, -Wall -Wextra -Werror) ===" -ForegroundColor Cyan
 & $clangxx @commonFlags -std=c++17 -fno-exceptions -c "$srcDir\vc7v3d_shader.cpp" -o "$outDir\vc7v3d_shader.obj"
 if ($LASTEXITCODE -ne 0) { throw "vc7v3d_shader.cpp compile failed ($LASTEXITCODE)" }
 
-Write-Host "=== Compiling vc7v3d_draw.c (ARM64 /MT) ===" -ForegroundColor Cyan
+Write-Host "=== Compiling vc7v3d_draw.c (ARM64 /MT, -Wall -Wextra -Werror) ===" -ForegroundColor Cyan
 & $clang @commonFlags -std=gnu11 -c "$srcDir\vc7v3d_draw.c" -o "$outDir\vc7v3d_draw.obj"
 if ($LASTEXITCODE -ne 0) { throw "vc7v3d_draw.c compile failed ($LASTEXITCODE)" }
 
@@ -97,5 +98,5 @@ if ($badSyms) {
 Write-Host "vc7v3d.lib symbol audit clean (0 fopen/CreateFile/VirtualAlloc/Winsock/User32)" -ForegroundColor Green
 
 Remove-Item "$outDir\*.obj" -Force -ErrorAction SilentlyContinue
-Get-Item "$outDir\vc7v3d.lib" | Select-Object Name, Length, LastWriteTime
+Write-ArtifactSummary -LiteralPaths @("$outDir\vc7v3d.lib")
 Write-Host "=== BUILD SUCCESS: vc7v3d.lib ===" -ForegroundColor Green

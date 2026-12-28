@@ -57,7 +57,7 @@ if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
 Write-Host "=== [3/3] Checking /MT static CRT dependencies (dumpbin /dependents) ===" -ForegroundColor Cyan
 $dumpOut = & $dumpbin /NOLOGO /DEPENDENTS "$OutExe"
 if ($LASTEXITCODE -ne 0) { throw "dumpbin /dependents failed ($LASTEXITCODE)" }
-$dumpOut | ForEach-Object { Write-Host $_ }
+($dumpOut -join "`n").Trim() | Write-Host
 
 $bad = @()
 $inDeps = $false
@@ -76,5 +76,5 @@ if ($bad.Count -gt 0) {
 }
 
 Remove-Item $objFile -Force -ErrorAction SilentlyContinue
-Get-Item $OutExe | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($OutExe)
 Write-Host "=== BUILD SUCCESS: brcmnvme_test.exe ===" -ForegroundColor Green

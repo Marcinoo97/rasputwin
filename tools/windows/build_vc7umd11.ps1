@@ -171,8 +171,7 @@ $linkArgs = @(
     "libcmt.lib", "libcpmt.lib", "libvcruntime.lib", "libucrt.lib",
     "kernel32.lib", "bcrypt.lib", "Synchronization.lib"
 )
-& $linkExe $linkArgs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7umd11.dll"
 
 # =============================================================================
 # 3. Enforce Strict Static Gates (Imports Allowlist, Exports, Zero Disk/RWX)
@@ -191,7 +190,7 @@ foreach ($obj in $objFiles) {
 
 # 3b. Strict DLL import allowlist via dumpbin /dependents
 $depsOut = & $dumpbin /NOLOGO /DEPENDENTS $dllPath
-$depsOut | Write-Host
+($depsOut -join "`n").Trim() | Write-Host
 $importedDlls = @()
 foreach ($line in $depsOut) {
     $trim = $line.Trim()
@@ -215,7 +214,7 @@ Write-Host "Import allowlist PASS: $($importedDlls -join ', ')" -ForegroundColor
 
 # 3c. Strict export check: ONLY OpenAdapter10_2
 $expOut = & $dumpbin /NOLOGO /EXPORTS $dllPath
-$expOut | Write-Host
+($expOut -join "`n").Trim() | Write-Host
 $exportedNames = @()
 foreach ($line in $expOut) {
     if ($line -match "^\s+\d+\s+[0-9A-Fa-f]+\s+[0-9A-Fa-f]+\s+(\S+)") {
@@ -231,11 +230,8 @@ Write-Host "Export allowlist PASS: [$($exportedNames -join ', ')]" -ForegroundCo
 # 4. Sign vc7umd11.dll with RasPutWin Kernel Driver Signing CA & Verify
 # =============================================================================
 Write-Host "=== [4/4] Signing vc7umd11.dll & Archiving Symbols ===" -ForegroundColor Cyan
-& $signTool sign /q /sm /s My /sha1 $($cert.Thumbprint) /fd SHA256 $dllPath
-if ($LASTEXITCODE -ne 0) { throw "signtool sign failed ($LASTEXITCODE)" }
-
-& $signTool verify /pa /v $dllPath
-if ($LASTEXITCODE -ne 0) { throw "signtool verify /pa failed ($LASTEXITCODE)" }
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", $dllPath) -FailureContext "signtool sign vc7umd11.dll"
+Invoke-QuietTool -FilePath $signTool -ToolArgs @("verify", "/pa", "/v", $dllPath) -FailureContext "signtool verify /pa vc7umd11.dll"
 
 Remove-Item "$outDir\*.obj","$outDir\*.exp","$outDir\*.lib","$outDir\*.dxbc","$outDir\*.hlsl","$outDir\vc7umd_builtin_shaders_gen.h" -Force -ErrorAction SilentlyContinue
 if ($SymStoreDir -and (Test-Path $symStore)) {
@@ -244,5 +240,5 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     & $symStore add /f $pdbPath /s $SymStoreDir /t "RasPutWin" /c "vc7umd11" | Out-Null
 }
 
-Get-Item $dllPath,$pdbPath | Select-Object Name, Length, LastWriteTime | Format-Table -AutoSize
+Write-ArtifactSummary -LiteralPaths @($dllPath, $pdbPath)
 Write-Host "=== BUILD SUCCESS: vc7umd11.dll (static /MT, CIG/AppContainer clean) ===" -ForegroundColor Green

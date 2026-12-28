@@ -36,8 +36,7 @@ if ($LASTEXITCODE -ne 0) { throw "link.exe failed with $LASTEXITCODE" }
 if ($Sign) {
     $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } | Select-Object -First 1
     if ($cert -and (Test-Path $signTool)) {
-        & $signTool sign /q /sm /s My /sha1 $cert.Thumbprint /fd SHA256 $exe
-        if ($LASTEXITCODE -ne 0) { throw "signtool.exe failed with $LASTEXITCODE" }
+        Invoke-QuietTool -FilePath $signTool -ToolArgs @("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256", $exe) -FailureContext "signtool sign rasputwin_pe_launcher.exe"
     }
 }
 
