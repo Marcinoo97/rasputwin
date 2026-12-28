@@ -133,7 +133,13 @@ static int CheckVc7Gpu(void)
 
     D3DKMT_HANDLE hVc7 = 0;
     VC7_UMD_ADAPTER_INFO umdInfo;
+    BOOL haveUmdInfo = FALSE;
+    VC7_WDDM2_ESCAPE_PACKET escPkt;
+    NTSTATUS escSt = (NTSTATUS)0xC0000001L;
     ZeroMemory(&umdInfo, sizeof(umdInfo));
+    ZeroMemory(&escPkt, sizeof(escPkt));
+
+    EnablePrivilegeByName(L"SeLoadDriverPrivilege");
 
     for (ULONG i = 0; i < ea.NumAdapters; i++) {
         D3DKMT_QUERYADAPTERINFO qai;
@@ -146,9 +152,35 @@ static int CheckVc7Gpu(void)
         qai.PrivateDriverDataSize = sizeof(cand);
 
         if (hVc7 == 0 && NT_SUCCESS(D3DKMTQueryAdapterInfo(&qai)) && cand.Magic == VC7_UMD_INFO_MAGIC) {
-            hVc7    = infos[i].hAdapter;
-            umdInfo = cand;
-        } else if (infos[i].hAdapter != 0) {
+            hVc7        = infos[i].hAdapter;
+            umdInfo     = cand;
+            haveUmdInfo = TRUE;
+            continue;
+        }
+
+        /* Fallback for WddmMode=0 (KMDOD), where KMTQAITYPE_UMDRIVERPRIVATE returns STATUS_NOT_SUPPORTED */
+        if (hVc7 == 0 && infos[i].hAdapter != 0) {
+            VC7_WDDM2_ESCAPE_PACKET probe;
+            D3DKMT_ESCAPE esc;
+            ZeroMemory(&probe, sizeof(probe));
+            ZeroMemory(&esc, sizeof(esc));
+            probe.Base.Magic          = VC7_ESCAPE_MAGIC;
+            probe.Base.Version        = VC7_ESCAPE_VERSION;
+            probe.Base.Op             = Vc7EscapeQueryWddm2Telemetry;
+            esc.hAdapter              = infos[i].hAdapter;
+            esc.Type                  = D3DKMT_ESCAPE_DRIVERPRIVATE;
+            esc.pPrivateDriverData    = &probe;
+            esc.PrivateDriverDataSize = sizeof(probe);
+            NTSTATUS pSt = D3DKMTEscape(&esc);
+            if (NT_SUCCESS(pSt) && probe.Base.Magic == VC7_ESCAPE_MAGIC && probe.Base.HvsVersion != 0UL) {
+                hVc7   = infos[i].hAdapter;
+                escPkt = probe;
+                escSt  = pSt;
+                continue;
+            }
+        }
+
+        if (infos[i].hAdapter != 0) {
             D3DKMT_CLOSEADAPTER ca;
             ca.hAdapter = infos[i].hAdapter;
             D3DKMTCloseAdapter(&ca);
@@ -169,56 +201,94 @@ static int CheckVc7Gpu(void)
     qUmd.Type                  = KMTQAITYPE_UMDRIVERNAME;
     qUmd.pPrivateDriverData    = &umdFile;
     qUmd.PrivateDriverDataSize = sizeof(umdFile);
-    BOOL haveUmdName = NT_SUCCESS(D3DKMTQueryAdapterInfo(&qUmd)) && (umdFile.UmdFileName[0] != L'\0');
+    BOOL haveUmdName = haveUmdInfo && NT_SUCCESS(D3DKMTQueryAdapterInfo(&qUmd)) && (umdFile.UmdFileName[0] != L'\0');
     BOOL umdExists   = haveUmdName && (GetFileAttributesW(umdFile.UmdFileName) != INVALID_FILE_ATTRIBUTES);
 
-    EnablePrivilegeByName(L"SeLoadDriverPrivilege");
-    VC7_WDDM2_ESCAPE_PACKET escPkt;
-    ZeroMemory(&escPkt, sizeof(escPkt));
-    escPkt.Base.Magic   = VC7_ESCAPE_MAGIC;
-    escPkt.Base.Version = VC7_ESCAPE_VERSION;
-    escPkt.Base.Op      = Vc7EscapeQueryWddm2Telemetry;
+    if (!NT_SUCCESS(escSt)) {
+        ZeroMemory(&escPkt, sizeof(escPkt));
+        escPkt.Base.Magic   = VC7_ESCAPE_MAGIC;
+        escPkt.Base.Version = VC7_ESCAPE_VERSION;
+        escPkt.Base.Op      = Vc7EscapeQueryWddm2Telemetry;
 
-    D3DKMT_ESCAPE esc;
-    ZeroMemory(&esc, sizeof(esc));
-    esc.hAdapter              = hVc7;
-    esc.Type                  = D3DKMT_ESCAPE_DRIVERPRIVATE;
-    esc.pPrivateDriverData    = &escPkt;
-    esc.PrivateDriverDataSize = sizeof(escPkt);
-    NTSTATUS escSt = D3DKMTEscape(&esc);
+        D3DKMT_ESCAPE esc;
+        ZeroMemory(&esc, sizeof(esc));
+        esc.hAdapter              = hVc7;
+        esc.Type                  = D3DKMT_ESCAPE_DRIVERPRIVATE;
+        esc.pPrivateDriverData    = &escPkt;
+        esc.PrivateDriverDataSize = sizeof(escPkt);
+        escSt = D3DKMTEscape(&esc);
+    }
 
     D3DKMT_CLOSEADAPTER ca;
     ca.hAdapter = hVc7;
     D3DKMTCloseAdapter(&ca);
 
+    BOOL isFullWddm = haveUmdInfo ? (umdInfo.WddmMode == 1UL) : (NT_SUCCESS(escSt) && escPkt.FullWddmActive != 0UL);
     int fail = 0;
-    if (umdInfo.WddmMode != 1UL || !umdExists) {
+    if (isFullWddm && !umdExists) {
         fail = 1;
     }
     if (NT_SUCCESS(escSt) && escPkt.MmuFaultCount != 0) {
         fail = 1;
     }
 
-    ULONG bld = umdInfo.DriverBuildNumber;
-    printf("[%s] vc7km.sys + vc7umd11.dll (ACPI\\BRCM2713 - VideoCore VII WDDM 2.7 GPU):\n",
-           fail ? "FAIL" : "PASS");
-    printf("       WDDM Mode / Build: %s (Build %lu.%lu.%lu.%lu, HVS=0x%02lX, V3D=%lu MHz)\n",
-           (umdInfo.WddmMode == 1UL) ? "Full WDDM 2.7" : "KMDOD",
-           (bld >> 24) & 0xFFUL, (bld >> 16) & 0xFFUL, (bld >> 8) & 0xFFUL, bld & 0xFFUL,
-           umdInfo.HvsVersion, umdInfo.V3dClockHz / 1000000UL);
-    printf("       GPU Memory / UMD : Seg1=%llu MB, Seg2=%llu MB | DX11 UMD=%s\n",
-           umdInfo.LocalVramBytes / (1024ULL * 1024ULL),
-           umdInfo.SysApertureBytes / (1024ULL * 1024ULL),
-           umdExists ? "PRESENT" : "MISSING");
+    ULONG bld = haveUmdInfo ? umdInfo.DriverBuildNumber : 0UL;
+    ULONG hvsVer = haveUmdInfo ? umdInfo.HvsVersion : (NT_SUCCESS(escSt) ? escPkt.Base.HvsVersion : 0UL);
+    const char *stepStr = (NT_SUCCESS(escSt) && escPkt.Base.IsSteppingD0 != 0UL) ? "D0" : "C0/C1";
+
+    printf("[%s] vc7km.sys%s (ACPI\\BRCM2720 - VideoCore VII %s):\n",
+           fail ? "FAIL" : "PASS",
+           isFullWddm ? " + vc7umd11.dll" : "",
+           isFullWddm ? "WDDM 2.7 GPU" : "KMDOD Display-Only");
+    if (haveUmdInfo) {
+        printf("       WDDM Mode / Build: %s (Build %lu.%lu.%lu.%lu, HVS=0x%02lX [%s], V3D=%lu MHz, HSM=%lu MHz)\n",
+               isFullWddm ? "Full WDDM 2.7" : "KMDOD (WddmMode=0)",
+               (bld >> 24) & 0xFFUL, (bld >> 16) & 0xFFUL, (bld >> 8) & 0xFFUL, bld & 0xFFUL,
+               hvsVer, stepStr, umdInfo.V3dClockHz / 1000000UL,
+               NT_SUCCESS(escSt) ? (escPkt.HsmClockHz / 1000000UL) : 0UL);
+        printf("       GPU Memory / UMD : Seg1=%llu MB (PA=0x%010llX), Seg2=%llu MB | DX11 UMD=%s\n",
+               umdInfo.LocalVramBytes / (1024ULL * 1024ULL),
+               NT_SUCCESS(escSt) ? escPkt.LocalVramPhys : 0ULL,
+               umdInfo.SysApertureBytes / (1024ULL * 1024ULL),
+               umdExists ? "PRESENT" : "MISSING");
+    } else {
+        printf("       WDDM Mode / Build: KMDOD (WddmMode=0, HVS=0x%02lX [%s], HSM=%lu MHz, TFU=%s)\n",
+               hvsVer, stepStr,
+               NT_SUCCESS(escSt) ? (escPkt.HsmClockHz / 1000000UL) : 0UL,
+               (NT_SUCCESS(escSt) && escPkt.Base.TfuReady != 0UL) ? "READY" : "OFF");
+    }
     if (NT_SUCCESS(escSt)) {
         printf("       Display Targets  : HDMI0=%s (%lux%lu@%luHz) | HDMI1=%s (%lux%lu@%luHz)\n",
                escPkt.Base.Targets[0].Connected ? "Connected" : "Disconnected",
                escPkt.Base.Targets[0].ActiveW, escPkt.Base.Targets[0].ActiveH, escPkt.Base.Targets[0].ActiveHz,
                escPkt.Base.Targets[1].Connected ? "Connected" : "Disconnected",
                escPkt.Base.Targets[1].ActiveW, escPkt.Base.Targets[1].ActiveH, escPkt.Base.Targets[1].ActiveHz);
-        printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu MmuFaults=%llu TDRs=%lu (MaxISR=%luus MaxDPC=%luus)\n\n",
+        for (ULONG t = 0; t < 2; t++) {
+            const VC7_TARGET_TELEMETRY *tt = &escPkt.Base.Targets[t];
+            printf("       HDMI%lu EDID / DDC : HasEdid=%s (%lu B, Sink=%s) | St=0x%08lX Stage=%lu IIC=0x%02lX Retries=%lu\n",
+                   t,
+                   tt->HasEdid ? "YES" : "NO",
+                   tt->EdidSize,
+                   tt->IsHdmiSink ? "HDMI" : "DVI",
+                   escPkt.TargetEdidStatus[t],
+                   escPkt.TargetEdidStage[t],
+                   escPkt.TargetDdcIic[t],
+                   escPkt.TargetEdidRetries[t]);
+            if (tt->Connected) {
+                printf("       HDMI%lu Pipe Regs  : HVS_ST=0x%08lX PV_V=0x%08lX Frames=%lu PClk=%lu Hz\n",
+                       t, tt->HvsDispStatus, tt->PvVControl, tt->HdFrameCount, tt->PixelClockHz);
+            }
+        }
+        printf("       V3D / TFU Silicon: Core0=0x%08lX/0x%08lX Hub1=0x%08lX | TFU=%s SelfTest=%s (Stage=%lu SMS=0x%08lX MMU=0x%08lX Int=0x%08lX)\n",
+               escPkt.V3dCore0Ident0, escPkt.V3dCore0Ident1, escPkt.Base.TfuDiagHubIdent1,
+               escPkt.Base.TfuReady ? "READY" : "OFF",
+               escPkt.Base.TfuSelfTestPassed ? "PASS" : "FAIL",
+               escPkt.Base.TfuDiagStage, escPkt.Base.TfuDiagSmsRee,
+               escPkt.Base.TfuDiagMmuCtl, escPkt.Base.TfuDiagIntSts);
+        printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu Fence=%lu/%lu MmuFaults=%llu (Vio=0x%08lX) TDRs=%lu (MaxISR=%luus MaxDPC=%luus)\n\n",
                escPkt.Node0ClJobs, escPkt.Node0CsdJobs, escPkt.Node0TfuJobs,
-               escPkt.PrimaryFlips, escPkt.MmuFaultCount, escPkt.Node0TdrResetCount,
+               escPkt.PrimaryFlips, escPkt.Node0SubmittedFence, escPkt.Node0CompletedFence,
+               escPkt.MmuFaultCount, escPkt.LastMmuVioAddr, escPkt.Node0TdrResetCount,
                escPkt.Base.MaxIsrTimeUs, escPkt.Base.MaxDpcTimeUs);
     } else {
         printf("       KMD Escape Stats : Skipped (status=0x%08lX; run as Administrator for live V3D/ISR telemetry)\n\n",

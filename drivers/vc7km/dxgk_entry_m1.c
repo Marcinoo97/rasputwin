@@ -899,6 +899,7 @@ Vc7AddDevice(
     ext->VisualTraceEnabled     = (Vc7ReadServiceParamDword(L"VisualTrace", 0UL) != 0UL) ? TRUE : FALSE;
     ext->HeadlessVirtualDisplay = (Vc7ReadServiceParamDword(L"HeadlessVirtualDisplay", 0UL) != 0UL) ? TRUE : FALSE;
     ext->TestSimulateNoHpd      = (Vc7ReadServiceParamDword(L"TestSimulateNoHpd", 0UL) != 0UL) ? TRUE : FALSE;
+    ext->TestSimulateNoEdid     = (Vc7ReadServiceParamDword(L"TestSimulateNoEdid", 0UL) != 0UL) ? TRUE : FALSE;
     ext->DynClkEnabled          = (Vc7ReadServiceParamDword(L"DynamicClockScaling", 1UL) != 0UL) ? TRUE : FALSE;
     {
         ULONG idleMs = Vc7ReadServiceParamDword(L"GpuClkIdleTimeoutMs", 500UL);
@@ -2371,7 +2372,8 @@ Vc7Escape(
 
     case Vc7EscapeQueryWddm2Telemetry: {
         PVC7_WDDM2_ESCAPE_PACKET w2;
-        if (pEscape->PrivateDriverDataSize < sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
+        ULONG minLegacySize = (ULONG)FIELD_OFFSET(VC7_WDDM2_ESCAPE_PACKET, HsmClockHz);
+        if (pEscape->PrivateDriverDataSize < minLegacySize) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         w2 = (PVC7_WDDM2_ESCAPE_PACKET)pEscape->pPrivateDriverData;
@@ -2399,6 +2401,17 @@ Vc7Escape(
         w2->LocalVramBytes      = (ULONGLONG)ext->LocalVramBytes;
         w2->PrimaryFlips        = (ULONG)InterlockedCompareExchange(&ext->PrimaryFlips, 0, 0);
         w2->ActiveProcesses     = (ULONG)InterlockedCompareExchange(&ext->ActiveProcessCount, 0, 0);
+        if (pEscape->PrivateDriverDataSize >= sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
+            w2->HsmClockHz           = ext->HsmClockHz;
+            w2->ReservedExt          = 0UL;
+            w2->LocalVramPhys        = (ULONGLONG)ext->LocalVramPhys.QuadPart;
+            for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                w2->TargetEdidStatus[t]  = ext->Targets[t].LastEdidStatus;
+                w2->TargetDdcIic[t]      = ext->Targets[t].LastDdcIicEnable;
+                w2->TargetEdidStage[t]   = ext->Targets[t].LastEdidFailStage;
+                w2->TargetEdidRetries[t] = ext->Targets[t].EdidRetryCount;
+            }
+        }
         return STATUS_SUCCESS;
     }
 

@@ -182,18 +182,27 @@ Vc7DdcTransferChunk(
     _Inout_updates_bytes_(Len) PUCHAR Buf,
     _In_ ULONG Len,
     _In_ ULONG CondFlags,
-    _In_ BOOLEAN SendAddr
+    _In_ BOOLEAN SendAddr,
+    _Out_opt_ PULONG OutLastIic
 )
 {
     NTSTATUS status;
     ULONG ctlReg = BSC_CTL_SCL_SEL_97K | BSC_CTL_DIV_CLK | (IsRead ? BSC_CTL_DTF_RD : BSC_CTL_DTF_WR);
+    ULONG lastIic = 0UL;
 
+    if (OutLastIic != NULL) {
+        *OutLastIic = 0UL;
+    }
     if (Len == 0 || Len > 32) {
         return STATUS_INVALID_PARAMETER;
     }
 
     status = Vc7DdcWaitIdle(Ext, DdcSlot);
     if (!NT_SUCCESS(status)) {
+        lastIic = Vc7MmioRead32(Ext, DdcSlot, BSC_IIC_ENABLE);
+        if (OutLastIic != NULL) {
+            *OutLastIic = lastIic;
+        }
         Vc7MmioWrite32(Ext, DdcSlot, BSC_CNT_REG, 0);
         Vc7MmioWrite32(Ext, DdcSlot, BSC_IIC_ENABLE, 0);
         return status;
@@ -226,6 +235,7 @@ Vc7DdcTransferChunk(
     status = STATUS_IO_TIMEOUT;
     for (ULONG tries = 0; tries < 2500; tries++) {
         ULONG iic = Vc7MmioRead32(Ext, DdcSlot, BSC_IIC_ENABLE);
+        lastIic = iic;
         if ((iic & BSC_IIC_INTRP) != 0) {
             if ((iic & BSC_IIC_NOACK) != 0) {
                 status = STATUS_NO_SUCH_DEVICE;
@@ -235,6 +245,10 @@ Vc7DdcTransferChunk(
             break;
         }
         KeStallExecutionProcessor(20);
+    }
+
+    if (OutLastIic != NULL) {
+        *OutLastIic = lastIic;
     }
 
     if (NT_SUCCESS(status) && IsRead) {
@@ -259,7 +273,9 @@ Vc7DdcReadEdidBlock(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG TargetId,
     _In_ ULONG BlockIndex,
-    _Out_writes_bytes_(VC7_EDID_BLOCK_SIZE) PUCHAR OutBlock
+    _Out_writes_bytes_(VC7_EDID_BLOCK_SIZE) PUCHAR OutBlock,
+    _Out_opt_ PULONG OutLastIic,
+    _Out_opt_ PULONG OutFailStage
 )
 {
     static const UCHAR edidHdr[8] = { 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00 };
@@ -269,8 +285,16 @@ Vc7DdcReadEdidBlock(
     BOOLEAN useSimpleStopStart = FALSE;
     NTSTATUS status;
     ULONG sum = 0;
+    ULONG lastIic = 0UL;
+    ULONG failStage = 0UL;
 
     RtlZeroMemory(OutBlock, VC7_EDID_BLOCK_SIZE);
+    if (OutLastIic != NULL) {
+        *OutLastIic = 0UL;
+    }
+    if (OutFailStage != NULL) {
+        *OutFailStage = 0UL;
+    }
 
     for (ULONG pos = 0; pos < VC7_EDID_BLOCK_SIZE; pos += 32) {
         UCHAR curOff = (UCHAR)(off + pos);
@@ -278,15 +302,19 @@ Vc7DdcReadEdidBlock(
         if (!useSimpleStopStart) {
             /* Mode A: repeated-START keeping BSC_IIC_NOSTOP active until final read */
             if (seg != 0) {
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x30, FALSE, &seg, 1, BSC_IIC_NOSTOP, TRUE);
+                failStage = 1UL;
+                status = Vc7DdcTransferChunk(Ext, ddc, 0x30, FALSE, &seg, 1, BSC_IIC_NOSTOP, TRUE, &lastIic);
                 if (NT_SUCCESS(status)) {
-                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_RESTART | BSC_IIC_NOSTOP, TRUE);
+                    failStage = 2UL;
+                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_RESTART | BSC_IIC_NOSTOP, TRUE, &lastIic);
                 }
             } else {
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_NOSTOP, TRUE);
+                failStage = 2UL;
+                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_NOSTOP, TRUE, &lastIic);
             }
             if (NT_SUCCESS(status)) {
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, BSC_IIC_RESTART, TRUE);
+                failStage = 3UL;
+                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, BSC_IIC_RESTART, TRUE, &lastIic);
             }
             if (!NT_SUCCESS(status) && pos == 0 && seg == 0) {
                 /* Fallback Mode B: standard STOP + START for sinks/adapters sensitive to held NOSTOP */
@@ -294,31 +322,54 @@ Vc7DdcReadEdidBlock(
                 Vc7MmioWrite32(Ext, ddc, BSC_IIC_ENABLE, 0);
                 Vc7DelayUs(200);
                 useSimpleStopStart = TRUE;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE);
+                failStage = 4UL;
+                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE, &lastIic);
                 if (NT_SUCCESS(status)) {
-                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE);
+                    failStage = 5UL;
+                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE, &lastIic);
                 }
             }
         } else {
-            status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE);
+            failStage = 4UL;
+            status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE, &lastIic);
             if (NT_SUCCESS(status)) {
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE);
+                failStage = 5UL;
+                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE, &lastIic);
             }
         }
 
         if (!NT_SUCCESS(status)) {
+            if (OutLastIic != NULL) {
+                *OutLastIic = lastIic;
+            }
+            if (OutFailStage != NULL) {
+                *OutFailStage = failStage;
+            }
             return status;
         }
     }
 
+    if (OutLastIic != NULL) {
+        *OutLastIic = lastIic;
+    }
+
     if (BlockIndex == 0 && RtlCompareMemory(OutBlock, edidHdr, sizeof(edidHdr)) != sizeof(edidHdr)) {
+        if (OutFailStage != NULL) {
+            *OutFailStage = 6UL;
+        }
         return STATUS_CRC_ERROR;
     }
 
     for (ULONG i = 0; i < VC7_EDID_BLOCK_SIZE; i++) {
         sum += OutBlock[i];
     }
-    return ((sum & 0xFFUL) == 0) ? STATUS_SUCCESS : STATUS_CRC_ERROR;
+    if ((sum & 0xFFUL) != 0) {
+        if (OutFailStage != NULL) {
+            *OutFailStage = 7UL;
+        }
+        return STATUS_CRC_ERROR;
+    }
+    return STATUS_SUCCESS;
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -333,7 +384,7 @@ Vc7ScdcWriteByte(
     UCHAR payload[2];
     payload[0] = RegOffset;
     payload[1] = Value;
-    (VOID)Vc7DdcTransferChunk(Ext, g_HdmiPorts[TargetId].Ddc, 0x54, FALSE, payload, 2, 0, TRUE);
+    (VOID)Vc7DdcTransferChunk(Ext, g_HdmiPorts[TargetId].Ddc, 0x54, FALSE, payload, 2, 0, TRUE, NULL);
 }
 
 /* =========================================================================
@@ -661,6 +712,7 @@ Vc7ReadTestRegistryOverrides(
 
     Ext->TestForceHpdMask       = 0;
     Ext->TestSimulateNoHpd      = FALSE;
+    Ext->TestSimulateNoEdid     = FALSE;
     Ext->HeadlessVirtualDisplay = FALSE;
 
     RtlInitUnicodeString(
@@ -698,6 +750,15 @@ Vc7ReadTestRegistryOverrides(
             ULONG v = 0;
             RtlCopyMemory(&v, kv.Info.Data, sizeof(ULONG));
             Ext->TestSimulateNoHpd = (v != 0UL) ? TRUE : FALSE;
+        }
+
+        RtlZeroMemory(&kv, sizeof(kv));
+        RtlInitUnicodeString(&valName, L"TestSimulateNoEdid");
+        if (NT_SUCCESS(ZwQueryValueKey(hKey, &valName, KeyValuePartialInformation, &kv, sizeof(kv), &resLen)) &&
+            kv.Info.Type == REG_DWORD && kv.Info.DataLength >= sizeof(ULONG)) {
+            ULONG v = 0;
+            RtlCopyMemory(&v, kv.Info.Data, sizeof(ULONG));
+            Ext->TestSimulateNoEdid = (v != 0UL) ? TRUE : FALSE;
         }
 
         if (!Ext->TestSimulateNoHpd) {
@@ -894,56 +955,75 @@ Vc7HdmiProbeTarget(
     }
 
     if (tgt->Connected && !tgt->HasMonitorEdid) {
-        for (ULONG edidTry = 0; edidTry < 6UL; edidTry++) {
-            if (NT_SUCCESS(Vc7DdcReadEdidBlock(Ext, TargetId, 0, tgt->EdidRaw))) {
-                ULONG extCount = tgt->EdidRaw[0x7E];
-                if (extCount >= VC7_EDID_MAX_BLOCKS) {
-                    extCount = VC7_EDID_MAX_BLOCKS - 1;
-                }
-                tgt->EdidSize = VC7_EDID_BLOCK_SIZE;
-                for (ULONG b = 1; b <= extCount; b++) {
-                    BOOLEAN extOk = FALSE;
-                    for (ULONG extTry = 0; extTry < 3UL; extTry++) {
-                        if (NT_SUCCESS(Vc7DdcReadEdidBlock(
-                                Ext,
-                                TargetId,
-                                b,
-                                &tgt->EdidRaw[b * VC7_EDID_BLOCK_SIZE]))) {
-                            extOk = TRUE;
-                            break;
-                        }
-                        if (extTry + 1UL >= 3UL || Ext->Removing || tgt->HpdForceOverride ||
-                            KeGetCurrentIrql() != PASSIVE_LEVEL) {
-                            break;
-                        }
-                        {
-                            LARGE_INTEGER extDelay;
-                            extDelay.QuadPart = -150000LL; /* 15 ms CEA extension retry settle */
-                            (VOID)KeDelayExecutionThread(KernelMode, FALSE, &extDelay);
-                        }
-                    }
-                    if (extOk) {
-                        tgt->EdidSize += VC7_EDID_BLOCK_SIZE;
-                    } else {
-                        break;
-                    }
-                }
-                tgt->HasMonitorEdid = TRUE;
-                break;
-            }
+        tgt->LastEdidStatus    = (ULONG)STATUS_SUCCESS;
+        tgt->LastDdcIicEnable  = 0UL;
+        tgt->LastEdidFailStage = 0UL;
+        tgt->EdidRetryCount    = 0UL;
 
-            if (edidTry + 1UL >= 6UL || Ext->Removing || tgt->HpdForceOverride ||
-                KeGetCurrentIrql() != PASSIVE_LEVEL) {
-                break;
-            }
-            {
-                LARGE_INTEGER ddcDelay;
-                ddcDelay.QuadPart = -450000LL; /* 45 ms micro-HDMI DDC pin-seating / sink wake retry */
-                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &ddcDelay);
-            }
-            tgt->Connected = Vc7HdmiReadLiveHpd(Ext, TargetId);
-            if (!tgt->Connected) {
-                break;
+        if (Ext->TestSimulateNoEdid) {
+            tgt->LastEdidStatus    = (ULONG)STATUS_NO_SUCH_DEVICE;
+            tgt->LastEdidFailStage = 8UL; /* TestSimulateNoEdid override */
+        } else {
+            for (ULONG edidTry = 0; edidTry < 6UL; edidTry++) {
+                ULONG blk0Iic = 0UL;
+                ULONG blk0Stage = 0UL;
+                NTSTATUS blk0St = Vc7DdcReadEdidBlock(Ext, TargetId, 0, tgt->EdidRaw, &blk0Iic, &blk0Stage);
+                tgt->EdidRetryCount    = edidTry + 1UL;
+                tgt->LastEdidStatus    = (ULONG)blk0St;
+                tgt->LastDdcIicEnable  = blk0Iic;
+                tgt->LastEdidFailStage = blk0Stage;
+                if (NT_SUCCESS(blk0St)) {
+                    ULONG extCount = tgt->EdidRaw[0x7E];
+                    if (extCount >= VC7_EDID_MAX_BLOCKS) {
+                        extCount = VC7_EDID_MAX_BLOCKS - 1;
+                    }
+                    tgt->EdidSize = VC7_EDID_BLOCK_SIZE;
+                    for (ULONG b = 1; b <= extCount; b++) {
+                        BOOLEAN extOk = FALSE;
+                        for (ULONG extTry = 0; extTry < 3UL; extTry++) {
+                            if (NT_SUCCESS(Vc7DdcReadEdidBlock(
+                                    Ext,
+                                    TargetId,
+                                    b,
+                                    &tgt->EdidRaw[b * VC7_EDID_BLOCK_SIZE],
+                                    NULL,
+                                    NULL))) {
+                                extOk = TRUE;
+                                break;
+                            }
+                            if (extTry + 1UL >= 3UL || Ext->Removing || tgt->HpdForceOverride ||
+                                KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                                break;
+                            }
+                            {
+                                LARGE_INTEGER extDelay;
+                                extDelay.QuadPart = -150000LL; /* 15 ms CEA extension retry settle */
+                                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &extDelay);
+                            }
+                        }
+                        if (extOk) {
+                            tgt->EdidSize += VC7_EDID_BLOCK_SIZE;
+                        } else {
+                            break;
+                        }
+                    }
+                    tgt->HasMonitorEdid = TRUE;
+                    break;
+                }
+
+                if (edidTry + 1UL >= 6UL || Ext->Removing || tgt->HpdForceOverride ||
+                    KeGetCurrentIrql() != PASSIVE_LEVEL) {
+                    break;
+                }
+                {
+                    LARGE_INTEGER ddcDelay;
+                    ddcDelay.QuadPart = -450000LL; /* 45 ms micro-HDMI DDC pin-seating / sink wake retry */
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &ddcDelay);
+                }
+                tgt->Connected = Vc7HdmiReadLiveHpd(Ext, TargetId);
+                if (!tgt->Connected) {
+                    break;
+                }
             }
         }
     }

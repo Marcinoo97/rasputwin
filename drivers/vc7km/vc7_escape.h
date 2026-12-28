@@ -107,6 +107,15 @@ typedef struct _VC7_WDDM2_ESCAPE_PACKET {
     ULONGLONG         LocalVramBytes;
     ULONG             PrimaryFlips;
     ULONG             ActiveProcesses;
+
+    /* Extended display / EDID / LocalVram diagnostics (Issue #7) */
+    ULONG             HsmClockHz;
+    ULONG             ReservedExt;
+    ULONGLONG         LocalVramPhys;
+    ULONG             TargetEdidStatus[2];
+    ULONG             TargetDdcIic[2];
+    ULONG             TargetEdidStage[2];
+    ULONG             TargetEdidRetries[2];
 } VC7_WDDM2_ESCAPE_PACKET, *PVC7_WDDM2_ESCAPE_PACKET;
 
 typedef enum _VC7_HDMI_AUDIO_ESCAPE_SUBOP {

@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = vc7km.cat
-DriverVer   = 12/26/2026,0.3.8.3
+DriverVer   = 12/28/2026,0.3.8.4
 PnpLockdown = 1
 
 [DestinationDirs]

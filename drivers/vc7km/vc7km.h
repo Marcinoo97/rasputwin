@@ -139,6 +139,10 @@ typedef struct _VC7_TARGET_STATE {
     BOOLEAN            VirtualConnected;/* HeadlessVirtualDisplay 1080p60 active */
     UCHAR              EdidRaw[VC7_EDID_BLOCK_SIZE * VC7_EDID_MAX_BLOCKS];
     ULONG              EdidSize;
+    ULONG              LastEdidStatus;
+    ULONG              LastDdcIicEnable;
+    ULONG              LastEdidFailStage;
+    ULONG              EdidRetryCount;
     VC7_DISPLAY_TIMING Modes[VC7_MAX_PARSED_MODES];
     ULONG              ModeCount;
     VC7_DISPLAY_TIMING ActiveTiming;
@@ -453,6 +457,7 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     TestForceHpdMask;
     BOOLEAN                   HeadlessVirtualDisplay;
     BOOLEAN                   TestSimulateNoHpd;
+    BOOLEAN                   TestSimulateNoEdid;
     BOOLEAN                   VisualTraceEnabled;
     NTSTATUS                  LastSyncNotifyStatus;
     const ULONG_PTR          *KiBugCheckDataPtr;
