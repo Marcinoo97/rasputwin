@@ -125,6 +125,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Download built RasPutWin-Bundle-ARM64
         uses: actions/download-artifact@v8
@@ -197,34 +198,25 @@ jobs:
         run: |
           set -euo pipefail
 
-          cat << EOF > release_notes_header.md
-          ## Quick Start (Windows 10 / 11 PC + Raspberry Pi 5)
-
-          1. **All-in-One Installer Kit:** Download and extract **\`RasPutWin-Installer-Kit-${TAG}.zip\`** on any Windows 10 or Windows 11 PC, insert a **16 GB – 128 GB USB 3.x flash drive**, and run from **Administrator PowerShell**:
-             \`\`\`powershell
-             powershell -NoProfile -ExecutionPolicy Bypass -File .\tools\windows\build_rasputwin_media.ps1
-             \`\`\`
-             See the **[Installation & Setup Guide](https://github.com/${GITHUB_REPOSITORY}/wiki/Installation-and-Setup-Guide)** for full walkthrough details.
-          2. **In-Place UEFI Firmware Upgrade Only:** Extract **\`RasPutWin-UEFI-Firmware-${TAG}.zip\`** onto your Raspberry Pi 5's FAT32 EFI System Partition — suspend BitLocker first if enabled (see the **[FAQ](https://github.com/${GITHUB_REPOSITORY}/wiki/FAQ)**).
-
-          ### SHA-256 Checksums (\`SHA256SUMS.txt\`)
-          \`\`\`text
-          $(cat release_out/SHA256SUMS.txt)
-          \`\`\`
-          EOF
-
-          sed -i 's/^          //' release_notes_header.md
+          python3 ./tools/generate_release_notes.py \
+            --repo-root . \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${TAG}" \
+            --manifest "release_out/bundle_manifest-${TAG}.json" \
+            --sha256sums "release_out/SHA256SUMS.txt" \
+            --is-prerelease "${IS_PRERELEASE}" \
+            --out release_notes.md
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
             echo "Updating existing release ${TAG}..."
             gh release upload "${TAG}" release_out/* --clobber
             if [ "${IS_PRERELEASE}" = "true" ]; then
-              gh release edit "${TAG}" --title "${TITLE}" --prerelease
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file release_notes.md --prerelease
             else
-              gh release edit "${TAG}" --title "${TITLE}" --prerelease=false --draft=false --latest
+              gh release edit "${TAG}" --title "${TITLE}" --notes-file release_notes.md --prerelease=false --draft=false --latest
             fi
           else
-            CREATE_FLAGS=(--target "${GITHUB_SHA}" --title "${TITLE}" --notes-file release_notes_header.md --generate-notes)
+            CREATE_FLAGS=(--target "${GITHUB_SHA}" --title "${TITLE}" --notes-file release_notes.md)
             if [ "${IS_PRERELEASE}" = "true" ]; then
               CREATE_FLAGS+=(--prerelease)
             else
@@ -269,6 +261,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          fetch-tags: true
 
       - name: Verify release assets, validate SHA256SUMS, and promote to Latest
         env:
@@ -301,7 +296,17 @@ jobs:
           echo "=== Verifying cryptographic SHA-256 integrity of all release assets ==="
           (cd verify_rel && sha256sum -c SHA256SUMS.txt)
 
-          EDIT_ARGS=(--draft=false --prerelease=false --latest)
+          python3 ./tools/generate_release_notes.py \
+            --repo-root . \
+            --repo "${GITHUB_REPOSITORY}" \
+            --tag "${TAG}" \
+            --ref "${TAG}" \
+            --manifest "verify_rel/bundle_manifest-${TAG}.json" \
+            --sha256sums "verify_rel/SHA256SUMS.txt" \
+            --is-prerelease false \
+            --out release_notes.md
+
+          EDIT_ARGS=(--draft=false --prerelease=false --latest --notes-file release_notes.md)
           if [ -n "${CUSTOM_TITLE}" ]; then
             EDIT_ARGS+=(--title "${CUSTOM_TITLE}")
           fi

@@ -26,6 +26,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
+$RasPutWinMediaBuilderVersion = "1.1.0"
 
 $ScriptBaseDir = if (Test-Path (Join-Path $PSScriptRoot "..\..\drivers")) {
     (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path

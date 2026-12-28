@@ -1,4 +1,5 @@
 @echo off
+REM RasPutWin Live Driver, Config & Firmware Updater (Version: 1.0.0)
 setlocal
 set "SCRIPT_DIR=%~dp0"
 echo === Updating RasPutWin Drivers from %SCRIPT_DIR%Drivers ===

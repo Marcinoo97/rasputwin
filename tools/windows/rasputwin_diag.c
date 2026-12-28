@@ -31,6 +31,8 @@ typedef LONG NTSTATUS;
 #define NT_SUCCESS(Status) (((NTSTATUS)(Status)) >= 0)
 #endif
 
+#define RASPUTWIN_DIAG_VERSION "1.0.0"
+
 /* TBS TPM Device Info (tbs.dll!Tbsi_GetDeviceInfo) */
 typedef struct _RASPUTWIN_TPM_DEVICE_INFO {
     UINT32 structVersion;

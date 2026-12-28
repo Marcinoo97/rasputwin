@@ -27,6 +27,7 @@
 #define EFI_TEXT_ATTR_WHITE_ON_BLACK 0x0FULL
 #define EFI_TEXT_ATTR_CYAN_ON_BLACK  0x0BULL
 #define EFI_TEXT_ATTR_YELLOW_ON_BLACK 0x0EULL
+#define RASPUTWIN_USB_BOOT_VERSION   "1.0.0"
 
 typedef unsigned char      UINT8;
 typedef unsigned short     UINT16;

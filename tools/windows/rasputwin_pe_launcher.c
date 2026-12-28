@@ -24,6 +24,7 @@ typedef struct {
 #define RPI_PLATFORM_FORMSET_GUID_STR L"{677a7ac5-7d92-4288-8bf0-97048102d11c}"
 #define RASPUTWIN_EEPROM_INFO_MAGIC   0x45575052U
 #define RPI5_MIN_EEPROM_EPOCH         1796169600U
+#define RASPUTWIN_PE_LAUNCHER_VERSION "1.0.0"
 
 static BOOL PathExists(LPCWSTR path) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
