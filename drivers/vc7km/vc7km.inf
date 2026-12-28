@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = vc7km.cat
-DriverVer   = 12/28/2026,0.3.8.4
+DriverVer   = 12/28/2026,0.3.8.5
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -63,7 +63,7 @@ ServiceBinary = %13%\vc7km.sys
 AddReg        = Vc7Km_Service_AddReg
 
 [Vc7Km_Service_AddReg]
-HKR, "Parameters", "WddmMode", %REG_DWORD%, 1
+HKR, "Parameters", "WddmMode", %REG_DWORD_NOCLOBBER%, 1
 
 [Vc7Km_SoftwareSettings]
 HKR,, InstalledDisplayDrivers, %REG_MULTI_SZ%, vc7km
@@ -76,5 +76,6 @@ ManufacturerName = "RasPutWin Project"
 DiskName         = "RasPutWin VideoCore VII Driver Media"
 Vc7Km.DeviceDesc = "Raspberry Pi 5 VideoCore VII Display & Graphics (BCM2712)"
 Vc7Km.ServiceDesc = "RasPutWin VideoCore VII Display & Graphics Miniport"
-REG_MULTI_SZ     = 0x00010000
-REG_DWORD        = 0x00010001
+REG_MULTI_SZ        = 0x00010000
+REG_DWORD           = 0x00010001
+REG_DWORD_NOCLOBBER = 0x00010003

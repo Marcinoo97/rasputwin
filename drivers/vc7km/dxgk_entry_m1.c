@@ -417,6 +417,28 @@ Vc7SynthVsyncTimerCallback(
         if (ext->FullWddmMode && ext->Node0Ready) {
             LONG vsBit = (t == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
             ext->PendingVsyncPhys[t] = ext->Sources[sid].CurrentPrimarySegOffset;
+            ext->PendingVsyncQpc[t]  = nowQpc;
+            if (ext->Sources[sid].MpoFlipMode) {
+                ULONG n = 0UL;
+                for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                    if (ext->Sources[sid].MpoLayerSeen[l] || ext->Sources[sid].MpoPlanes[l].Enabled) {
+                        ext->PendingMpoVsyncInfo[t][n].LayerIndex  = l;
+                        ext->PendingMpoVsyncInfo[t][n].PresentId   = ext->Sources[sid].MpoLastPresentId[l];
+                        ext->PendingMpoVsyncInfo[t][n].Flags.Value = 0U;
+                        n++;
+                    }
+                }
+                if (n == 0UL) {
+                    ext->PendingMpoVsyncInfo[t][0].LayerIndex  = 0UL;
+                    ext->PendingMpoVsyncInfo[t][0].PresentId   = ext->Sources[sid].MpoLastPresentId[0];
+                    ext->PendingMpoVsyncInfo[t][0].Flags.Value = 0U;
+                    n = 1UL;
+                }
+                ext->PendingMpoVsyncCount[t] = n;
+                ext->PendingVsyncUseMpo2[t]  = TRUE;
+            } else {
+                ext->PendingVsyncUseMpo2[t] = FALSE;
+            }
             __dmb(_ARM64_BARRIER_ISHST);
             (VOID)InterlockedOr(&ext->PendingNotifyFlags, vsBit);
             queueNotifyDpc = TRUE;
@@ -1077,6 +1099,16 @@ Vc7StartDevice(
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
+    for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
+        ext->Sources[s].MpoFlipMode         = FALSE;
+        ext->Sources[s].MpoActive           = FALSE;
+        ext->Sources[s].MpoActivePlaneCount = 0UL;
+        RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+        RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
+        RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+        ext->PendingVsyncUseMpo2[s]  = FALSE;
+        ext->PendingMpoVsyncCount[s] = 0UL;
+    }
 
     RtlZeroMemory(&devInfo, sizeof(devInfo));
     status = DxgkInterface->DxgkCbGetDeviceInformation(DxgkInterface->DeviceHandle, &devInfo);
@@ -1511,20 +1543,70 @@ Vc7PollPvTargetVsyncIsr(
             return TRUE;
         }
         if (Ext->Node0Ready) {
-            /* Hand off CRTC_VSYNC to DxgkNotifyDpc on CPU 3 via atomic PendingNotifyFlags */
+            /* Hand off CRTC_VSYNC (or CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) to DxgkNotifyDpc on CPU 3 */
             LONG vsBit = (TargetId == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
             Ext->PendingVsyncPhys[TargetId] = Ext->Sources[sid].CurrentPrimarySegOffset;
+            Ext->PendingVsyncQpc[TargetId]  = NowQpc;
+            if (Ext->Sources[sid].MpoFlipMode) {
+                ULONG n = 0UL;
+                for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                    if (Ext->Sources[sid].MpoLayerSeen[l] || Ext->Sources[sid].MpoPlanes[l].Enabled) {
+                        Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
+                        Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   = Ext->Sources[sid].MpoLastPresentId[l];
+                        Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                        n++;
+                    }
+                }
+                if (n == 0UL) {
+                    Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
+                    Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   = Ext->Sources[sid].MpoLastPresentId[0];
+                    Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+                    n = 1UL;
+                }
+                Ext->PendingMpoVsyncCount[TargetId] = n;
+                Ext->PendingVsyncUseMpo2[TargetId]  = TRUE;
+            } else {
+                Ext->PendingVsyncUseMpo2[TargetId] = FALSE;
+            }
             __dmb(_ARM64_BARRIER_ISHST);
             (VOID)InterlockedOr(&Ext->PendingNotifyFlags, vsBit);
             *OutQueueNotifyDpc = TRUE;
             return TRUE;
         }
         RtlZeroMemory(OutNotify, sizeof(*OutNotify));
-        OutNotify->InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
-        OutNotify->CrtcVsync.VidPnTargetId        = TargetId;
-        OutNotify->CrtcVsync.PhysicalAddress      = Ext->Sources[sid].CurrentPrimarySegOffset;
-        OutNotify->CrtcVsync.PhysicalAdapterMask  = 1UL;
-        OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        if (Ext->Sources[sid].MpoFlipMode) {
+            ULONG n = 0UL;
+            for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                if (Ext->Sources[sid].MpoLayerSeen[l] || Ext->Sources[sid].MpoPlanes[l].Enabled) {
+                    Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
+                    Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   = Ext->Sources[sid].MpoLastPresentId[l];
+                    Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                    n++;
+                }
+            }
+            if (n == 0UL) {
+                Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
+                Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   = Ext->Sources[sid].MpoLastPresentId[0];
+                Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+                n = 1UL;
+            }
+            OutNotify->InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = TargetId;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1UL;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = n;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo =
+                &Ext->PendingMpoVsyncInfo[TargetId][0];
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
+                (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = NowQpc;
+            OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        } else {
+            OutNotify->InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
+            OutNotify->CrtcVsync.VidPnTargetId        = TargetId;
+            OutNotify->CrtcVsync.PhysicalAddress      = Ext->Sources[sid].CurrentPrimarySegOffset;
+            OutNotify->CrtcVsync.PhysicalAdapterMask  = 1UL;
+            OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        }
     } else {
         RtlZeroMemory(OutNotify, sizeof(*OutNotify));
         OutNotify->InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
@@ -2271,6 +2353,11 @@ Vc7Escape(
         (VOID)InterlockedExchange64(&ext->TfuBlitCount, 0);
         (VOID)InterlockedExchange(&ext->MaxIsrTimeUs, 0);
         (VOID)InterlockedExchange(&ext->MaxDpcTimeUs, 0);
+        (VOID)InterlockedExchange(&ext->MpoFlips, 0);
+        (VOID)InterlockedExchange(&ext->MpoCheckCalls, 0);
+        (VOID)InterlockedExchange(&ext->MpoCheckRejected, 0);
+        (VOID)InterlockedExchange(&ext->HvsMpoPeakPlanes,
+                                  InterlockedCompareExchange(&ext->HvsMpoActivePlanes, 0, 0));
         return STATUS_SUCCESS;
 
     case Vc7EscapeDrawPattern:
@@ -2402,6 +2489,7 @@ Vc7Escape(
         w2->PrimaryFlips        = (ULONG)InterlockedCompareExchange(&ext->PrimaryFlips, 0, 0);
         w2->ActiveProcesses     = (ULONG)InterlockedCompareExchange(&ext->ActiveProcessCount, 0, 0);
         if (pEscape->PrivateDriverDataSize >= sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
+            ULONG curMask = 0UL;
             w2->HsmClockHz           = ext->HsmClockHz;
             w2->ReservedExt          = 0UL;
             w2->LocalVramPhys        = (ULONGLONG)ext->LocalVramPhys.QuadPart;
@@ -2410,7 +2498,16 @@ Vc7Escape(
                 w2->TargetDdcIic[t]      = ext->Targets[t].LastDdcIicEnable;
                 w2->TargetEdidStage[t]   = ext->Targets[t].LastEdidFailStage;
                 w2->TargetEdidRetries[t] = ext->Targets[t].EdidRetryCount;
+                RtlCopyMemory(w2->TargetEdidHdr[t], ext->Targets[t].LastEdidHdr, 8);
+                w2->PrimaryPhys[t]       = ext->Sources[t].PrimarySurface.PhysAddr;
+                w2->PrimaryWH[t]         = ((ext->Sources[t].PrimarySurface.Width & 0xFFFFUL) << 16) |
+                                           (ext->Sources[t].PrimarySurface.Height & 0xFFFFUL);
+                if (ext->Sources[t].CursorVisible) {
+                    curMask |= (1UL << t);
+                }
             }
+            w2->CursorVisibleMask    = curMask;
+            w2->ReservedExt2         = 0UL;
         }
         return STATUS_SUCCESS;
     }
@@ -2423,6 +2520,16 @@ Vc7Escape(
         ap = (PVC7_HDMI_AUDIO_ESCAPE_PACKET)pEscape->pPrivateDriverData;
         (VOID)Vc7FillEscapeTelemetry(ext, &ap->Base);
         return Vc7HdmiAudioEscapeTest(ext, ap);
+    }
+
+    case Vc7EscapeMpoDiag: {
+        PVC7_MPO_ESCAPE_PACKET mp;
+        if (pEscape->PrivateDriverDataSize < sizeof(VC7_MPO_ESCAPE_PACKET)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        mp = (PVC7_MPO_ESCAPE_PACKET)pEscape->pPrivateDriverData;
+        (VOID)Vc7FillEscapeTelemetry(ext, &mp->Base);
+        return Vc7Hvs6EscapeMpoTest(ext, mp);
     }
 
     default:
@@ -2526,6 +2633,16 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
+    for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
+        ext->Sources[s].MpoFlipMode         = FALSE;
+        ext->Sources[s].MpoActive           = FALSE;
+        ext->Sources[s].MpoActivePlaneCount = 0UL;
+        RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+        RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
+        RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+        ext->PendingVsyncUseMpo2[s]  = FALSE;
+        ext->PendingMpoVsyncCount[s] = 0UL;
+    }
     {
         KIRQL vsIrql;
         KeAcquireSpinLock(&ext->SynthVsyncLock, &vsIrql);
@@ -2789,7 +2906,9 @@ Vc7ControlInterrupt(
 
     Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
     if (InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC ||
-        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
         ext->OsVsyncSourceEnabled[0] = EnableInterrupt;
         ext->OsVsyncSourceEnabled[1] = EnableInterrupt;
         Vc7RecomputeDesiredVsync(ext);

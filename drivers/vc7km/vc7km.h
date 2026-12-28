@@ -35,13 +35,28 @@
 #define VC7_CURSOR_PITCH            (VC7_CURSOR_MAX_DIM * 4UL)
 #define VC7_CURSOR_BUF_BYTES        (VC7_CURSOR_PITCH * VC7_CURSOR_MAX_DIM)
 
-/* Per-channel 16-slot dlist ring buffer (prevents in-flight POS3 context corruption) */
+/* Per-channel 16-slot dlist ring buffer (prevents in-flight POS3/PPF/TPZ context corruption)
+ * Words [0x000..0x03F] hold resident PPF filter kernel tables (Mitchell-Netravali at 0x020).
+ * Ch0 ring: [64 .. 1088), Ch1 ring: [1088 .. 2112), BSOD handover slot: [2112 .. 2176). */
 #define VC7_DLIST_SLOT_WORDS        64UL
 #define VC7_DLIST_RING_SLOTS        16UL
-#define VC7_DLIST_BSOD_SLOT_WORD    32UL
+#define VC7_DLIST_BSOD_SLOT_WORD    2112UL
 #define VC7_DLIST_CH0_BASE_WORD     64UL
 #define VC7_DLIST_CH1_BASE_WORD     1088UL
-#define VC7_DLIST_MAX_PLANE_WORDS   20UL    /* Primary (9) + Cursor (9) + END (1) + pad */
+#define VC7_DLIST_MAX_PLANE_WORDS   64UL    /* Up to 3 MPO3 planes (incl. scaled YUV) + Cursor + END */
+
+/* HVS6 Multi-Plane Overlay 3 (MPO3) limits */
+#define VC7_MPO_MAX_PLANES          3UL
+#define VC7_MPO_MAX_RGB_PLANES      2UL
+#define VC7_MPO_MAX_YUV_PLANES      1UL
+#define VC7_DXGI_FMT_R8G8B8A8_UNORM      28UL
+#define VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB 29UL
+#define VC7_DXGI_FMT_B8G8R8A8_UNORM      87UL
+#define VC7_DXGI_FMT_B8G8R8X8_UNORM      88UL
+#define VC7_DXGI_FMT_B8G8R8A8_UNORM_SRGB 91UL
+#define VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB 93UL
+#define VC7_DXGI_FMT_NV12                103UL
+#define VC7_DXGI_FMT_P010                104UL
 
 /* Pre-allocated contiguous 4Kp60 scanout buffer per source (M1 KMDOD) */
 #define VC7_SOURCE_FB_MAX_BYTES     (VC7_MAX_WIDTH * VC7_MAX_HEIGHT * 4UL)
@@ -143,16 +158,22 @@ typedef struct _VC7_TARGET_STATE {
     ULONG              LastDdcIicEnable;
     ULONG              LastEdidFailStage;
     ULONG              EdidRetryCount;
+    UCHAR              LastEdidHdr[8];
     VC7_DISPLAY_TIMING Modes[VC7_MAX_PARSED_MODES];
     ULONG              ModeCount;
     VC7_DISPLAY_TIMING ActiveTiming;
-    ULONG              UpmHandle[2];    /* 0 = primary, 1 = cursor */
+    ULONG              UpmHandle[2];    /* 0 = legacy primary, 1 = cursor (fallback/BSOD) */
     ULONG              UpmBaseWord[2];
+    ULONG              UpmHandleBank;   /* Ping-pong 0/1 across 8-handle banks per channel */
+    ULONG              ActiveUpmHandles;
+    ULONG              ActiveUpmWords;
+    ULONG              ActiveLbmWords;
     volatile LONG      DlistSlotIndex;
     ULONG              LastLptrsSlot;
     volatile LONG      UpdatesSinceVsync;
     ULONG              SlotWords[VC7_DLIST_RING_SLOTS][VC7_DLIST_MAX_PLANE_WORDS];
     UCHAR              SlotWordCount[VC7_DLIST_RING_SLOTS];
+    ULONGLONG          SlotCtxWordMask[VC7_DLIST_RING_SLOTS];
     VC7_HDMI_ELD_INFO  EldInfo;
     VC7_HDMI_AUDIO_STREAM_CFG AudioCfg;
     BOOLEAN            AudioConfigured;
@@ -174,6 +195,35 @@ typedef struct _VC7_SCANOUT_SURFACE {
     ULONG        Layout; /* VC7_SCANOUT_LAYOUT */
 } VC7_SCANOUT_SURFACE, *PVC7_SCANOUT_SURFACE;
 
+typedef struct _VC7_HVS_PLANE_DESC {
+    BOOLEAN      Enabled;
+    ULONG        LayerIndex;
+    ULONGLONG    PresentId;
+    ULONGLONG    PhysAddrY;
+    ULONGLONG    PhysAddrUV;       /* Non-zero for 2-plane YUV420 (NV12 / P010 / P030) */
+    ULONG        PitchY;           /* Linear row pitch in bytes, or SAND128 Luma ColHeight rows */
+    ULONG        PitchUV;          /* Linear UV row pitch in bytes, or SAND128 Chroma ColHeight rows */
+    ULONG        SurfWidth;
+    ULONG        SurfHeight;
+    ULONG        DxgiFormat;       /* VC7_DXGI_FMT_* */
+    ULONG        TilingMode;       /* VC7_TILING_RASTER or VC7_TILING_SAND128 */
+    BOOLEAN      IsP030;           /* TRUE for 10-bit 3-in-32b P030 SAND128 (fmt=17) */
+    RECT         SrcRect;
+    RECT         DstRect;
+    RECT         ClipRect;
+    BOOLEAN      AlphaBlend;       /* Per-pixel premultiplied alpha */
+    BOOLEAN      HFlip;
+    BOOLEAN      VFlip;
+    ULONG        CscSlot;          /* 0..5 for YUV (CFC1 / PI_CMP) */
+    /* Dynamically assigned by Vc7Hvs6AssignChannelResources */
+    ULONG        UpmHandleY;
+    ULONG        UpmBaseY;
+    ULONG        UpmHandleUV;
+    ULONG        UpmBaseUV;
+    ULONG        LbmBase;
+    ULONG        LbmWords;
+} VC7_HVS_PLANE_DESC, *PVC7_HVS_PLANE_DESC;
+
 typedef struct _VC7_SOURCE_STATE {
     BOOLEAN          Active;
     BOOLEAN          Visible;
@@ -186,6 +236,14 @@ typedef struct _VC7_SOURCE_STATE {
     SIZE_T           ScanoutAllocBytes;
     VC7_SCANOUT_SURFACE PrimarySurface;
     PHYSICAL_ADDRESS CurrentPrimarySegOffset; /* Segment 1 offset for CrtcVsync notify */
+
+    /* HVS6 MPO3 per-layer persistent state (Layer 0 = top-most, Layer 2 = bottom-most) */
+    BOOLEAN          MpoFlipMode;
+    BOOLEAN          MpoActive;
+    ULONG            MpoActivePlaneCount;
+    VC7_HVS_PLANE_DESC MpoPlanes[VC7_MPO_MAX_PLANES];
+    ULONGLONG        MpoLastPresentId[VC7_MPO_MAX_PLANES];
+    BOOLEAN          MpoLayerSeen[VC7_MPO_MAX_PLANES];
 
     /* Path mapping */
     ULONG            AttachedTargetMask; /* bit 0 = HDMI0, bit 1 = HDMI1 */
@@ -540,6 +598,10 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             Node0DpcRescan;
     volatile LONG             PendingNotifyFlags;
     PHYSICAL_ADDRESS          PendingVsyncPhys[VC7_MAX_DISPLAY_TARGETS];
+    ULONGLONG                 PendingVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
+    BOOLEAN                   PendingVsyncUseMpo2[VC7_MAX_DISPLAY_TARGETS];
+    ULONG                     PendingMpoVsyncCount[VC7_MAX_DISPLAY_TARGETS];
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 PendingMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     volatile LONG             DeferNode0Kick;
     BOOLEAN                   PendingNotifyCompleted;
     UINT                      PendingCompletedFenceId;
@@ -577,7 +639,15 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             DxgkDpcPending;
     volatile LONGLONG         DpcCount;
     volatile LONG             MaxDpcTimeUs;
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 ActiveMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     volatile LONG             PrimaryFlips;
+    volatile LONG             MpoFlips;
+    volatile LONG             HvsMpoActivePlanes;
+    volatile LONG             HvsMpoPeakPlanes;
+    volatile LONG             MpoCheckCalls;
+    volatile LONG             MpoCheckRejected;
+    ULONG                     TestLbmBudgetOverride;
+    ULONG                     TestUpmBudgetOverride;
     PVOID volatile            LastValidCtx;
     PVOID volatile            RecentCtx[VC7_RECENT_CTX_SLOTS];
     PVOID volatile            RecentDigestPtr[VC7_RECENT_CTX_SLOTS];
@@ -887,6 +957,36 @@ BOOLEAN Vc7Hvs6CheckBudget(
     _In_ ULONG ActiveWidth0,
     _In_ ULONG ActiveWidth1,
     _In_ BOOLEAN ScaledPlane
+);
+
+ULONG Vc7Hvs6ColorSpaceToCscSlot(
+    _In_ D3DDDI_COLOR_SPACE_TYPE ColorSpace,
+    _In_ BOOLEAN IsYuv,
+    _Out_opt_ PBOOLEAN OutSupported
+);
+
+BOOLEAN Vc7Hvs6ValidateAndEstimatePlane(
+    _In_ const VC7_HVS_PLANE_DESC *Plane,
+    _In_ ULONG TargetW,
+    _In_ ULONG TargetH,
+    _Out_ PULONG OutDlistWords,
+    _Out_ PULONG OutUpmHandles,
+    _Out_ PULONG OutUpmWords,
+    _Out_ PULONG OutLbmWords
+);
+
+BOOLEAN Vc7Hvs6CheckMpoBudget(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG TargetId,
+    _In_reads_(PlaneCount) const VC7_HVS_PLANE_DESC *Planes,
+    _In_ ULONG PlaneCount,
+    _Out_opt_ PULONG OutFailingIdx
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Hvs6EscapeMpoTest(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_MPO_ESCAPE_PACKET MpoPkt
 );
 
 /* hw_hdmi20.c */

@@ -265,7 +265,8 @@ static int CheckVc7Gpu(void)
                escPkt.Base.Targets[1].ActiveW, escPkt.Base.Targets[1].ActiveH, escPkt.Base.Targets[1].ActiveHz);
         for (ULONG t = 0; t < 2; t++) {
             const VC7_TARGET_TELEMETRY *tt = &escPkt.Base.Targets[t];
-            printf("       HDMI%lu EDID / DDC : HasEdid=%s (%lu B, Sink=%s) | St=0x%08lX Stage=%lu IIC=0x%02lX Retries=%lu\n",
+            const UCHAR *h = escPkt.TargetEdidHdr[t];
+            printf("       HDMI%lu EDID / DDC : HasEdid=%s (%lu B, Sink=%s) | St=0x%08lX Stage=%lu IIC=0x%02lX Retries=%lu Hdr=%02X%02X%02X%02X%02X%02X%02X%02X\n",
                    t,
                    tt->HasEdid ? "YES" : "NO",
                    tt->EdidSize,
@@ -273,10 +274,14 @@ static int CheckVc7Gpu(void)
                    escPkt.TargetEdidStatus[t],
                    escPkt.TargetEdidStage[t],
                    escPkt.TargetDdcIic[t],
-                   escPkt.TargetEdidRetries[t]);
+                   escPkt.TargetEdidRetries[t],
+                   h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
             if (tt->Connected) {
-                printf("       HDMI%lu Pipe Regs  : HVS_ST=0x%08lX PV_V=0x%08lX Frames=%lu PClk=%lu Hz\n",
-                       t, tt->HvsDispStatus, tt->PvVControl, tt->HdFrameCount, tt->PixelClockHz);
+                ULONG pw = (escPkt.PrimaryWH[t] >> 16) & 0xFFFFUL;
+                ULONG ph = escPkt.PrimaryWH[t] & 0xFFFFUL;
+                printf("       HDMI%lu Pipe Regs  : HVS_ST=0x%08lX PV_V=0x%08lX Frames=%lu PClk=%lu Hz | Primary=0x%010llX (%lux%lu) Cur=%u\n",
+                       t, tt->HvsDispStatus, tt->PvVControl, tt->HdFrameCount, tt->PixelClockHz,
+                       escPkt.PrimaryPhys[t], pw, ph, (unsigned)((escPkt.CursorVisibleMask >> t) & 1UL));
             }
         }
         printf("       V3D / TFU Silicon: Core0=0x%08lX/0x%08lX Hub1=0x%08lX | TFU=%s SelfTest=%s (Stage=%lu SMS=0x%08lX MMU=0x%08lX Int=0x%08lX)\n",

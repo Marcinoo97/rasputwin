@@ -174,7 +174,7 @@ Vc7DdcWaitIdle(
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS
-Vc7DdcTransferChunk(
+Vc7DdcTransferChunkEx(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ VC7_MMIO_SLOT DdcSlot,
     _In_ UCHAR Addr7,
@@ -183,11 +183,12 @@ Vc7DdcTransferChunk(
     _In_ ULONG Len,
     _In_ ULONG CondFlags,
     _In_ BOOLEAN SendAddr,
+    _In_ ULONG SclSel,
     _Out_opt_ PULONG OutLastIic
 )
 {
     NTSTATUS status;
-    ULONG ctlReg = BSC_CTL_SCL_SEL_97K | BSC_CTL_DIV_CLK | (IsRead ? BSC_CTL_DTF_RD : BSC_CTL_DTF_WR);
+    ULONG ctlReg = SclSel | BSC_CTL_DIV_CLK | (IsRead ? BSC_CTL_DTF_RD : BSC_CTL_DTF_WR);
     ULONG lastIic = 0UL;
 
     if (OutLastIic != NULL) {
@@ -269,10 +270,33 @@ Vc7DdcTransferChunk(
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
 static NTSTATUS
-Vc7DdcReadEdidBlock(
+Vc7DdcTransferChunk(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ VC7_MMIO_SLOT DdcSlot,
+    _In_ UCHAR Addr7,
+    _In_ BOOLEAN IsRead,
+    _Inout_updates_bytes_(Len) PUCHAR Buf,
+    _In_ ULONG Len,
+    _In_ ULONG CondFlags,
+    _In_ BOOLEAN SendAddr,
+    _Out_opt_ PULONG OutLastIic
+)
+{
+    return Vc7DdcTransferChunkEx(
+        Ext, DdcSlot, Addr7, IsRead, Buf, Len, CondFlags, SendAddr, BSC_CTL_SCL_SEL_97K, OutLastIic
+    );
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS
+Vc7DdcReadEdidBlockOnce(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG TargetId,
     _In_ ULONG BlockIndex,
+    _In_ ULONG ChunkBytes,
+    _In_ BOOLEAN UseRepeatedStart,
+    _In_ ULONG SclSel,
+    _In_ ULONG InterChunkDelayUs,
     _Out_writes_bytes_(VC7_EDID_BLOCK_SIZE) PUCHAR OutBlock,
     _Out_opt_ PULONG OutLastIic,
     _Out_opt_ PULONG OutFailStage
@@ -282,8 +306,7 @@ Vc7DdcReadEdidBlock(
     VC7_MMIO_SLOT ddc = g_HdmiPorts[TargetId].Ddc;
     UCHAR seg = (UCHAR)(BlockIndex >> 1);
     UCHAR off = (UCHAR)((BlockIndex & 1UL) * VC7_EDID_BLOCK_SIZE);
-    BOOLEAN useSimpleStopStart = FALSE;
-    NTSTATUS status;
+    NTSTATUS status = STATUS_SUCCESS;
     ULONG sum = 0;
     ULONG lastIic = 0UL;
     ULONG failStage = 0UL;
@@ -296,45 +319,40 @@ Vc7DdcReadEdidBlock(
         *OutFailStage = 0UL;
     }
 
-    for (ULONG pos = 0; pos < VC7_EDID_BLOCK_SIZE; pos += 32) {
+    for (ULONG pos = 0; pos < VC7_EDID_BLOCK_SIZE; pos += ChunkBytes) {
         UCHAR curOff = (UCHAR)(off + pos);
 
-        if (!useSimpleStopStart) {
-            /* Mode A: repeated-START keeping BSC_IIC_NOSTOP active until final read */
+        if (UseRepeatedStart) {
             if (seg != 0) {
                 failStage = 1UL;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x30, FALSE, &seg, 1, BSC_IIC_NOSTOP, TRUE, &lastIic);
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x30, FALSE, &seg, 1, BSC_IIC_NOSTOP, TRUE, SclSel, &lastIic);
                 if (NT_SUCCESS(status)) {
                     failStage = 2UL;
-                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_RESTART | BSC_IIC_NOSTOP, TRUE, &lastIic);
+                    status = Vc7DdcTransferChunkEx(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_RESTART | BSC_IIC_NOSTOP, TRUE, SclSel, &lastIic);
                 }
             } else {
                 failStage = 2UL;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_NOSTOP, TRUE, &lastIic);
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x50, FALSE, &curOff, 1, BSC_IIC_NOSTOP, TRUE, SclSel, &lastIic);
             }
             if (NT_SUCCESS(status)) {
                 failStage = 3UL;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, BSC_IIC_RESTART, TRUE, &lastIic);
-            }
-            if (!NT_SUCCESS(status) && pos == 0 && seg == 0) {
-                /* Fallback Mode B: standard STOP + START for sinks/adapters sensitive to held NOSTOP */
-                Vc7MmioWrite32(Ext, ddc, BSC_CNT_REG, 0);
-                Vc7MmioWrite32(Ext, ddc, BSC_IIC_ENABLE, 0);
-                Vc7DelayUs(200);
-                useSimpleStopStart = TRUE;
-                failStage = 4UL;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE, &lastIic);
-                if (NT_SUCCESS(status)) {
-                    failStage = 5UL;
-                    status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE, &lastIic);
-                }
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x50, TRUE, &OutBlock[pos], ChunkBytes, BSC_IIC_RESTART, TRUE, SclSel, &lastIic);
             }
         } else {
-            failStage = 4UL;
-            status = Vc7DdcTransferChunk(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE, &lastIic);
+            if (seg != 0) {
+                failStage = 1UL;
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x30, FALSE, &seg, 1, 0, TRUE, SclSel, &lastIic);
+            }
             if (NT_SUCCESS(status)) {
+                failStage = 4UL;
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x50, FALSE, &curOff, 1, 0, TRUE, SclSel, &lastIic);
+            }
+            if (NT_SUCCESS(status)) {
+                if (InterChunkDelayUs > 0UL) {
+                    Vc7DelayUs(InterChunkDelayUs);
+                }
                 failStage = 5UL;
-                status = Vc7DdcTransferChunk(Ext, ddc, 0x50, TRUE, &OutBlock[pos], 32, 0, TRUE, &lastIic);
+                status = Vc7DdcTransferChunkEx(Ext, ddc, 0x50, TRUE, &OutBlock[pos], ChunkBytes, 0, TRUE, SclSel, &lastIic);
             }
         }
 
@@ -346,6 +364,9 @@ Vc7DdcReadEdidBlock(
                 *OutFailStage = failStage;
             }
             return status;
+        }
+        if (InterChunkDelayUs > 0UL) {
+            Vc7DelayUs(InterChunkDelayUs);
         }
     }
 
@@ -370,6 +391,52 @@ Vc7DdcReadEdidBlock(
         return STATUS_CRC_ERROR;
     }
     return STATUS_SUCCESS;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS
+Vc7DdcReadEdidBlock(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG TargetId,
+    _In_ ULONG BlockIndex,
+    _Out_writes_bytes_(VC7_EDID_BLOCK_SIZE) PUCHAR OutBlock,
+    _Out_opt_ PULONG OutLastIic,
+    _Out_opt_ PULONG OutFailStage
+)
+{
+    VC7_MMIO_SLOT ddc = g_HdmiPorts[TargetId].Ddc;
+    NTSTATUS status;
+
+    /* Strategy 1 (Mode A): 32-byte repeated-START (NOSTOP + RESTART) @ 97 kHz */
+    status = Vc7DdcReadEdidBlockOnce(
+        Ext, TargetId, BlockIndex, 32UL, TRUE, BSC_CTL_SCL_SEL_97K, 0UL,
+        OutBlock, OutLastIic, OutFailStage
+    );
+    if (NT_SUCCESS(status)) {
+        return STATUS_SUCCESS;
+    }
+
+    /* Strategy 2 (Mode B): 16-byte standard STOP+START @ 97 kHz (handles sinks/adapters
+     * that ACK Mode A with shifted/corrupt bytes or dislike held NOSTOP) */
+    Vc7MmioWrite32(Ext, ddc, BSC_CNT_REG, 0);
+    Vc7MmioWrite32(Ext, ddc, BSC_IIC_ENABLE, 0);
+    Vc7DelayUs(500);
+    status = Vc7DdcReadEdidBlockOnce(
+        Ext, TargetId, BlockIndex, 16UL, FALSE, BSC_CTL_SCL_SEL_97K, 200UL,
+        OutBlock, OutLastIic, OutFailStage
+    );
+    if (NT_SUCCESS(status)) {
+        return STATUS_SUCCESS;
+    }
+
+    /* Strategy 3 (Mode C): 8-byte standard STOP+START @ 93 kHz with 500 us settle */
+    Vc7MmioWrite32(Ext, ddc, BSC_CNT_REG, 0);
+    Vc7MmioWrite32(Ext, ddc, BSC_IIC_ENABLE, 0);
+    Vc7DelayUs(500);
+    return Vc7DdcReadEdidBlockOnce(
+        Ext, TargetId, BlockIndex, 8UL, FALSE, BSC_CTL_SCL_SEL_93K, 500UL,
+        OutBlock, OutLastIic, OutFailStage
+    );
 }
 
 _IRQL_requires_max_(PASSIVE_LEVEL)
@@ -959,6 +1026,7 @@ Vc7HdmiProbeTarget(
         tgt->LastDdcIicEnable  = 0UL;
         tgt->LastEdidFailStage = 0UL;
         tgt->EdidRetryCount    = 0UL;
+        RtlZeroMemory(tgt->LastEdidHdr, sizeof(tgt->LastEdidHdr));
 
         if (Ext->TestSimulateNoEdid) {
             tgt->LastEdidStatus    = (ULONG)STATUS_NO_SUCH_DEVICE;
@@ -972,6 +1040,7 @@ Vc7HdmiProbeTarget(
                 tgt->LastEdidStatus    = (ULONG)blk0St;
                 tgt->LastDdcIicEnable  = blk0Iic;
                 tgt->LastEdidFailStage = blk0Stage;
+                RtlCopyMemory(tgt->LastEdidHdr, tgt->EdidRaw, sizeof(tgt->LastEdidHdr));
                 if (NT_SUCCESS(blk0St)) {
                     ULONG extCount = tgt->EdidRaw[0x7E];
                     if (extCount >= VC7_EDID_MAX_BLOCKS) {

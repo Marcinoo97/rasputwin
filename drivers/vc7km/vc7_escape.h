@@ -25,7 +25,8 @@ typedef enum _VC7_ESCAPE_OP {
     Vc7EscapeTestDpms            = 6,
     Vc7EscapeTestTfuBlit         = 7,
     Vc7EscapeQueryWddm2Telemetry = 8,
-    Vc7EscapeTestHdmiAudio       = 9
+    Vc7EscapeTestHdmiAudio       = 9,
+    Vc7EscapeMpoDiag             = 10
 } VC7_ESCAPE_OP;
 
 typedef struct _VC7_TARGET_TELEMETRY {
@@ -116,6 +117,11 @@ typedef struct _VC7_WDDM2_ESCAPE_PACKET {
     ULONG             TargetDdcIic[2];
     ULONG             TargetEdidStage[2];
     ULONG             TargetEdidRetries[2];
+    UCHAR             TargetEdidHdr[2][8];
+    ULONGLONG         PrimaryPhys[2];
+    ULONG             PrimaryWH[2];       /* (Width << 16) | (Height & 0xFFFF) */
+    ULONG             CursorVisibleMask;  /* bit 0 = Src0, bit 1 = Src1 */
+    ULONG             ReservedExt2;
 } VC7_WDDM2_ESCAPE_PACKET, *PVC7_WDDM2_ESCAPE_PACKET;
 
 typedef enum _VC7_HDMI_AUDIO_ESCAPE_SUBOP {
@@ -152,5 +158,42 @@ typedef struct _VC7_HDMI_AUDIO_ESCAPE_PACKET {
     ULONG             MidCts0;
     VC7_HDMI_ELD_INFO Eld[2];
 } VC7_HDMI_AUDIO_ESCAPE_PACKET, *PVC7_HDMI_AUDIO_ESCAPE_PACKET;
+
+typedef enum _VC7_MPO_ESCAPE_SUBOP {
+    Vc7MpoEscQueryTelemetry  = 0, /* Query live MPO3 counters, LBM/UPM usage & SCALER6_BAD_* */
+    Vc7MpoEscTestLiveScanout = 1, /* Param1=FormatCase(0=NV12_Lin,1=NV12_S128,2=P030_S128,3=P010_Lin), Param2=ScaleMode(0=1:1,1=0.5x,2=2.0x) | (CscSlot<<8) */
+    Vc7MpoEscTestOverBudget  = 2  /* Test deliberate LBM/UPM/contiguity over-budget rejection */
+} VC7_MPO_ESCAPE_SUBOP;
+
+/* HVS6 MPO3 diagnostic, live silicon scanout & budget verification packet (Op == Vc7EscapeMpoDiag) */
+typedef struct _VC7_MPO_ESCAPE_PACKET {
+    VC7_ESCAPE_PACKET Base;
+    ULONG             SubOp;
+    ULONG             HvsLbmSize;
+    ULONG             HvsUbmSize;
+    ULONG             HvsMpoActivePlanes;
+    ULONG             HvsMpoPeakPlanes;
+    ULONG             MpoFlips;
+    ULONG             MpoCheckCalls;
+    ULONG             MpoCheckRejected;
+    ULONG             ActiveLbmWords[2];
+    ULONG             ActiveUpmWords[2];
+    ULONG             ActiveUpmHandles[2];
+    ULONG             BadCob;
+    ULONG             BadLbm;
+    ULONG             BadUpm;
+    ULONG             BadAxi;
+    ULONG             HandleError;
+    ULONG             PrimaryFlips;
+    /* Output results for TestLiveScanout / TestOverBudget */
+    ULONG             TestSupported;
+    ULONG             TestFailingPlane;
+    ULONG             TestPlanesActive;
+    ULONG             TestVsyncDelta;
+    ULONG             TestDlistWords;
+    ULONGLONG         TestCtxWordMask;
+    ULONG             LegacyFlips;
+    ULONG             MpoFlipModeActive;
+} VC7_MPO_ESCAPE_PACKET, *PVC7_MPO_ESCAPE_PACKET;
 
 #endif /* _VC7_ESCAPE_H_ */
