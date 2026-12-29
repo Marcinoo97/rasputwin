@@ -589,7 +589,7 @@ extern "C" VOID Vc7UmdShaderCacheInit(VC7_SHADER_CACHE *Cache, const VC7_UMD_ADA
     Cache->BuildSalt[0] = VC7_UMD_CACHE_SCHEMA_VER;
     if (Info) {
         Cache->BuildSalt[1] = Info->DriverBuildNumber;
-        Cache->BuildSalt[2] = Info->V3dHubIdent0;
+        Cache->BuildSalt[2] = Info->V3dHubIdent0 ^ Info->V3dHubIdent3;
         Cache->BuildSalt[3] = Info->V3dCore0Ident0;
         Cache->BuildSalt[4] = Info->V3dCore0Ident1;
         Cache->BuildSalt[5] = Info->V3dCore0Ident2;

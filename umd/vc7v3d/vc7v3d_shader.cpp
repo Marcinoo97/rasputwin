@@ -182,6 +182,9 @@ Vc7V3dCompilerCreate(
     ctx->DevInfo.rev                  = (hubId3 >> 8) & 0xffu;
     ctx->DevInfo.compat_rev           = (hubId3 >> 16) & 0xffu;
 
+    /* Record silicon ident so vc7v3d_draw emits GL_SHADER_STATE_RECORD_DRAW_INDEX on 2712D0 (V3D 7.1.10+) */
+    Vc7V3dSetDeviceIdent(ident0, ident1, hubId3);
+
     /* 0 inline uniform buffers; UBOs come directly from QUNIFORM_UBO_ADDR */
     ctx->Compiler = v3d_compiler_init(&ctx->DevInfo, 0);
     if (ctx->Compiler == nullptr) {

@@ -30,6 +30,28 @@ typedef struct _VC7_PACK_DUMMY {
     uint32_t Unused;
 } VC7_PACK_DUMMY;
 
+static volatile LONG g_Vc7V3dHasDrawIndex = 0;
+
+void
+Vc7V3dSetDeviceIdent(uint32_t Core0Ident0, uint32_t Core0Ident1, uint32_t HubIdent3)
+{
+    uint32_t major = (Core0Ident0 >> 24) & 0xffu;
+    uint32_t minor = Core0Ident1 & 0xfu;
+    uint32_t ver   = (Core0Ident0 != 0u) ? (major * 10u + minor) : 71u;
+    uint32_t rev   = (HubIdent3 >> 8) & 0xffu;
+    /* Per Mesa v3d_device_has_draw_index(): BCM2712 D0 (V3D 7.1.10, rev >= 10)
+     * added cs/vs basevertex & drawindex fields to GL_SHADER_STATE_RECORD,
+     * requiring GL_SHADER_STATE_RECORD_DRAW_INDEX. */
+    LONG hasDrawIndex = (ver > 71u || (ver == 71u && rev >= 10u)) ? 1L : 0L;
+    InterlockedExchange(&g_Vc7V3dHasDrawIndex, hasDrawIndex);
+}
+
+bool
+Vc7V3dHasDrawIndex(void)
+{
+    return (InterlockedCompareExchange(&g_Vc7V3dHasDrawIndex, 0L, 0L) != 0L);
+}
+
 typedef uint32_t __gen_address_type;
 typedef VC7_PACK_DUMMY __gen_user_data;
 
@@ -2258,6 +2280,10 @@ emit_draw_packets:
             return false;
         }
 
+        const bool hasDrawIndex = Vc7V3dHasDrawIndex();
+        const uint32_t glShaderRecLen = hasDrawIndex
+            ? V3D71_GL_SHADER_STATE_RECORD_DRAW_INDEX_length
+            : V3D71_GL_SHADER_STATE_RECORD_length;
         uint32_t emitAttrCount = (attrCount > 0) ? attrCount : 1u;
         uint32_t gsPrefixBytes = prog->HasGs
             ? (V3D71_GEOMETRY_SHADER_STATE_RECORD_length +
@@ -2265,7 +2291,7 @@ emit_draw_packets:
                2u * V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length)
             : 0u;
         uint32_t recBytes = gsPrefixBytes +
-                            V3D71_GL_SHADER_STATE_RECORD_length +
+                            glShaderRecLen +
                             emitAttrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
         uint32_t shaderRecVa = 0;
         uint8_t *shaderRec = Vc7V3dArenaAlloc(Pass->Arena, recBytes, 32u, &shaderRecVa);
@@ -2310,54 +2336,105 @@ emit_draw_packets:
             glRecPtr += V3D71_TESSELLATION_GEOMETRY_SHADER_PARAMS_length;
         }
 
-        VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD, sh) {
-            sh.enable_clipping = true;
-            sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
-            sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
-            sh.turn_off_early_z_test         = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
-            sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
-            sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
-            sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
-            sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
+        /* 2712D0 (V3D 7.1.10, rev >= 10) added cs/vs basevertex & drawindex fields,
+         * shuffling bits 5..23 in GL_SHADER_STATE_RECORD (Mesa v3dx_draw.c / v3dvx_pipeline.c). */
+        if (hasDrawIndex) {
+            VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD_DRAW_INDEX, sh) {
+                sh.enable_clipping = true;
+                sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
+                sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
+                sh.turn_off_early_z_test         = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
+                sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
+                sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
+                sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
+                sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
 
-            sh.any_shader_reads_hardware_written_primitive_id =
-                (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
-            sh.insert_primitive_id_as_first_varying_to_fragment_shader =
-                !prog->HasGs && prog->Fs.FsUsesPid;
+                sh.any_shader_reads_hardware_written_primitive_id =
+                    (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
+                sh.insert_primitive_id_as_first_varying_to_fragment_shader =
+                    !prog->HasGs && prog->Fs.FsUsesPid;
 
-            sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
-            sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
-            sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
-            sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
-            sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
-            sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
+                sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
+                sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
+                sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
+                sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
+                sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
+                sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
 
-            sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
-            sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
-            sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
-            sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
+                sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
+                sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
+                sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
+                sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
 
-            sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
-            sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
-            sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
-            sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
+                sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
+                sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
+                sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
+                sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
 
-            sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
-            sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
-            sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
-            sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
-            sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
-            sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
+                sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
+                sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
+                sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
+                sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
+                sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
+                sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
 
-            sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
-            sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
-            sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
-            sh.coordinate_shader_uniforms_address = coordUnifVa;
-            sh.vertex_shader_uniforms_address     = vsUnifVa;
-            sh.fragment_shader_uniforms_address   = fsUnifVa;
+                sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
+                sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
+                sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
+                sh.coordinate_shader_uniforms_address = coordUnifVa;
+                sh.vertex_shader_uniforms_address     = vsUnifVa;
+                sh.fragment_shader_uniforms_address   = fsUnifVa;
+            }
+        } else {
+            VC7_PACK(glRecPtr, GL_SHADER_STATE_RECORD, sh) {
+                sh.enable_clipping = true;
+                sh.point_size_in_shaded_vertex_data = prog->HasGs ? prog->Gs.WritesPsiz : prog->Vs.WritesPsiz;
+                sh.fragment_shader_does_z_writes = prog->Fs.FsWritesZ;
+                sh.turn_off_early_z_test         = prog->Fs.FsDisableEz || !(Pass->Ds.Enabled && Draw->Depth.DepthTestEnable) || stencilEn;
+                sh.fragment_shader_uses_real_pixel_centre_w_in_addition_to_centroid_w2 = prog->Fs.FsUsesCenterW;
+                sh.do_scoreboard_wait_on_first_thread_switch = prog->Fs.FsLockScoreboardOnFirstThrsw;
+                sh.disable_implicit_point_line_varyings      = !prog->Fs.FsUsesImplicitPointLine;
+                sh.number_of_varyings_in_fragment_shader     = prog->Fs.FsNumInputs;
+
+                sh.any_shader_reads_hardware_written_primitive_id =
+                    (prog->HasGs && prog->Gs.GsUsesPid) || prog->Fs.FsUsesPid;
+                sh.insert_primitive_id_as_first_varying_to_fragment_shader =
+                    !prog->HasGs && prog->Fs.FsUsesPid;
+
+                sh.vertex_id_read_by_coordinate_shader        = prog->Coord.UsesVid;
+                sh.base_instance_id_read_by_coordinate_shader = prog->Coord.UsesBiid;
+                sh.instance_id_read_by_coordinate_shader      = prog->Coord.UsesIid;
+                sh.vertex_id_read_by_vertex_shader            = prog->Vs.UsesVid;
+                sh.base_instance_id_read_by_vertex_shader     = prog->Vs.UsesBiid;
+                sh.instance_id_read_by_vertex_shader          = prog->Vs.UsesIid;
+
+                sh.coordinate_shader_input_vpm_segment_size  = prog->Coord.VpmInputSize;
+                sh.vertex_shader_input_vpm_segment_size      = prog->Vs.VpmInputSize;
+                sh.coordinate_shader_output_vpm_segment_size = prog->Coord.VpmOutputSize;
+                sh.vertex_shader_output_vpm_segment_size     = prog->Vs.VpmOutputSize;
+
+                sh.min_coord_shader_input_segments_required_in_play = prog->VpmBinAs ? prog->VpmBinAs : 1u;
+                sh.min_vertex_shader_input_segments_required_in_play = prog->VpmVsAs ? prog->VpmVsAs : 1u;
+                sh.min_coord_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size  = prog->VpmBinVe;
+                sh.min_vertex_shader_output_segments_required_in_play_in_addition_to_vcm_cache_size = prog->VpmVsVe;
+
+                sh.coordinate_shader_4_way_threadable = (prog->Coord.Threads == 4);
+                sh.vertex_shader_4_way_threadable     = (prog->Vs.Threads == 4);
+                sh.fragment_shader_4_way_threadable   = (prog->Fs.Threads == 4);
+                sh.coordinate_shader_start_in_final_thread_section = prog->Coord.SingleSeg;
+                sh.vertex_shader_start_in_final_thread_section     = prog->Vs.SingleSeg;
+                sh.fragment_shader_start_in_final_thread_section   = prog->Fs.SingleSeg;
+
+                sh.coordinate_shader_code_address     = Draw->CoordCodeGpuVa;
+                sh.vertex_shader_code_address         = Draw->VsCodeGpuVa;
+                sh.fragment_shader_code_address       = Draw->FsCodeGpuVa;
+                sh.coordinate_shader_uniforms_address = coordUnifVa;
+                sh.vertex_shader_uniforms_address     = vsUnifVa;
+                sh.fragment_shader_uniforms_address   = fsUnifVa;
+            }
         }
 
-        uint8_t *attrPtr = glRecPtr + V3D71_GL_SHADER_STATE_RECORD_length;
+        uint8_t *attrPtr = glRecPtr + glShaderRecLen;
         if (attrCount > 0) {
             uint32_t attrBytes = attrCount * V3D71_GL_SHADER_STATE_ATTRIBUTE_RECORD_length;
             if (Draw->AttrsClean &&

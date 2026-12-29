@@ -320,6 +320,13 @@ extern "C" HRESULT APIENTRY OpenAdapter10_2(_Inout_ D3D10DDIARG_OPENADAPTER *pOp
 
     adapter->HasV2Info = (adapter->Info.AbiMinorVersion >= 2) ? TRUE : FALSE;
 
+    /* Propagate V3D silicon revision (e.g. 2712D0 V3D 7.1.10 rev=10) before any cached/live draw */
+    Vc7V3dSetDeviceIdent(
+        adapter->Info.V3dCore0Ident0,
+        adapter->Info.V3dCore0Ident1,
+        adapter->Info.V3dHubIdent3
+    );
+
     /* Populate D3D10_2DDI_ADAPTERFUNCS */
     pOpenData->pAdapterFuncs_2->pfnCalcPrivateDeviceSize = Vc7CalcPrivateDeviceSize;
     pOpenData->pAdapterFuncs_2->pfnCreateDevice          = Vc7CreateDevice;

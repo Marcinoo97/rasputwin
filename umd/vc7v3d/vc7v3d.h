@@ -602,6 +602,9 @@ typedef struct _VC7_PASS_BUILDER {
  * Public C API
  * ========================================================================= */
 
+void Vc7V3dSetDeviceIdent(uint32_t Core0Ident0, uint32_t Core0Ident1, uint32_t HubIdent3);
+bool Vc7V3dHasDrawIndex(void);
+
 bool Vc7V3dCompilerCreate(
     const struct _VC7_UMD_ADAPTER_INFO *AdapterInfo,
     PVC7_V3D_COMPILER *OutCompiler
