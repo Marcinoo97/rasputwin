@@ -538,6 +538,7 @@ typedef enum _VC7_IRQ_SLOT {
 #define V3D_V7_CSD_QUEUED_CFG7        0x094CUL
 #define V3D_V7_CSD_CURRENT_CFG0       0x0958UL
 
+#define V3D_HUB_UIFCFG                0x0004UL
 #define V3D_HUB_IDENT0                0x0008UL
 #define V3D_HUB_IDENT1                0x000CUL
 #define V3D_HUB_IDENT2                0x0010UL
@@ -585,24 +586,43 @@ typedef enum _VC7_IRQ_SLOT {
 #define V3D_V7_TFU_COEF3              0x0734UL
 
 #define V3D_MMUC_CONTROL              0x1000UL
+#define V3D_MMUC_CONTROL_CLEAR_V71    (1UL << 11)
 #define V3D_MMUC_CONTROL_FLUSHING     (1UL << 2)
 #define V3D_MMUC_CONTROL_FLUSH        (1UL << 1)
 #define V3D_MMUC_CONTROL_ENABLE       (1UL << 0)
 
+/* Per Broadcom V3D 7.1 (BCM2712) register layout (Linux drivers/gpu/drm/v3d/v3d_regs.h) */
 #define V3D_MMU_CTL                   0x1200UL
 #define V3D_MMU_CTL_ENABLE            (1UL << 0)
+#define V3D_MMU_CTL_TLB_STATS_ENABLE  (1UL << 1)
 #define V3D_MMU_CTL_TLB_CLEAR         (1UL << 2)
+#define V3D_MMU_CTL_TLB_STATS_CLEAR   (1UL << 3)
 #define V3D_MMU_CTL_TLB_CLEARING      (1UL << 7)
+#define V3D_MMU_CTL_WR_VIO_EXCEPTION  (1UL << 9)
+#define V3D_MMU_CTL_WR_VIO_INT        (1UL << 10)
 #define V3D_MMU_CTL_WR_VIO_ABORT      (1UL << 11)
-#define V3D_MMU_CTL_WR_VIO            (1UL << 12)
-#define V3D_MMU_CTL_WR_VIO_CLR        (1UL << 13)
+#define V3D_MMU_CTL_WR_VIO            (1UL << 12) /* W1C */
+#define V3D_MMU_CTL_WR_VIO_CLR        V3D_MMU_CTL_WR_VIO
 #define V3D_MMU_CTL_PT_INVALID_EN     (1UL << 16)
+#define V3D_MMU_CTL_PT_INVALID_EXC    (1UL << 17)
+#define V3D_MMU_CTL_PT_INVALID_INT    (1UL << 18)
 #define V3D_MMU_CTL_PT_INVALID_ABORT  (1UL << 19)
-#define V3D_MMU_CTL_PT_INVALID        (1UL << 20)
-#define V3D_MMU_CTL_PT_INVALID_CLR    (1UL << 21)
-#define V3D_MMU_CTL_CAP_EXCEEDED      (1UL << 24)
+#define V3D_MMU_CTL_PT_INVALID        (1UL << 20) /* W1C */
+#define V3D_MMU_CTL_PT_INVALID_CLR    V3D_MMU_CTL_PT_INVALID
+#define V3D_MMU_CTL_CAP_EXCEEDED_EXC  (1UL << 24)
+#define V3D_MMU_CTL_CAP_EXCEEDED_INT  (1UL << 25)
 #define V3D_MMU_CTL_CAP_EXCEED_ABORT  (1UL << 26)
-#define V3D_MMU_CTL_CAP_EXCEEDED_CLR  (1UL << 27)
+#define V3D_MMU_CTL_CAP_EXCEEDED      (1UL << 27) /* W1C */
+#define V3D_MMU_CTL_CAP_EXCEEDED_CLR  V3D_MMU_CTL_CAP_EXCEEDED
+#define V3D_MMU_CTL_CONFIG_MASK \
+    (V3D_MMU_CTL_ENABLE | \
+     V3D_MMU_CTL_PT_INVALID_EN | \
+     V3D_MMU_CTL_PT_INVALID_ABORT | \
+     V3D_MMU_CTL_PT_INVALID_INT | \
+     V3D_MMU_CTL_WR_VIO_ABORT | \
+     V3D_MMU_CTL_WR_VIO_INT | \
+     V3D_MMU_CTL_CAP_EXCEED_ABORT | \
+     V3D_MMU_CTL_CAP_EXCEEDED_INT)
 #define V3D_MMU_PT_PA_BASE            0x1204UL
 #define V3D_MMU_VIO_ID                0x122CUL
 #define V3D_MMU_ILLEGAL_ADDR          0x1230UL

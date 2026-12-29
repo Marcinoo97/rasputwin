@@ -1038,6 +1038,97 @@ Vc7MmuSyncProcessToHw(
 }
 
 _Use_decl_annotations_
+VOID
+Vc7MmuInspectFaultPtes(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONGLONG RootPdPhys,
+    ULONG FaultVioReg,
+    PULONG OutHwPte,
+    PULONG OutShadowPte
+)
+{
+    KIRQL oldIrql;
+    ULONG hwPte = 0xFFFFFFFFUL;
+    ULONG shadowPte = 0xEEEEEEEEUL;
+    ULONGLONG fullFaultVa;
+    ULONG vaBits;
+    ULONG vaShift;
+    ULONG flatIdx;
+
+    if (OutHwPte != NULL) {
+        *OutHwPte = hwPte;
+    }
+    if (OutShadowPte != NULL) {
+        *OutShadowPte = shadowPte;
+    }
+    if (Ext == NULL) {
+        return;
+    }
+
+    /* Per Linux v3d_irq.c: V3D_MMU_VIO_ADDR is shifted right by (va_width - 32)
+     * (on BCM2712 V3D 7.1, VA_WIDTH=36 -> shift left by 4 bits). */
+    vaBits      = 30UL + ((Ext->V3dMmuDebugInfo >> 4) & 0xFUL);
+    vaShift     = (vaBits > 32UL && vaBits <= 48UL) ? (vaBits - 32UL) : 0UL;
+    fullFaultVa = ((ULONGLONG)FaultVioReg) << vaShift;
+    if ((fullFaultVa >> V3D_MMU_PAGE_SHIFT) >= 1048576ULL) {
+        if (OutHwPte != NULL) {
+            *OutHwPte = 0xBBBBBBBBUL; /* Fault VA >= 4 GB */
+        }
+        if (OutShadowPte != NULL) {
+            *OutShadowPte = 0xBBBBBBBBUL;
+        }
+        return;
+    }
+    flatIdx = (ULONG)(fullFaultVa >> V3D_MMU_PAGE_SHIFT);
+
+    KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+    {
+        PULONG activePtVirt = Ext->MmuPtVirt;
+        if (Ext->HwPtSlots != NULL && Ext->ActiveHwPtPhys.QuadPart != 0) {
+            for (ULONG s = 0; s < Ext->HwPtSlotCount; s++) {
+                if (Ext->HwPtSlots[s].PtPhys.QuadPart == Ext->ActiveHwPtPhys.QuadPart &&
+                    Ext->HwPtSlots[s].PtVirt != NULL) {
+                    activePtVirt = Ext->HwPtSlots[s].PtVirt;
+                    break;
+                }
+            }
+        }
+        if (activePtVirt != NULL) {
+            hwPte = activePtVirt[flatIdx];
+        }
+
+        if (fullFaultVa >= VC7_KMD_GPU_VA_START) {
+            shadowPte = (Ext->MmuPtVirt != NULL) ? Ext->MmuPtVirt[flatIdx] : 0xFFFFFFFFUL;
+        } else if (RootPdPhys != 0ULL && fullFaultVa < (1ULL << VC7_GPU_VA_BITS)) {
+            PULONGLONG rootPd = (PULONGLONG)Vc7MmuResolvePtCpuVaLocked(Ext, RootPdPhys);
+            if (rootPd != NULL) {
+                ULONG pdeIdx = (ULONG)((fullFaultVa >> 22) & (VC7_L1_PDE_COUNT - 1UL));
+                ULONG pteIdx = (ULONG)((fullFaultVa >> 12) & (VC7_L0_PTE_COUNT - 1UL));
+                ULONGLONG pdEntry = rootPd[pdeIdx];
+                if ((pdEntry & 1ULL) == 0ULL) {
+                    shadowPte = 0xDDDDDDDDUL; /* PDE not present */
+                } else {
+                    PULONG leafPt = (PULONG)Vc7MmuResolvePtCpuVaLocked(Ext, pdEntry & ~0xFFFULL);
+                    if (leafPt == NULL) {
+                        shadowPte = 0xCCCCCCCCUL; /* Leaf shadow missing */
+                    } else {
+                        shadowPte = leafPt[pteIdx];
+                    }
+                }
+            }
+        }
+    }
+    KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+
+    if (OutHwPte != NULL) {
+        *OutHwPte = hwPte;
+    }
+    if (OutShadowPte != NULL) {
+        *OutShadowPte = shadowPte;
+    }
+}
+
+_Use_decl_annotations_
 BOOLEAN
 Vc7MmuLookupGpuVa(
     PVC7_DEVICE_EXTENSION Ext,

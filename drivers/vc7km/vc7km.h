@@ -411,6 +411,8 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     V3dHubIdent1;
     ULONG                     V3dHubIdent2;
     ULONG                     V3dHubIdent3;
+    ULONG                     V3dHubUifCfg;
+    ULONG                     V3dMmuDebugInfo;
     ULONG                     V3dCore0Ident0;
     ULONG                     V3dCore0Ident1;
     ULONG                     V3dCore0Ident2;
@@ -566,6 +568,24 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONGLONG         MmuSyncCount;
     volatile LONGLONG         MmuFaultCount;
     volatile ULONG            LastMmuVioAddr;
+    volatile ULONG            LastMmuFaultHubSts;
+    volatile ULONG            LastMmuFaultVioId;
+    volatile ULONG            LastMmuFaultMmuCtl;
+    volatile ULONG            LastMmuFaultGmpSts;
+    volatile ULONG            LastMmuFaultGmpVioAddr;
+    volatile ULONG            LastMmuFaultStage;
+    volatile ULONG            LastMmuFaultHwPte;
+    volatile ULONG            LastMmuFaultShadowPte;
+    volatile LONG             FirstMmuFaultDpcCaptured;
+    volatile ULONG            FirstMmuFaultHubSts;
+    volatile ULONG            FirstMmuFaultVioAddr;
+    volatile ULONG            FirstMmuFaultVioId;
+    volatile ULONG            FirstMmuFaultMmuCtl;
+    volatile ULONG            FirstMmuFaultGmpSts;
+    volatile ULONG            FirstMmuFaultGmpVioAddr;
+    volatile ULONG            FirstMmuFaultStage;
+    volatile ULONG            FirstMmuFaultHwPte;
+    volatile ULONG            FirstMmuFaultShadowPte;
     volatile LONG             Node0TdrResetCount;
     volatile LONGLONG         CachedCleanBytes;
     volatile LONGLONG         CachedInvalBytes;
@@ -1182,6 +1202,15 @@ NTSTATUS Vc7MmuCopyGpuToGpuSw(
     _In_ ULONGLONG SrcGpuVa,
     _In_ ULONGLONG DstGpuVa,
     _In_ ULONGLONG ByteCount
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID Vc7MmuInspectFaultPtes(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG RootPdPhys,
+    _In_ ULONG FaultVioReg,
+    _Out_ PULONG OutHwPte,
+    _Out_ PULONG OutShadowPte
 );
 
 /* vc7_node0.c (M2.1 Node 0 Engine, INT_OUTOMEM Ring, Monitored Fences & TDR) */

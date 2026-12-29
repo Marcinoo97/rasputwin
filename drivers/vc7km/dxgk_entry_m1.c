@@ -2401,7 +2401,7 @@ Vc7Escape(
         w2->LocalVramBytes      = (ULONGLONG)ext->LocalVramBytes;
         w2->PrimaryFlips        = (ULONG)InterlockedCompareExchange(&ext->PrimaryFlips, 0, 0);
         w2->ActiveProcesses     = (ULONG)InterlockedCompareExchange(&ext->ActiveProcessCount, 0, 0);
-        if (pEscape->PrivateDriverDataSize >= sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
+        if (pEscape->PrivateDriverDataSize >= (ULONG)FIELD_OFFSET(VC7_WDDM2_ESCAPE_PACKET, V3dHubUifCfg)) {
             ULONG curMask = 0UL;
             w2->HsmClockHz           = ext->HsmClockHz;
             w2->ReservedExt          = 0UL;
@@ -2421,6 +2421,28 @@ Vc7Escape(
             }
             w2->CursorVisibleMask    = curMask;
             w2->ReservedExt2         = 0UL;
+        }
+        if (pEscape->PrivateDriverDataSize >= sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
+            w2->V3dHubUifCfg            = ext->V3dHubUifCfg;
+            w2->V3dMmuDebugInfo         = ext->V3dMmuDebugInfo;
+            w2->FirstMmuFaultHubSts     = ext->FirstMmuFaultHubSts;
+            w2->FirstMmuFaultVioAddr    = ext->FirstMmuFaultVioAddr;
+            w2->FirstMmuFaultVioId      = ext->FirstMmuFaultVioId;
+            w2->FirstMmuFaultMmuCtl     = ext->FirstMmuFaultMmuCtl;
+            w2->FirstMmuFaultGmpSts     = ext->FirstMmuFaultGmpSts;
+            w2->FirstMmuFaultGmpVioAddr = ext->FirstMmuFaultGmpVioAddr;
+            w2->FirstMmuFaultStage      = ext->FirstMmuFaultStage;
+            w2->FirstMmuFaultHwPte      = ext->FirstMmuFaultHwPte;
+            w2->FirstMmuFaultShadowPte  = ext->FirstMmuFaultShadowPte;
+            w2->LastMmuFaultHubSts      = ext->LastMmuFaultHubSts;
+            w2->LastMmuFaultVioId       = ext->LastMmuFaultVioId;
+            w2->LastMmuFaultMmuCtl      = ext->LastMmuFaultMmuCtl;
+            w2->LastMmuFaultGmpSts      = ext->LastMmuFaultGmpSts;
+            w2->LastMmuFaultGmpVioAddr  = ext->LastMmuFaultGmpVioAddr;
+            w2->LastMmuFaultStage       = ext->LastMmuFaultStage;
+            w2->LastMmuFaultHwPte       = ext->LastMmuFaultHwPte;
+            w2->LastMmuFaultShadowPte   = ext->LastMmuFaultShadowPte;
+            w2->ReservedExt3            = 0UL;
         }
         return STATUS_SUCCESS;
     }

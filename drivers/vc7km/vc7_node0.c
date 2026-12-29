@@ -755,10 +755,38 @@ Vc7Node0HandleHubInterrupt(
         /* Mask MMU fault bits immediately so a faulting engine cannot storm GIC 281 */
         const ULONG mmuBits = V3D_HUB_INT_MMU_WRV | V3D_HUB_INT_MMU_PTI |
                               V3D_HUB_INT_MMU_CAP | V3D_HUB_INT_GMPV;
+        ULONG vioAddr, vioId, mmuCtl, gmpSts, gmpVio;
+        LONGLONG faultNum;
+
         (VOID)InterlockedAnd(&Ext->V3dHubActiveIrqMask, ~(LONG)mmuBits);
         Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_HUB_INT_MSK_SET, mmuBits);
-        Ext->LastMmuVioAddr = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_VIO_ADDR);
-        (VOID)InterlockedIncrement64(&Ext->MmuFaultCount);
+
+        vioAddr = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_VIO_ADDR);
+        vioId   = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_VIO_ID);
+        mmuCtl  = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_CTL);
+        gmpSts  = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_V7_GMP_STATUS);
+        gmpVio  = Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_V7_GMP_VIO_ADDR);
+
+        /* W1C-clear latched MMU fault status bits per Linux v3d_irq.c */
+        Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_CTL, mmuCtl);
+
+        Ext->LastMmuVioAddr         = vioAddr;
+        Ext->LastMmuFaultHubSts     = hubSts;
+        Ext->LastMmuFaultVioId      = vioId;
+        Ext->LastMmuFaultMmuCtl     = mmuCtl;
+        Ext->LastMmuFaultGmpSts     = gmpSts;
+        Ext->LastMmuFaultGmpVioAddr = gmpVio;
+
+        faultNum = InterlockedIncrement64(&Ext->MmuFaultCount);
+        if (faultNum == 1LL) {
+            Ext->FirstMmuFaultHubSts     = hubSts;
+            Ext->FirstMmuFaultVioAddr    = vioAddr;
+            Ext->FirstMmuFaultVioId      = vioId;
+            Ext->FirstMmuFaultMmuCtl     = mmuCtl;
+            Ext->FirstMmuFaultGmpSts     = gmpSts;
+            Ext->FirstMmuFaultGmpVioAddr = gmpVio;
+        }
+
         (VOID)InterlockedOr(&Ext->PendingV3dFault, (LONG)hubSts);
         *OutQueueDpc = TRUE;
     }
@@ -1114,6 +1142,10 @@ Vc7Node0DpcProcess(
             VC7_CMD_PACKET faultFences[4];
             ULONG faultFenceCount = 0;
             ULONGLONG faultRootPd = job->RootPdPhys;
+            ULONG faultStage      = (ULONG)job->Stage;
+            ULONG faultVioAddr    = Ext->LastMmuVioAddr;
+            ULONG faultHwPte      = 0xFFFFFFFFUL;
+            ULONG faultShadowPte  = 0xEEEEEEEEUL;
 
             for (ULONG fk = job->CurrentPacketIdx; fk < job->PacketCount; fk++) {
                 if (job->Packets[fk].Opcode == Vc7CmdSignalFence &&
@@ -1140,6 +1172,17 @@ Vc7Node0DpcProcess(
             Ext->Node0Notifying          = TRUE;
             (VOID)InterlockedOr(&Ext->PendingNotifyFlags, VC7_NOTIFY_PEND_NODE0);
             KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+
+            /* Inspect active HW PT and process shadow PT BEFORE SMS reset / MMU resync */
+            Vc7MmuInspectFaultPtes(Ext, faultRootPd, faultVioAddr, &faultHwPte, &faultShadowPte);
+            Ext->LastMmuFaultStage     = faultStage;
+            Ext->LastMmuFaultHwPte     = faultHwPte;
+            Ext->LastMmuFaultShadowPte = faultShadowPte;
+            if (InterlockedCompareExchange(&Ext->FirstMmuFaultDpcCaptured, 1L, 0L) == 0L) {
+                Ext->FirstMmuFaultStage     = faultStage;
+                Ext->FirstMmuFaultHwPte     = faultHwPte;
+                Ext->FirstMmuFaultShadowPte = faultShadowPte;
+            }
 
             /* Re-enable MMU fault IRQs after clean hardware reset + MMU resync */
             (VOID)Vc7V3dSmsResetCore(Ext);

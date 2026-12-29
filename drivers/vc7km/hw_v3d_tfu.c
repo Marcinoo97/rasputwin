@@ -127,23 +127,33 @@ Vc7V3dMmuConfigureAndFlush(
                       V3D_MMU_ILLEGAL_ADDR_ENABLE;
 
     __dsb(_ARM64_BARRIER_SY);
-    Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_ILLEGAL_ADDR, illegReg);
     Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_PT_PA_BASE, ptBaseReg);
     Vc7MmioWrite32NoFence(
         Ext,
         Vc7MmioV3dHub,
         V3D_MMU_CTL,
-        V3D_MMU_CTL_ENABLE |
-        V3D_MMU_CTL_PT_INVALID_EN |
-        V3D_MMU_CTL_TLB_CLEAR |
-        V3D_MMU_CTL_PT_INVALID_CLR |
-        V3D_MMU_CTL_WR_VIO_CLR |
-        V3D_MMU_CTL_CAP_EXCEEDED_CLR
+        V3D_MMU_CTL_CONFIG_MASK |
+        V3D_MMU_CTL_PT_INVALID |
+        V3D_MMU_CTL_WR_VIO |
+        V3D_MMU_CTL_CAP_EXCEEDED
+    );
+    Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_ILLEGAL_ADDR, illegReg);
+
+    /* Broadcom V3D flush order (Linux v3d_mmu_flush_all):
+     * 1. Flush MMUC (L2 page-table cache) and wait for FLUSHING == 0 FIRST.
+     * 2. Clear MMU TLB (L1 translation cache) and wait for TLB_CLEARING == 0 SECOND,
+     *    so TLB refills cannot pull stale PTEs back from an unflushed MMUC. */
+    Vc7V3dMmucFlush(Ext);
+
+    Vc7MmioWrite32NoFence(
+        Ext,
+        Vc7MmioV3dHub,
+        V3D_MMU_CTL,
+        V3D_MMU_CTL_CONFIG_MASK | V3D_MMU_CTL_TLB_CLEAR
     );
     __dmb(_ARM64_BARRIER_OSH);
     for (ULONG fast = 0; fast < 16UL; fast++) {
         if ((Vc7MmioRead32NoFence(Ext, Vc7MmioV3dHub, V3D_MMU_CTL) & V3D_MMU_CTL_TLB_CLEARING) == 0) {
-            Vc7V3dMmucFlush(Ext);
             return;
         }
         __yield();
@@ -154,8 +164,6 @@ Vc7V3dMmuConfigureAndFlush(
         }
         KeStallExecutionProcessor(1);
     }
-
-    Vc7V3dMmucFlush(Ext);
 }
 
 static BOOLEAN
@@ -318,10 +326,12 @@ Vc7V3dSmsEnsureAwake(
         return FALSE;
     }
 
-    Ext->V3dHubIdent0 = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT0);
-    Ext->V3dHubIdent1 = ident1;
-    Ext->V3dHubIdent2 = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT2);
-    Ext->V3dHubIdent3 = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT3);
+    Ext->V3dHubIdent0    = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT0);
+    Ext->V3dHubIdent1    = ident1;
+    Ext->V3dHubIdent2    = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT2);
+    Ext->V3dHubIdent3    = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_IDENT3);
+    Ext->V3dHubUifCfg    = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_HUB_UIFCFG);
+    Ext->V3dMmuDebugInfo = Vc7MmioRead32(Ext, Vc7MmioV3dHub, V3D_MMU_DEBUG_INFO);
     if (Ext->Mmio[Vc7MmioV3dCore0].Virt != NULL) {
         Ext->V3dCore0Ident0 = Vc7MmioRead32(Ext, Vc7MmioV3dCore0, V3D_CTL_IDENT0);
         Ext->V3dCore0Ident1 = Vc7MmioRead32(Ext, Vc7MmioV3dCore0, V3D_CTL_IDENT1);

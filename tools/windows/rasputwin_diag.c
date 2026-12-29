@@ -290,11 +290,47 @@ static int CheckVc7Gpu(void)
                escPkt.Base.TfuSelfTestPassed ? "PASS" : "FAIL",
                escPkt.Base.TfuDiagStage, escPkt.Base.TfuDiagSmsRee,
                escPkt.Base.TfuDiagMmuCtl, escPkt.Base.TfuDiagIntSts);
-        printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu Fence=%lu/%lu MmuFaults=%llu (Vio=0x%08lX) TDRs=%lu (MaxISR=%luus MaxDPC=%luus)\n\n",
+        {
+            ULONG vaBits = 30UL + ((escPkt.V3dMmuDebugInfo >> 4) & 0xFUL);
+            ULONG paBits = 30UL + ((escPkt.V3dMmuDebugInfo >> 8) & 0xFUL);
+            ULONG rev    = (escPkt.V3dHubIdent3 >> 8) & 0xFFUL;
+            ULONG crev   = (escPkt.V3dHubIdent3 >> 16) & 0xFFUL;
+            printf("       V3D Hub / MMU Cfg: Hub2=0x%08lX Hub3=0x%08lX (rev=%lu compat=%lu) UIF=0x%08lX MmuDbg=0x%08lX (VA=%lub PA=%lub)\n",
+                   escPkt.V3dHubIdent2, escPkt.V3dHubIdent3, rev, crev,
+                   escPkt.V3dHubUifCfg, escPkt.V3dMmuDebugInfo, vaBits, paBits);
+        }
+        printf("       V3D Node 0 Health: CL=%llu CSD=%llu TFU=%llu Flips=%lu Fence=%lu/%lu MmuFaults=%llu (Vio=0x%08lX) TDRs=%lu (MaxISR=%luus MaxDPC=%luus)\n",
                escPkt.Node0ClJobs, escPkt.Node0CsdJobs, escPkt.Node0TfuJobs,
                escPkt.PrimaryFlips, escPkt.Node0SubmittedFence, escPkt.Node0CompletedFence,
                escPkt.MmuFaultCount, escPkt.LastMmuVioAddr, escPkt.Node0TdrResetCount,
                escPkt.Base.MaxIsrTimeUs, escPkt.Base.MaxDpcTimeUs);
+        if (escPkt.MmuFaultCount != 0) {
+            static const char *const kAxiClients[8] = {
+                "L2T", "PTB", "PSE", "TLB", "CLE", "TFU", "MMU", "GMP"
+            };
+            static const char *const kStages[6] = {
+                "IDLE", "TFU", "CSD", "BCL", "RCL", "HANG"
+            };
+            ULONG vaBits = 30UL + ((escPkt.V3dMmuDebugInfo >> 4) & 0xFUL);
+            ULONG vaShift = (vaBits > 32UL && vaBits <= 48UL) ? (vaBits - 32UL) : 0UL;
+            ULONGLONG va1 = ((ULONGLONG)escPkt.FirstMmuFaultVioAddr) << vaShift;
+            ULONGLONG va2 = ((ULONGLONG)escPkt.LastMmuVioAddr) << vaShift;
+            ULONG c1 = (escPkt.FirstMmuFaultVioId >> 5) & 0x7UL;
+            ULONG c2 = (escPkt.LastMmuFaultVioId >> 5) & 0x7UL;
+            const char *s1 = (escPkt.FirstMmuFaultStage < 6UL) ? kStages[escPkt.FirstMmuFaultStage] : "?";
+            const char *s2 = (escPkt.LastMmuFaultStage < 6UL) ? kStages[escPkt.LastMmuFaultStage] : "?";
+            printf("       MMU Fault (First): HubSts=0x%02lX Client=%s(id=0x%02lX) Stage=%s VA=0x%09llX(raw=0x%08lX) MmuCtl=0x%08lX Gmp=0x%08lX/0x%08lX HwPte=0x%08lX ShPte=0x%08lX\n",
+                   escPkt.FirstMmuFaultHubSts, kAxiClients[c1], escPkt.FirstMmuFaultVioId, s1,
+                   va1, escPkt.FirstMmuFaultVioAddr, escPkt.FirstMmuFaultMmuCtl,
+                   escPkt.FirstMmuFaultGmpSts, escPkt.FirstMmuFaultGmpVioAddr,
+                   escPkt.FirstMmuFaultHwPte, escPkt.FirstMmuFaultShadowPte);
+            printf("       MMU Fault (Last) : HubSts=0x%02lX Client=%s(id=0x%02lX) Stage=%s VA=0x%09llX(raw=0x%08lX) MmuCtl=0x%08lX Gmp=0x%08lX/0x%08lX HwPte=0x%08lX ShPte=0x%08lX\n",
+                   escPkt.LastMmuFaultHubSts, kAxiClients[c2], escPkt.LastMmuFaultVioId, s2,
+                   va2, escPkt.LastMmuVioAddr, escPkt.LastMmuFaultMmuCtl,
+                   escPkt.LastMmuFaultGmpSts, escPkt.LastMmuFaultGmpVioAddr,
+                   escPkt.LastMmuFaultHwPte, escPkt.LastMmuFaultShadowPte);
+        }
+        printf("\n");
     } else {
         printf("       KMD Escape Stats : Skipped (status=0x%08lX; run as Administrator for live V3D/ISR telemetry)\n\n",
                (unsigned long)escSt);

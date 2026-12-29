@@ -121,6 +121,28 @@ typedef struct _VC7_WDDM2_ESCAPE_PACKET {
     ULONG             PrimaryWH[2];       /* (Width << 16) | (Height & 0xFFFF) */
     ULONG             CursorVisibleMask;  /* bit 0 = Src0, bit 1 = Src1 */
     ULONG             ReservedExt2;
+
+    /* Extended V3D MMU / GMP fault forensics (Issue #7) */
+    ULONG             V3dHubUifCfg;
+    ULONG             V3dMmuDebugInfo;
+    ULONG             FirstMmuFaultHubSts;
+    ULONG             FirstMmuFaultVioAddr;
+    ULONG             FirstMmuFaultVioId;
+    ULONG             FirstMmuFaultMmuCtl;
+    ULONG             FirstMmuFaultGmpSts;
+    ULONG             FirstMmuFaultGmpVioAddr;
+    ULONG             FirstMmuFaultStage;
+    ULONG             FirstMmuFaultHwPte;
+    ULONG             FirstMmuFaultShadowPte;
+    ULONG             LastMmuFaultHubSts;
+    ULONG             LastMmuFaultVioId;
+    ULONG             LastMmuFaultMmuCtl;
+    ULONG             LastMmuFaultGmpSts;
+    ULONG             LastMmuFaultGmpVioAddr;
+    ULONG             LastMmuFaultStage;
+    ULONG             LastMmuFaultHwPte;
+    ULONG             LastMmuFaultShadowPte;
+    ULONG             ReservedExt3;
 } VC7_WDDM2_ESCAPE_PACKET, *PVC7_WDDM2_ESCAPE_PACKET;
 
 typedef enum _VC7_HDMI_AUDIO_ESCAPE_SUBOP {
