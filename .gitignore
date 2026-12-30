@@ -29,6 +29,7 @@ build/
 *.exe
 *.efi
 *.cat
+*.dtb
 *.nativecodeanalysis.xml
 *.wim
 *.esd

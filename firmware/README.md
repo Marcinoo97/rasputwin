@@ -7,7 +7,8 @@ platform modules (`uefi-src/`) that produce `firmware/out/RPI_EFI.fd` for Raspbe
 
 ## Directory Layout
 
-- `out/`: Ready-to-boot firmware artifacts staged onto the FAT32 boot partition (`RPI_EFI.fd`, `config.txt`, `bcm2712-rpi-5-b.dtb`, `bcm2712d0-rpi-5-b.dtb`, `overlays/nospi10.dtbo`).
+- `overlays/nospi10.dts`: First-party `BSD-2-Clause-Patent` Devicetree overlay source reserving SPI0 NOR flash for runtime UEFI NVRAM & fTPM NV (compiled to `out/overlays/nospi10.dtbo` by `build_firmware_ci.sh`).
+- `out/`: Ready-to-boot first-party firmware artifacts (`RPI_EFI.fd`, `config.txt`, `overlays/nospi10.dtbo`). Upstream Raspberry Pi 5 Device Tree Blobs (`bcm2712-rpi-5-b.dtb` & `bcm2712d0-rpi-5-b.dtb`) are **not** stored in git or redistributed in release bundles; `build_rasputwin_media.ps1` downloads and FDT-verifies them directly from `raspberrypi/firmware` (`stable`) onto the user's PC during USB installer creation.
 - `ftpm-el3/`: Bare-metal ARMv8-A EL3 Firmware TPM 2.0 (`MSFT0101`) SMC service backed by `ms-tpm-20-ref`, `wolfCrypt`, and encrypted NV persistence over SPI EEPROM / SMC shared memory (`build_ftpm_el3.sh`).
 - `third_party/`: Complete corresponding third-party sources & license texts compiled into the standalone EL3 `BL31` Secure Monitor binary:
   - `third_party/wolfssl/`: Bare-metal `wolfCrypt` primitives & headers (`GPL-3.0-or-later`, pinned `wolfSSL/wolfssl` commit `dedb56f87ed907d8a94c340ab3d269d7f8b0acf3`, `COPYING` / `LICENSING` preserved verbatim).

@@ -1,0 +1,20 @@
+// RasPutWin - Disable SoC SPI10 in FDT so Linux/VPU never claim SPI0 NOR Flash
+// used by EL3 UEFI Variable NVRAM & Firmware TPM 2.0 (nospi10.dts)
+//
+// Copyright (c) 2026, RasPutWin Project.
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "brcm,bcm2712";
+
+	fragment@0 {
+		target = <&spi10>;
+
+		__overlay__ {
+			status = "disabled";
+		};
+	};
+};

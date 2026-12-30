@@ -230,11 +230,11 @@ if ($optDrvSrc) {
 }
 
 Write-Host "=== [2/4] Syncing UEFI Firmware & Boot Shim ===" -ForegroundColor Cyan
+# Ensure third-party .dtb binaries are never bundled (downloaded dynamically at media creation)
+Get-ChildItem -Path "$BundleDir\uefi" -Filter "*.dtb" -File -ErrorAction SilentlyContinue | Remove-Item -Force
 $uefiMap = @(
     @{ Rel = "RPI_EFI.fd";             Candidates = @((Join-Path $UefiRoot "RPI_EFI.fd"), "$BundleDir\uefi\RPI_EFI.fd") },
     @{ Rel = "config.txt";             Candidates = @((Join-Path $UefiRoot "config.txt"), "$BundleDir\uefi\config.txt") },
-    @{ Rel = "bcm2712-rpi-5-b.dtb";    Candidates = @((Join-Path $UefiRoot "bcm2712-rpi-5-b.dtb"), "$BundleDir\uefi\bcm2712-rpi-5-b.dtb") },
-    @{ Rel = "bcm2712d0-rpi-5-b.dtb";  Candidates = @((Join-Path $UefiRoot "bcm2712d0-rpi-5-b.dtb"), "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb") },
     @{ Rel = "overlays\nospi10.dtbo";  Candidates = @((Join-Path $UefiRoot "overlays\nospi10.dtbo"), "$BundleDir\uefi\overlays\nospi10.dtbo") },
     @{ Rel = "RasPutWinUsbBoot.efi";   Candidates = @((Join-Path $ToolsRoot "out\arm64\RasPutWinUsbBoot.efi"), (Join-Path $ToolsRoot "RasPutWinUsbBoot.efi"), (Join-Path $UefiRoot "RasPutWinUsbBoot.efi"), "$BundleDir\uefi\RasPutWinUsbBoot.efi") }
 )

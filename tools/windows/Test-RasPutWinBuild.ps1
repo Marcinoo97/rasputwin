@@ -130,28 +130,28 @@ if ($vc7InfText -notmatch 'DriverVer\s*=\s*[^,\r\n]+,\s*0\.4\.0\.0') {
     throw "Expected vc7km.inf DriverVer 0.4.0.0 in $vc7PkgDir\vc7km.inf"
 }
 
-foreach ($dtbReq in @("bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb")) {
-    $dtbPath = Join-Path $BundleDir "uefi\$dtbReq"
-    if (-not (Test-Path $dtbPath)) {
-        throw "Missing required DTB payload in ga_bundle: $dtbPath"
-    }
-    $relDtb = "uefi/$dtbReq"
-    if (-not ($manifest.files | Where-Object { $_.path -eq $relDtb })) {
-        throw "bundle_manifest.json is missing entry for '$relDtb'"
-    }
+$staleDtbs = @(Get-ChildItem -Path (Join-Path $BundleDir "uefi") -Filter "*.dtb" -File -ErrorAction SilentlyContinue)
+if ($staleDtbs.Count -gt 0) {
+    throw "Third-party .dtb binaries must not be bundled in ga_bundle\uefi (found: $($staleDtbs.Name -join ', '))"
 }
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $zipCheck = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
 try {
+    $zipDtbs = @($zipCheck.Entries | Where-Object { $_.FullName -like "*.dtb" })
+    if ($zipDtbs.Count -gt 0) {
+        throw "RasPutWin-Bundle-ARM64.zip must not redistribute .dtb binaries (found: $($zipDtbs.FullName -join ', '))"
+    }
     foreach ($zipEntryReq in @(
         "drivers_os/vc7km/vc7km.inf",
         "drivers_os/vc7km/vc7km.cat",
         "drivers_os/vc7km/vc7km.sys",
         "drivers_os/vc7km/vc7umd11.dll",
         "drivers_os/vc7km/vc7hevcmft.dll",
-        "uefi/bcm2712-rpi-5-b.dtb",
-        "uefi/bcm2712d0-rpi-5-b.dtb"
+        "uefi/RPI_EFI.fd",
+        "uefi/config.txt",
+        "uefi/overlays/nospi10.dtbo",
+        "uefi/RasPutWinUsbBoot.efi"
     )) {
         if (-not ($zipCheck.Entries | Where-Object { $_.FullName -eq $zipEntryReq })) {
             throw "RasPutWin-Bundle-ARM64.zip is missing required entry '$zipEntryReq'"
