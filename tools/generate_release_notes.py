@@ -348,7 +348,14 @@ def compute_version_bumps(prev_snap: dict, cur_snap: dict) -> list[str]:
         elif prev_v != cur_v:
             bumps.append(f"**`{drv}`** driver: `{prev_v}` -> `{cur_v}`")
 
-    for app_key in ("rasputwin_config.exe", "build_rasputwin_media.ps1", "rasputwin_diag.exe", "rasputwin_pe_launcher.exe", "RasPutWinUsbBoot.efi"):
+    for app_key in (
+        "rasputwin_config.exe",
+        "build_rasputwin_media.ps1",
+        "rasputwin_diag.exe",
+        "rasputwin_pe_launcher.exe",
+        "RasPutWinUsbBoot.efi",
+        "Update-Drivers-Live.cmd",
+    ):
         cur_v = cur_snap["apps"].get(app_key)
         prev_v = prev_snap["apps"].get(app_key)
         if prev_v and cur_v and prev_v != cur_v:
@@ -402,6 +409,28 @@ def collect_changelog_section(
     lines.append("")
 
     prev_snap = extract_snapshot_versions(repo_root, prev_tag, prev_tag)
+    prev_vc7 = prev_snap["drivers"].get("vc7km", {}).get("version", "")
+    cur_vc7 = cur_snap["drivers"].get("vc7km", {}).get("version", "")
+
+    if cur_vc7 == "0.4.0.0" and prev_vc7 != "0.4.0.0":
+        lines.extend([
+            "### Highlights",
+            "",
+            f"- **4K 60 fps HEVC (H.265) Hardware Video Playback (Fixes [#{3}](https://github.com/{repo_slug}/issues/3)):** "
+            "Enables the Raspberry Pi 5's built-in hardware HEVC video decoder and hardware display overlays for smooth "
+            "**8-bit** and **10-bit** video playback up to **4K at 60 fps**, cutting CPU usage from ~90% (with heavy dropped frames) "
+            "down to **~3–12% CPU**.",
+            "  - **Works out of the box — no paid codec packs needed:** Built-in Windows **Media Player**, **Google Chrome**, "
+            "**VLC** (`3.0.24+` ARM64), and **mpv** automatically use hardware HEVC decoding right away. "
+            "*(Note: Microsoft Edge still requires Microsoft's Store `HEVC Video Extensions` app before it will play H.265 video.)*",
+            "- **Direct3D 11 Upgraded to Feature Level 11_0:** Expands compatibility for Windows 11 apps, web browsers, and games "
+            "with Shader Model 5.0 support (`vc7km` `0.4.0.0`), along with display-scaler fixes for newer `BCM2712 D0` boards.",
+            "- **Automatic Device Tree Updates:** The USB media builder and `Update-Drivers-Live.cmd` now automatically download and "
+            "verify the latest official `bcm2712*.dtb` files from Raspberry Pi (covering Pi 5 `C1`/`D0`, Pi 500, and Compute Module 5) "
+            "instead of bundling static `.dtb` binaries.",
+            "",
+        ])
+
     bumps = compute_version_bumps(prev_snap, cur_snap)
     if bumps:
         lines.append("### Component Version Updates")
@@ -501,7 +530,7 @@ def generate_release_notes(
         "   powershell -NoProfile -ExecutionPolicy Bypass -File .\\tools\\windows\\build_rasputwin_media.ps1",
         "   ```",
         f"   See the **[Installation & Setup Guide](https://github.com/{repo_slug}/wiki/Installation-and-Setup-Guide)** for full walkthrough details.",
-        f"2. **In-Place Driver or UEFI Update on an Existing Pi 5:** Extract **`RasPutWin-Installer-Kit-{tag}.zip`** directly on your Raspberry Pi 5: install updated drivers from **Administrator Terminal** with `pnputil /add-driver .\\ga_bundle\\drivers_os\\*.inf /subdirs /install`, or copy `.\\ga_bundle\\uefi\\*` onto the FAT32 EFI System Partition (suspend BitLocker first if enabled — see the **[FAQ](https://github.com/{repo_slug}/wiki/FAQ)**).",
+        f"2. **In-Place Driver & Firmware Update on an Existing Pi 5:** Extract **`RasPutWin-Installer-Kit-{tag}.zip`** directly on your Raspberry Pi 5, run `.\\ga_bundle\\tools\\Update-Drivers-Live.cmd` from an **Administrator Terminal** (suspend BitLocker first if enabled — see the **[FAQ](https://github.com/{repo_slug}/wiki/FAQ)**), and reboot once.",
         "",
         "---",
         "",

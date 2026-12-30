@@ -8,7 +8,7 @@
 
 - **Windows 11 Installer:** Installs directly from official Windows 11 26H2 ARM64 media with interactive edition choice, standard Windows Setup, OOBE, and Windows Update.
 - **Rich Raspberry Pi 5 hardware support:** Onboard peripherals work out of the box with zero unknown devices in Device Manager.
-- **Fast desktop & browser graphics:** Hardware-accelerated Direct3D 11 powers a smooth 60 fps desktop, dual HDMI displays, WebGL2, and WebGPU.
+- **Fast desktop, browser & 4K video graphics:** Hardware-accelerated Direct3D 11 and 4K 60 fps HEVC (H.265) video decoding power a smooth 60 fps desktop, dual HDMI displays, WebGL2, and WebGPU.
 - **Onboard WiFi and Ethernet:** Network connectivity during install and on first boot.
 - **Safe & reversible:** UEFI settings and TPM state live in onboard SPI flash with zero permanent OTP fuse changes.
 
@@ -28,7 +28,7 @@ Browse native 1080p screenshots and external 60 fps HDMI captures across 3D grap
 
 | Area | What Works on Raspberry Pi 5 |
 | :--- | :--- |
-| **Graphics & Display** | Hardware-accelerated Direct3D 11, 60 fps desktop compositing, dual HDMI output, screen rotation, WebGL2, and WebGPU |
+| **Graphics, Video & Display** | Hardware-accelerated Direct3D 11, 4K 60 fps 8-bit/10-bit HEVC hardware video decode, 60 fps desktop compositing, dual HDMI output, screen rotation, WebGL2, and WebGPU |
 | **Audio** | Independent dual HDMI digital audio outputs, USB audio devices, and Bluetooth audio |
 | **Storage** | Bootable M.2 PCIe NVMe SSDs at Gen 2 or 3 speeds with TRIM and health monitoring, plus external USB 3 SSDs |
 | **Wired & Wireless Networking** | Gigabit Ethernet or dual-band Wi-Fi during setup and OOBE |
