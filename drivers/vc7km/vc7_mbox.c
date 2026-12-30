@@ -451,13 +451,16 @@ Vc7MboxConfigureDisplayClocks(
     NTSTATUS stM2mc = STATUS_SUCCESS;
 
     if (Ext != NULL) {
+        LONG curLvl = ReadAcquire(&Ext->GpuClkBoosted);
         if (Ext->CoreMinClockHz > coreFloorHz) {
             coreFloorHz = Ext->CoreMinClockHz;
         }
         (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreFloorClockHz, (LONG)coreFloorHz);
         coreTargetHz = coreFloorHz;
-        if (ReadAcquire(&Ext->GpuClkBoosted) != 0L && Ext->CoreBoostClockHz > coreTargetHz) {
+        if (curLvl >= VC7_GPU_CLK_LEVEL_MAX && Ext->CoreBoostClockHz > coreTargetHz) {
             coreTargetHz = Ext->CoreBoostClockHz;
+        } else if (curLvl == VC7_GPU_CLK_LEVEL_MID && Ext->CoreMidClockHz > coreTargetHz) {
+            coreTargetHz = Ext->CoreMidClockHz;
         }
     }
 
@@ -497,7 +500,7 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 static VOID
 Vc7GpuClkApplyTarget(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
-    _In_ BOOLEAN Boost
+    _In_ LONG TargetLevel
 )
 {
     ULONG targetV3d;
@@ -506,21 +509,36 @@ Vc7GpuClkApplyTarget(
     ULONG actualV3d = 0;
     ULONG actualCore = 0;
     NTSTATUS st;
+    LONG prevLvl;
 
     if (Ext == NULL) {
         return;
     }
 
+    if (TargetLevel < VC7_GPU_CLK_LEVEL_MIN) {
+        TargetLevel = VC7_GPU_CLK_LEVEL_MIN;
+    } else if (TargetLevel > VC7_GPU_CLK_LEVEL_MAX) {
+        TargetLevel = VC7_GPU_CLK_LEVEL_MAX;
+    }
+
     KeEnterCriticalRegion();
     (VOID)KeWaitForSingleObject(&Ext->MboxLockEvent, Executive, KernelMode, FALSE, NULL);
 
-    targetV3d = Boost ? Ext->V3dBoostClockHz : Ext->V3dMinClockHz;
     coreFloor = (ULONG)ReadAcquire((volatile LONG *)&Ext->CoreFloorClockHz);
     if (coreFloor < Ext->CoreMinClockHz) {
         coreFloor = Ext->CoreMinClockHz;
     }
-    targetCore = Boost ? ((Ext->CoreBoostClockHz > coreFloor) ? Ext->CoreBoostClockHz : coreFloor)
-                       : coreFloor;
+
+    if (TargetLevel >= VC7_GPU_CLK_LEVEL_MAX) {
+        targetV3d  = Ext->V3dBoostClockHz;
+        targetCore = (Ext->CoreBoostClockHz > coreFloor) ? Ext->CoreBoostClockHz : coreFloor;
+    } else if (TargetLevel == VC7_GPU_CLK_LEVEL_MID) {
+        targetV3d  = (Ext->V3dMidClockHz > Ext->V3dMinClockHz) ? Ext->V3dMidClockHz : Ext->V3dBoostClockHz;
+        targetCore = (Ext->CoreMidClockHz > coreFloor) ? Ext->CoreMidClockHz : coreFloor;
+    } else {
+        targetV3d  = Ext->V3dMinClockHz;
+        targetCore = coreFloor;
+    }
 
     if (targetV3d != 0UL) {
         st = Vc7MboxSetV3dCoreRates(targetV3d, targetCore, &actualV3d, &actualCore);
@@ -531,10 +549,10 @@ Vc7GpuClkApplyTarget(
             if (actualCore != 0UL) {
                 (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreClockHz, (LONG)actualCore);
             }
-            (VOID)InterlockedExchange(&Ext->GpuClkBoosted, Boost ? 1L : 0L);
-            if (Boost) {
+            prevLvl = InterlockedExchange(&Ext->GpuClkBoosted, TargetLevel);
+            if (TargetLevel > prevLvl) {
                 (VOID)InterlockedIncrement64(&Ext->GpuClkBoostUpCount);
-            } else {
+            } else if (TargetLevel < prevLvl) {
                 (VOID)InterlockedIncrement64(&Ext->GpuClkBoostDnCount);
             }
         }
@@ -582,9 +600,10 @@ Vc7GpuClkWorkItemRoutine(
             continue;
         }
 
-        Vc7GpuClkApplyTarget(ext, (desired != 0L) ? TRUE : FALSE);
+        Vc7GpuClkApplyTarget(ext, desired);
         /* If VPU rejected or transiently timed out without updating GpuClkBoosted, stop spinning */
-        if (ReadAcquire(&ext->GpuClkBoosted) != desired) {
+        if (ReadAcquire(&ext->GpuClkBoosted) != desired &&
+            ReadAcquire(&ext->GpuClkDesiredBoost) == desired) {
             break;
         }
     }
@@ -623,14 +642,13 @@ Vc7GpuClkIdleTimerCallback(
         return;
     }
 
+    /* BD-05: Track shader/3D/compute jobs only (Node0ClJobs + Node0CsdJobs), excluding
+     * lightweight V3D Hub TFU DMA packets so 60 Hz video playback settles cleanly to 500 MHz! */
     curJobs = (ULONGLONG)ReadNoFence64(&ext->Node0ClJobs) +
-              (ULONGLONG)ReadNoFence64(&ext->Node0CsdJobs) +
-              (ULONGLONG)ReadNoFence64(&ext->Node0TfuJobs);
+              (ULONGLONG)ReadNoFence64(&ext->Node0CsdJobs);
 
-    /* Never downclock while a long shader/CL/CSD/TFU job is actively executing on V3D */
-    hwBusy = (ReadNoFence(&ext->Node0ActiveHw) != VC7_NODE0_HW_NONE) ||
-             (ext->Node0JobRunning != FALSE) ||
-             (ext->Node0Head != ext->Node0Tail);
+    /* Never downclock while a 3D/CSD shader pass is actively executing on V3D Core 0 */
+    hwBusy = (ReadNoFence(&ext->Node0ActiveHw) == VC7_NODE0_HW_CORE0);
 
     if (hwBusy || curJobs != ext->GpuClkLastSeenJobs) {
         ext->GpuClkLastSeenJobs = curJobs;
@@ -650,15 +668,13 @@ Vc7GpuClkIdleTimerCallback(
         return;
     }
 
-    /* Idle hysteresis elapsed: request downclock and leave timer disarmed (0 idle wakeups) */
+    /* Idle hysteresis elapsed: request downclock to Level 0 (500 MHz) and leave timer disarmed */
     (VOID)InterlockedExchange(&ext->GpuClkIdleStreak, 0L);
-    (VOID)InterlockedExchange(&ext->GpuClkDesiredBoost, 0L);
+    (VOID)InterlockedExchange(&ext->GpuClkDesiredBoost, VC7_GPU_CLK_LEVEL_MIN);
 
-    /* Close tiny race where Node 0 kicked a new HW job right as we cleared DesiredBoost */
-    if (ReadAcquire(&ext->Node0ActiveHw) != VC7_NODE0_HW_NONE ||
-        ext->Node0JobRunning != FALSE ||
-        ext->Node0Head != ext->Node0Tail) {
-        (VOID)InterlockedExchange(&ext->GpuClkDesiredBoost, 1L);
+    /* Close tiny race where Node 0 kicked a new Core 0 shader job right as we cleared DesiredBoost */
+    if (ReadAcquire(&ext->Node0ActiveHw) == VC7_NODE0_HW_CORE0) {
+        (VOID)InterlockedExchange(&ext->GpuClkDesiredBoost, VC7_GPU_CLK_LEVEL_MID);
         if (ReadAcquire(&ext->GpuClkReady) != 0L && ext->Started && !ext->Removing &&
             InterlockedCompareExchange(&ext->GpuClkTimerArmed, 1L, 0L) == 0L) {
             (VOID)ExSetTimer(ext->ClkIdleTimer, VC7_GPU_CLK_IDLE_TICK_100NS, 0LL, NULL);
@@ -674,21 +690,40 @@ Vc7GpuClkIdleTimerCallback(
 
 _Use_decl_annotations_
 VOID
-Vc7GpuClkRequestBoost(
-    PVC7_DEVICE_EXTENSION Ext
+Vc7GpuClkRequestLevel(
+    PVC7_DEVICE_EXTENSION Ext,
+    LONG DesiredLevel
 )
 {
+    LONG prevDesired;
+
     if (Ext == NULL || ReadAcquire(&Ext->GpuClkReady) == 0L ||
         !Ext->Started || Ext->Removing || Ext->ClkWorkItem == NULL) {
         return;
     }
 
+    if (DesiredLevel < VC7_GPU_CLK_LEVEL_MID) {
+        DesiredLevel = VC7_GPU_CLK_LEVEL_MID;
+    } else if (DesiredLevel > VC7_GPU_CLK_LEVEL_MAX) {
+        DesiredLevel = VC7_GPU_CLK_LEVEL_MAX;
+    }
+
     (VOID)InterlockedExchange(&Ext->GpuClkIdleStreak, 0L);
-    if (InterlockedExchange(&Ext->GpuClkDesiredBoost, 1L) == 0L) {
+
+    for (;;) {
+        prevDesired = ReadAcquire(&Ext->GpuClkDesiredBoost);
+        if (prevDesired >= DesiredLevel) {
+            break;
+        }
+        if (InterlockedCompareExchange(&Ext->GpuClkDesiredBoost, DesiredLevel, prevDesired) == prevDesired) {
+            break;
+        }
+    }
+
+    if (prevDesired == 0L) {
         Ext->GpuClkLastSeenJobs =
             (ULONGLONG)ReadNoFence64(&Ext->Node0ClJobs) +
-            (ULONGLONG)ReadNoFence64(&Ext->Node0CsdJobs) +
-            (ULONGLONG)ReadNoFence64(&Ext->Node0TfuJobs);
+            (ULONGLONG)ReadNoFence64(&Ext->Node0CsdJobs);
 
         if (Ext->ClkIdleTimer != NULL &&
             InterlockedCompareExchange(&Ext->GpuClkTimerArmed, 1L, 0L) == 0L) {
@@ -696,9 +731,19 @@ Vc7GpuClkRequestBoost(
         }
     }
 
-    if (InterlockedCompareExchange(&Ext->GpuClkWorkQueued, 1L, 0L) == 0L) {
+    if (ReadAcquire(&Ext->GpuClkDesiredBoost) != ReadAcquire(&Ext->GpuClkBoosted) &&
+        InterlockedCompareExchange(&Ext->GpuClkWorkQueued, 1L, 0L) == 0L) {
         IoQueueWorkItem(Ext->ClkWorkItem, Vc7GpuClkWorkItemRoutine, CriticalWorkQueue, Ext);
     }
+}
+
+_Use_decl_annotations_
+VOID
+Vc7GpuClkRequestBoost(
+    PVC7_DEVICE_EXTENSION Ext
+)
+{
+    Vc7GpuClkRequestLevel(Ext, VC7_GPU_CLK_LEVEL_MAX);
 }
 
 _Use_decl_annotations_
@@ -776,10 +821,27 @@ Vc7GpuClkInitialize(
         Ext->CoreBoostClockHz = hz;
     }
 
+    /* BD-05: Intermediate 650 MHz V3D & CORE step for light single-pass composition */
+    Ext->V3dMidClockHz = 650000000UL;
+    if (Ext->V3dMidClockHz <= Ext->V3dMinClockHz || Ext->V3dMidClockHz >= Ext->V3dBoostClockHz) {
+        Ext->V3dMidClockHz = Ext->V3dMinClockHz + ((Ext->V3dBoostClockHz - Ext->V3dMinClockHz) / 2UL);
+    }
+    {
+        ULONG cFloor = (ULONG)ReadAcquire((volatile LONG *)&Ext->CoreFloorClockHz);
+        if (cFloor < Ext->CoreMinClockHz) { cFloor = Ext->CoreMinClockHz; }
+        Ext->CoreMidClockHz = 650000000UL;
+        if (Ext->CoreMidClockHz <= cFloor || Ext->CoreMidClockHz >= Ext->CoreBoostClockHz) {
+            Ext->CoreMidClockHz = cFloor + ((Ext->CoreBoostClockHz > cFloor)
+                                                ? ((Ext->CoreBoostClockHz - cFloor) / 2UL)
+                                                : 0UL);
+        }
+    }
+
     (VOID)InterlockedExchange(&Ext->GpuClkDesiredBoost, 0L);
     (VOID)InterlockedExchange(&Ext->GpuClkBoosted, 0L);
     (VOID)InterlockedExchange(&Ext->GpuClkIdleStreak, 0L);
     (VOID)InterlockedExchange(&Ext->GpuClkTimerArmed, 0L);
+    (VOID)InterlockedExchange64(&Ext->GpuClkLast3dSubmit100ns, 0LL);
     Ext->GpuClkLastSeenJobs = 0ULL;
 
     canScale = (Ext->V3dBoostClockHz > Ext->V3dMinClockHz) ||

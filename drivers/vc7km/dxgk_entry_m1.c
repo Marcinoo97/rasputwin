@@ -2507,6 +2507,68 @@ Vc7Escape(
         }
     }
 
+    if (pEscape->PrivateDriverDataSize >= sizeof(VC7_SEG1_SAND_TAG_ESCAPE)) {
+        VC7_SEG1_SAND_TAG_ESCAPE stEsc;
+        RtlCopyMemory(&stEsc, pEscape->pPrivateDriverData, sizeof(stEsc));
+        if (stEsc.Magic == VC7_ESCAPE_MAGIC &&
+            stEsc.Version == VC7_ESCAPE_VERSION &&
+            stEsc.Op == Vc7EscapeQuerySeg1SandTag) {
+            ULONGLONG callerPd = 0ULL;
+            HANDLE curPid      = PsGetCurrentProcessId();
+            KIRQL mIrql;
+            if (!ext->FullWddmMode || ext->LocalVramVirt == NULL ||
+                ext->LocalVramPhys.QuadPart == 0LL || ext->LocalVramBytes < 4096U ||
+                (stEsc.MetaGpuVa & 0xFFFULL) != 0ULL ||
+                stEsc.MetaGpuVa < VC7_USER_GPU_VA_MIN ||
+                stEsc.MetaGpuVa >= VC7_USER_GPU_VA_LIMIT) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            KeAcquireSpinLock(&ext->MmuLock, &mIrql);
+            for (PLIST_ENTRY e = ext->ProcessList.Flink; e != &ext->ProcessList; e = e->Flink) {
+                PVC7_PROCESS_CTX pr = CONTAINING_RECORD(e, VC7_PROCESS_CTX, ListEntry);
+                if (pr->ProcessId == curPid && pr->RootPdPhys != 0ULL) {
+                    callerPd = pr->RootPdPhys;
+                    break;
+                }
+            }
+            KeReleaseSpinLock(&ext->MmuLock, mIrql);
+            if (callerPd == 0ULL) {
+                return STATUS_NOT_FOUND;
+            }
+            {
+                ULONGLONG physPage = 0ULL;
+                BOOLEAN writeable  = FALSE;
+                ULONGLONG vramBase = (ULONGLONG)ext->LocalVramPhys.QuadPart;
+                if (!Vc7MmuLookupGpuVa(ext, callerPd, stEsc.MetaGpuVa, &physPage, &writeable) ||
+                    physPage < vramBase ||
+                    (physPage + 4096ULL) > (vramBase + (ULONGLONG)ext->LocalVramBytes)) {
+                    return STATUS_ACCESS_DENIED;
+                }
+                {
+                    volatile ULONG *dstTag = (volatile ULONG *)((UCHAR *)ext->LocalVramVirt + (SIZE_T)(physPage - vramBase));
+                    if (stEsc.Reserved == 1UL) {
+                        if (!writeable) {
+                            return STATUS_ACCESS_DENIED;
+                        }
+                        dstTag[1] = stEsc.TagWords[1];
+                        dstTag[2] = stEsc.TagWords[2];
+                        dstTag[3] = stEsc.TagWords[3];
+                        __dmb(_ARM64_BARRIER_ISHST);
+                        dstTag[0] = stEsc.TagWords[0];
+                        __dsb(_ARM64_BARRIER_SY);
+                    } else {
+                        stEsc.TagWords[0] = dstTag[0];
+                        stEsc.TagWords[1] = dstTag[1];
+                        stEsc.TagWords[2] = dstTag[2];
+                        stEsc.TagWords[3] = dstTag[3];
+                    }
+                }
+            }
+            RtlCopyMemory(pEscape->pPrivateDriverData, &stEsc, sizeof(stEsc));
+            return STATUS_SUCCESS;
+        }
+    }
+
     if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), ExGetPreviousMode())) {
         return STATUS_PRIVILEGE_NOT_HELD;
     }
@@ -2671,7 +2733,7 @@ Vc7Escape(
         if (pEscape->PrivateDriverDataSize >= (ULONG)FIELD_OFFSET(VC7_WDDM2_ESCAPE_PACKET, V3dHubUifCfg)) {
             ULONG curMask = 0UL;
             w2->HsmClockHz           = ext->HsmClockHz;
-            w2->ReservedExt          = 0UL;
+            w2->ReservedExt          = (ULONG)ReadAcquire((volatile LONG *)&ext->V3dClockHz);
             w2->LocalVramPhys        = (ULONGLONG)ext->LocalVramPhys.QuadPart;
             for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                 w2->TargetEdidStatus[t]  = ext->Targets[t].LastEdidStatus;
@@ -2687,7 +2749,8 @@ Vc7Escape(
                 }
             }
             w2->CursorVisibleMask    = curMask;
-            w2->ReservedExt2         = 0UL;
+            w2->ReservedExt2         = (((ULONG)ReadAcquire(&ext->GpuClkBoosted) & 0xFFFFUL) << 16) |
+                                       (((ULONG)ReadAcquire((volatile LONG *)&ext->CoreClockHz) / 1000000UL) & 0xFFFFUL);
         }
         if (pEscape->PrivateDriverDataSize >= sizeof(VC7_WDDM2_ESCAPE_PACKET)) {
             w2->V3dHubUifCfg            = ext->V3dHubUifCfg;
@@ -2709,7 +2772,7 @@ Vc7Escape(
             w2->LastMmuFaultStage       = ext->LastMmuFaultStage;
             w2->LastMmuFaultHwPte       = ext->LastMmuFaultHwPte;
             w2->LastMmuFaultShadowPte   = ext->LastMmuFaultShadowPte;
-            w2->ReservedExt3            = 0UL;
+            w2->ReservedExt3            = (ULONG)ReadNoFence64(&ext->GpuClkBoostUpCount);
         }
         return STATUS_SUCCESS;
     }

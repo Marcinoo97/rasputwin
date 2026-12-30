@@ -50,6 +50,7 @@
 #define VC7_MPO_MAX_PLANES          3UL
 #define VC7_MPO_MAX_RGB_PLANES      2UL
 #define VC7_MPO_MAX_YUV_PLANES      1UL
+#define VC7_DXGI_FMT_R10G10B10A2_UNORM   24UL
 #define VC7_DXGI_FMT_R8G8B8A8_UNORM      28UL
 #define VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB 29UL
 #define VC7_DXGI_FMT_B8G8R8A8_UNORM      87UL
@@ -58,6 +59,16 @@
 #define VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB 93UL
 #define VC7_DXGI_FMT_NV12                103UL
 #define VC7_DXGI_FMT_P010                104UL
+#define VC7_DXGI_FMT_YUY2                107UL
+
+/* BD-04: Cross-process GPU-timeline SAND128 runtime tag on Segment-1 MPO YUV swapchains */
+#define VC7_SAND128_TAG_COOKIE_HI        0x53313238UL /* 'S128' */
+#define VC7_SAND128_RUNTIME_MAGIC        0x38323153UL /* 'S128' LE */
+
+/* BD-05: 3-tier workload-aware V3D & CORE clock governor levels */
+#define VC7_GPU_CLK_LEVEL_MIN            0L
+#define VC7_GPU_CLK_LEVEL_MID            1L
+#define VC7_GPU_CLK_LEVEL_MAX            2L
 
 /* Pre-allocated contiguous 4Kp60 scanout buffer per source (M1 KMDOD) */
 #define VC7_SOURCE_FB_MAX_BYTES     (VC7_MAX_WIDTH * VC7_MAX_HEIGHT * 4UL)
@@ -622,16 +633,18 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     HsmClockHz;
     ULONG                     V3dClockHz;
     ULONG                     V3dMinClockHz;
+    ULONG                     V3dMidClockHz;
     ULONG                     V3dMaxClockHz;
     ULONG                     V3dBoostClockHz;
     ULONG                     CoreClockHz;
     ULONG                     CoreMinClockHz;
+    ULONG                     CoreMidClockHz;
     ULONG                     CoreMaxClockHz;
     ULONG                     CoreFloorClockHz;
     ULONG                     CoreBoostClockHz;
     ULONG                     DcacheLineBytes;
 
-    /* Dynamic V3D & VPU (CORE) clock scaling governor (4.1 DVFS) */
+    /* Dynamic V3D & VPU (CORE) clock scaling governor (4.1 / BD-05 3-tier DVFS) */
     BOOLEAN                   DynClkEnabled;
     BOOLEAN                   StablePowerState;
     ULONG                     GpuClkIdleTicksMax;
@@ -642,6 +655,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             GpuClkIdleStreak;
     volatile LONG             GpuClkTimerArmed;
     ULONGLONG                 GpuClkLastSeenJobs;
+    volatile LONGLONG         GpuClkLast3dSubmit100ns;
     volatile LONGLONG         GpuClkBoostUpCount;
     volatile LONGLONG         GpuClkBoostDnCount;
     PEX_TIMER                 ClkIdleTimer;
@@ -1188,17 +1202,31 @@ VOID Vc7GpuClkResume(_Inout_ PVC7_DEVICE_EXTENSION Ext);
 _IRQL_requires_max_(DISPATCH_LEVEL)
 VOID Vc7GpuClkRequestBoost(_Inout_ PVC7_DEVICE_EXTENSION Ext);
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID Vc7GpuClkRequestLevel(_Inout_ PVC7_DEVICE_EXTENSION Ext, _In_ LONG DesiredLevel);
+
+FORCEINLINE VOID
+Vc7GpuClkNotify3dActivity(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ LONG DesiredLevel
+)
+{
+    if (ReadNoFence(&Ext->GpuClkDesiredBoost) >= DesiredLevel &&
+        ReadNoFence(&Ext->GpuClkBoosted) >= DesiredLevel) {
+        (VOID)InterlockedExchange(&Ext->GpuClkIdleStreak, 0L);
+        return;
+    }
+    if (ReadNoFence(&Ext->GpuClkReady) != 0L) {
+        Vc7GpuClkRequestLevel(Ext, DesiredLevel);
+    }
+}
+
 FORCEINLINE VOID
 Vc7GpuClkNotifyActivity(
     _Inout_ PVC7_DEVICE_EXTENSION Ext
 )
 {
-    if (ReadNoFence(&Ext->GpuClkDesiredBoost) != 0L) {
-        return;
-    }
-    if (ReadNoFence(&Ext->GpuClkReady) != 0L) {
-        Vc7GpuClkRequestBoost(Ext);
-    }
+    Vc7GpuClkNotify3dActivity(Ext, VC7_GPU_CLK_LEVEL_MID);
 }
 
 _IRQL_requires_max_(APC_LEVEL)

@@ -53,6 +53,9 @@ static HRESULT PresentCommon(
 
     if (SrcRes) {
         Vc7UmdMaterializePendingClear(Dev, SrcRes);
+        if (SrcRes->DxgiFormat == DXGI_FORMAT_YUY2 && SrcRes->Plane1OffsetBytes > 0u && SrcRes->Yuy2ScanoutDirty) {
+            (void)Vc7UmdSyncYuy2MpoScanout(Dev, SrcRes);
+        }
         if (SrcRes->LastHevcFence != 0 && SrcRes->LastHevcWriteFence > 0ull) {
             (void)Vc7UmdWaitHevcFenceOnNode0(Dev, SrcRes, SrcSub);
         }
@@ -320,6 +323,11 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
         dst->SandCol128StrideRows    = src->SandCol128StrideRows;
         dst->SandUvCol128StrideRows  = src->SandUvCol128StrideRows;
         dst->SandSliceBindBytes      = src->SandSliceBindBytes;
+        dst->SandSwapMetaPage4K      = src->SandSwapMetaPage4K;
+        dst->RuntimeSandUvOffBytes   = src->RuntimeSandUvOffBytes;
+        dst->RuntimeSandWriteSeq     = src->RuntimeSandWriteSeq;
+        dst->RuntimeSand128Active    = src->RuntimeSand128Active;
+        dst->Yuy2ScanoutDirty        = src->Yuy2ScanoutDirty;
         dst->IsHevcDpb               = src->IsHevcDpb;
         dst->HevcAllocSlot           = src->HevcAllocSlot;
         dst->LastHevcContext         = src->LastHevcContext;
@@ -557,6 +565,9 @@ static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY
         VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->pPresentPlanes[i].hResource);
         if (res) {
             Vc7UmdMaterializePendingClear(dev, res);
+            if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u && res->Yuy2ScanoutDirty) {
+                (void)Vc7UmdSyncYuy2MpoScanout(dev, res);
+            }
             if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
                 (void)Vc7UmdWaitHevcFenceCpu(dev, res, p->pPresentPlanes[i].SubResourceIndex);
             }
@@ -616,6 +627,9 @@ static HRESULT PresentMpo1Common(
             UINT32 subIdx = pPresentPlanes[i].SubResourceIndex;
             BOOL attachHevcCtx = FALSE;
             Vc7UmdMaterializePendingClear(Dev, res);
+            if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u && res->Yuy2ScanoutDirty) {
+                (void)Vc7UmdSyncYuy2MpoScanout(Dev, res);
+            }
             if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
                 UINT64 targetVal = (subIdx < VC7_UMD_MAX_HEVC_DPB_SLICES)
                     ? res->SliceHevcFence[subIdx]

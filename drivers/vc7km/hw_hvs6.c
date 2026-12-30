@@ -246,6 +246,7 @@ Vc7HvsIsRgbDxgiFormat(
     case VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB:
     case VC7_DXGI_FMT_R8G8B8A8_UNORM:
     case VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB:
+    case VC7_DXGI_FMT_R10G10B10A2_UNORM:
         return TRUE;
     default:
         return FALSE;
@@ -852,6 +853,10 @@ Vc7HvsBuildMpoPlaneWords(
             pixFmt   = HVS_PIXEL_FORMAT_YCBCR_P010;
             addrMode = SCALER6_CTL0_ADDR_LINEAR;
         }
+    } else if (Plane->DxgiFormat == VC7_DXGI_FMT_R10G10B10A2_UNORM) {
+        pixFmt    = HVS_PIXEL_FORMAT_RGBA1010102;
+        orderRgba = HVS_PIXEL_ORDER_ABGR; /* [9:0]=R, [19:10]=G, [29:20]=B, [31:30]=A */
+        addrMode  = SCALER6_CTL0_ADDR_LINEAR;
     } else {
         pixFmt    = HVS_PIXEL_FORMAT_RGBA8888;
         orderRgba = (Plane->DxgiFormat == VC7_DXGI_FMT_R8G8B8A8_UNORM ||
@@ -1962,7 +1967,7 @@ Vc7Hvs6EscapeMpoTest(
     }
 
     if (MpoPkt->SubOp == Vc7MpoEscTestLiveScanout) {
-        ULONG fmtCase   = MpoPkt->Base.Param1;       /* 0=NV12_Lin, 1=NV12_S128, 2=P030_S128, 3=P010_Lin */
+        ULONG fmtCase   = MpoPkt->Base.Param1;       /* 0=NV12_Lin, 1=NV12_S128, 2=P030_S128, 3=P010_Lin, 4=RGB10A2_Lin, 5=YUY2_Mpo */
         ULONG scaleMode = MpoPkt->Base.Param2 & 0xFFUL; /* 0=1:1, 1=0.5x, 2=2.0x */
         ULONG cscSlot   = (MpoPkt->Base.Param2 >> 8) & 0xFUL;
         ULONG targetW   = Ext->Targets[tid].ActiveTiming.HActive;
@@ -2001,7 +2006,7 @@ Vc7Hvs6EscapeMpoTest(
             dstW = srcW * 2UL;
             dstH = srcH * 2UL;
         } else {
-            /* 1:1 unity (Chroma PPF only) */
+            /* 1:1 unity */
             srcW = (fmtCase == 2UL) ? 576UL : 640UL;
             srcH = 360UL;
             dstW = srcW;
@@ -2010,8 +2015,8 @@ Vc7Hvs6EscapeMpoTest(
         if (dstW > targetW) { dstW = targetW & ~1UL; }
         if (dstH > targetH) { dstH = targetH & ~1UL; }
 
-        if (fmtCase == 0UL) {
-            /* NV12 Linear */
+        if (fmtCase == 0UL || fmtCase == 5UL) {
+            /* NV12 Linear or YUY2 co-located NV12 MPO scanout */
             yPitch   = (srcW + 63UL) & ~63UL;
             uvPitch  = yPitch;
             uvOff    = yPitch * srcH;
@@ -2030,6 +2035,12 @@ Vc7Hvs6EscapeMpoTest(
             uvPitch  = srcH / 2UL;
             uvOff    = cols * yPitch * 128UL;
             yuvBytes = ((SIZE_T)uvOff + ((SIZE_T)cols * (SIZE_T)uvPitch * 128ULL) + 4095ULL) & ~4095ULL;
+        } else if (fmtCase == 4UL) {
+            /* R10G10B10A2_UNORM Linear */
+            yPitch   = ((srcW * 4UL) + 63UL) & ~63UL;
+            uvPitch  = 0UL;
+            uvOff    = 0UL;
+            yuvBytes = ((SIZE_T)yPitch * (SIZE_T)srcH + 4095ULL) & ~4095ULL;
         } else {
             /* P010 Linear */
             yPitch   = ((srcW * 2UL) + 63UL) & ~63UL;
@@ -2047,10 +2058,21 @@ Vc7Hvs6EscapeMpoTest(
             return STATUS_INSUFFICIENT_RESOURCES;
         }
 
-        /* Fill deterministic neutral-blue/green YUV pattern + premultiplied alpha RGB border cutout */
-        RtlFillMemory(yuvVirt, yuvBytes, 0x80);
-        if (fmtCase == 2UL && uvOff <= yuvBytes) {
-            RtlFillMemory(yuvVirt, uvOff, 0x20);
+        /* Fill deterministic test pattern + premultiplied alpha RGB border cutout */
+        if (fmtCase == 4UL) {
+            PULONG p10 = (PULONG)yuvVirt;
+            ULONG strideDW = yPitch / 4UL;
+            for (ULONG y = 0UL; y < srcH; y++) {
+                for (ULONG x = 0UL; x < srcW; x++) {
+                    /* [9:0]=R, [19:10]=G, [29:20]=B, [31:30]=A */
+                    p10[(SIZE_T)y * strideDW + x] = (3UL << 30) | (768UL << 20) | (512UL << 10) | 256UL;
+                }
+            }
+        } else {
+            RtlFillMemory(yuvVirt, yuvBytes, 0x80);
+            if (fmtCase == 2UL && uvOff <= yuvBytes) {
+                RtlFillMemory(yuvVirt, uvOff, 0x20);
+            }
         }
         {
             PULONG px = (PULONG)rgbVirt;
@@ -2081,23 +2103,25 @@ Vc7Hvs6EscapeMpoTest(
         planes[0].DstRect.bottom = planes[0].DstRect.top + (LONG)dstH;
         planes[0].AlphaBlend     = TRUE;
 
-        /* Layer 1 (underlay): YUV video plane */
+        /* Layer 1 (underlay): YUV or RGB10A2 video/HDR plane */
         planes[1].Enabled        = TRUE;
         planes[1].LayerIndex     = 1UL;
         planes[1].PhysAddrY      = (ULONGLONG)yuvPhys.QuadPart;
-        planes[1].PhysAddrUV     = (ULONGLONG)yuvPhys.QuadPart + (ULONGLONG)uvOff;
+        planes[1].PhysAddrUV     = (fmtCase == 4UL) ? 0ULL : ((ULONGLONG)yuvPhys.QuadPart + (ULONGLONG)uvOff);
         planes[1].PitchY         = yPitch;
         planes[1].PitchUV        = uvPitch;
         planes[1].SurfWidth      = srcW;
         planes[1].SurfHeight     = srcH;
-        planes[1].DxgiFormat     = (fmtCase >= 2UL) ? VC7_DXGI_FMT_P010 : VC7_DXGI_FMT_NV12;
+        planes[1].DxgiFormat     = (fmtCase == 4UL)
+                                       ? VC7_DXGI_FMT_R10G10B10A2_UNORM
+                                       : ((fmtCase == 2UL || fmtCase == 3UL) ? VC7_DXGI_FMT_P010 : VC7_DXGI_FMT_NV12);
         planes[1].TilingMode     = (fmtCase == 1UL || fmtCase == 2UL) ? VC7_TILING_SAND128 : VC7_TILING_RASTER;
         planes[1].IsP030         = (fmtCase == 2UL) ? TRUE : FALSE;
         planes[1].SrcRect.right  = (LONG)srcW;
         planes[1].SrcRect.bottom = (LONG)srcH;
         planes[1].DstRect        = planes[0].DstRect;
         planes[1].AlphaBlend     = FALSE;
-        planes[1].CscSlot        = cscSlot;
+        planes[1].CscSlot        = (fmtCase == 4UL) ? 0UL : cscSlot;
 
         supported = Vc7Hvs6CheckMpoBudget(Ext, tid, planes, 2UL, &failIdx);
         MpoPkt->TestSupported    = supported ? 1UL : 0UL;

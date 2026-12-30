@@ -315,13 +315,18 @@ typedef struct _VC7_UMD_RESOURCE {
     UINT8                 *ShadowLinearMirror;
     SIZE_T                 ShadowLinearMirrorBytes;
 
-    /* M3 Multi-Plane YUV (NV12 / P010) & SAND128 geometry */
+    /* M3 Multi-Plane YUV (NV12 / P010 / YUY2) & SAND128 geometry */
     UINT32                 Plane1OffsetBytes;
     UINT32                 Plane1PitchBytes;
     UINT32                 TilingMode;
     UINT32                 SandCol128StrideRows;
     UINT32                 SandUvCol128StrideRows;
     UINT32                 SandSliceBindBytes;
+    UINT32                 SandSwapMetaPage4K;      /* BD-04: 4KB page index of Segment-1 'S128' runtime tag */
+    UINT32                 RuntimeSandUvOffBytes;   /* BD-04: Active SAND128 chroma offset in swapchain BO */
+    UINT32                 RuntimeSandWriteSeq;
+    BOOL                   RuntimeSand128Active;    /* BD-04: Swapchain BO currently holds deferred SAND128 */
+    BOOL                   Yuy2ScanoutDirty;        /* BD-06: YUY2 MPO co-located NV12 scanout needs unpack */
     BOOL                   IsHevcDpb;
     UINT32                 HevcAllocSlot;
 
@@ -704,10 +709,13 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_BLAKE3_HASH                       BuiltinVpSand8PsKey;
     VC7_BLAKE3_HASH                       BuiltinVpSand30PsKey;
     VC7_BLAKE3_HASH                       BuiltinVpRgbPsKey;
+    VC7_BLAKE3_HASH                       BuiltinVpYuy2PsKey;
     VC7_BLAKE3_HASH                       BuiltinDetileSand8YPsKey;
     VC7_BLAKE3_HASH                       BuiltinDetileSand8UvPsKey;
     VC7_BLAKE3_HASH                       BuiltinDetileSand30YPsKey;
     VC7_BLAKE3_HASH                       BuiltinDetileSand30UvPsKey;
+    VC7_BLAKE3_HASH                       BuiltinUnpackYuy2YPsKey;
+    VC7_BLAKE3_HASH                       BuiltinUnpackYuy2UvPsKey;
 
     /* HEVC-WP5: Lazy Node 0 GPU VA window for Vc7CmdHevcDetileBind & DPB resource list */
     VC7_UMD_BO                            HevcDetileWinBo;
@@ -1417,6 +1425,28 @@ HRESULT Vc7UmdDetileSandToShadowUif(
     VC7_UMD_DEVICE *Dev,
     VC7_UMD_RESOURCE *Res,
     UINT32 SliceIndex);
+
+HRESULT Vc7UmdCopySandToMpoSwapchain(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *DstRes,
+    VC7_UMD_RESOURCE *SrcRes,
+    UINT32 SrcSlice);
+
+HRESULT Vc7UmdMaterializeDeferredSandLinear(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res);
+
+VOID Vc7UmdClearSandRuntimeTag(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res);
+
+BOOL Vc7UmdSyncSharedSandRuntimeTag(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res);
+
+HRESULT Vc7UmdSyncYuy2MpoScanout(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res);
 
 /* =========================================================================
  * HEVC-WP5: D3D11VA Stateless HEVC Main & Main10 Decoder (vc7umd_hevc_dec.cpp)

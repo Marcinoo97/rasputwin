@@ -496,9 +496,10 @@ static void CreateResourceCommon(
     BOOL isBuffer = (Dimension == D3D10DDIRESOURCE_BUFFER ||
                      Dimension == D3D11DDIRESOURCE_BUFFEREX);
     BOOL isPlanarYuv = (!isBuffer && Vc7UmdIsPlanarYuvFormat(Format));
+    BOOL isYuy2      = (!isBuffer && Format == DXGI_FORMAT_YUY2);
     BOOL isOptFlipPrimary = (pPrimaryDesc != NULL &&
                              (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u);
-    BOOL isDispFlip = ((isPlanarYuv &&
+    BOOL isDispFlip = (((isPlanarYuv || isYuy2 || Format == DXGI_FORMAT_R10G10B10A2_UNORM) &&
                         (MiscFlags & 0x20000u /* D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE */) != 0u) ||
                        isOptFlipPrimary);
     res->IsShared = (((MiscFlags & kSharedDdiMiscMask) != 0u) || isDispFlip) ? TRUE : FALSE;
@@ -557,11 +558,18 @@ static void CreateResourceCommon(
                                    res->MipLevels == 1u &&
                                    res->ArraySize == 1u &&
                                    isExactModePrimary);
-    /* Keep windowed/XAML/AppContainer RGB flip swapchains (StartMenuExperienceHost, Explorer,
+    /* Keep windowed/XAML/AppContainer RGB8 flip swapchains (StartMenuExperienceHost, Explorer,
      * Chrome UI) in Segment 2 native UIF tiling (CpuVisible=1, zero ShadowUifBo TFU blits in DWM),
-     * while promoting <=4K planar YUV (NV12/P010) video swapchains to Segment 1 Linear MPO3. */
+     * while promoting <=4K planar YUV (NV12/P010), YUY2, and displayable RGB10A2 swapchains to Segment 1 MPO3. */
+    BOOL wantRgb10Mpo   = (!isBuffer &&
+                           Format == DXGI_FORMAT_R10G10B10A2_UNORM &&
+                           (isOptFlipPrimary || (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
+    BOOL wantYuy2Mpo    = (isYuy2 &&
+                           (res->Width & 1u) == 0u &&
+                           (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
+                            (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
     BOOL wantMpoOverlay = (!isBuffer &&
-                           (isPlanarYuv && !isSrvOnlyPrivateYuv) &&
+                           ((isPlanarYuv && !isSrvOnlyPrivateYuv) || wantRgb10Mpo || wantYuy2Mpo) &&
                            Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
                            !res->IsCube &&
                            !wantHevcDpb &&
@@ -754,6 +762,41 @@ static void CreateResourceCommon(
         res->ShadowUifSingleSlice   = TRUE;
         res->ShadowUifCachedSlice   = 0xFFFFFFFFu;
         allocBytes                  = 4096ull;
+    } else if (isYuy2) {
+        /* BD-06: Packed 4:2:2 YUY2 resource (Linear 2 B/px; Segment-1 MPO candidates reserve
+         * a co-located NV12 scanout region at Plane1OffsetBytes for HVS6 MPO3 scanout). */
+        res->IsLinear   = TRUE;
+        res->TilingMode = VC7_TILING_RASTER;
+        if ((res->Width & 1u) != 0u) {
+            Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+            return;
+        }
+        if (Usage == D3D10_DDI_USAGE_STAGING) {
+            allocFlags |= VC7_ALLOC_FLAG_STAGING;
+            if (MapFlags & D3D10_DDI_CPU_ACCESS_READ) {
+                tier = Vc7TierCachedReadback;
+                allocFlags |= VC7_ALLOC_FLAG_CPU_READBACK;
+            }
+        } else if (wantMpoOverlay || res->IsPrimary) {
+            if (!res->IsPrimary) {
+                allocFlags |= VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+            }
+        }
+        res->RowPitch   = AlignUp32(res->Width * 2u, 64u);
+        res->DepthPitch = AlignUp32(res->RowPitch * res->Height, 64u);
+        res->SizeBytes  = (UINT64)res->DepthPitch * (UINT64)res->ArraySize;
+        allocBytes      = AlignUp64(res->SizeBytes, 4096ull);
+        if ((allocFlags & (VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO)) != 0u &&
+            res->ArraySize == 1u) {
+            UINT32 nv12Pitch = AlignUp32(res->Width, 64u);
+            UINT32 evenH     = AlignUp32(res->Height, 2u);
+            UINT32 nv12Off   = (UINT32)allocBytes;
+            UINT64 nv12Bytes = (UINT64)nv12Pitch * (UINT64)(evenH + (evenH / 2u));
+            res->Plane1OffsetBytes = nv12Off;
+            res->Plane1PitchBytes  = nv12Pitch;
+            res->Yuy2ScanoutDirty  = TRUE;
+            allocBytes             = AlignUp64((UINT64)nv12Off + nv12Bytes, 4096ull);
+        }
     } else if (isPlanarYuv) {
         /* Multi-plane YUV (NV12 / P010): Linear contiguous Y (H rows) + UV (H/2 rows).
          * Non-staging ArraySize <= 2 video surfaces prefer Segment 1 (HVS6 MPO3 ready)
@@ -780,6 +823,20 @@ static void CreateResourceCommon(
         res->DepthPitch        = layerStride;
         res->SizeBytes         = totalYuv;
         allocBytes             = AlignUp64(totalYuv, 4096ull);
+        /* BD-04: Pad single-slice Segment-1 MPO YUV swapchain buffers to fit SAND128/P030
+         * columns (ColH = AlignUp(H, 64)) plus 1 trailing 4-KB 'S128' runtime tag page. */
+        if ((allocFlags & (VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO)) != 0u &&
+            res->ArraySize == 1u && Usage == D3D10_DDI_USAGE_DEFAULT) {
+            UINT32 sColH  = AlignUp32(res->Height, 64u);
+            UINT32 sCols  = (Format == DXGI_FORMAT_P010)
+                ? ((res->Width + 95u) / 96u)
+                : ((res->Width + 127u) / 128u);
+            UINT32 sUvOff = AlignUp32(sCols * 128u * sColH, 4096u);
+            UINT64 sTotal = AlignUp64((UINT64)sUvOff + (UINT64)sCols * 128ull * (UINT64)(sColH / 2u), 4096ull);
+            UINT64 payload = (allocBytes > sTotal) ? allocBytes : sTotal;
+            res->SandSwapMetaPage4K = (UINT32)(payload >> 12);
+            allocBytes              = payload + 4096ull;
+        }
     } else if (res->IsPrimary || wantMpoOverlay) {
         /* Rule 1: Display Primary or Displayable MPO3 RGB SwapChain -> Segment 1 Linear WC */
         res->IsLinear   = TRUE;
@@ -882,7 +939,11 @@ static void CreateResourceCommon(
         priv->Plane1OffsetBytes     = res->Plane1OffsetBytes;
         priv->Plane1PitchBytes      = res->Plane1PitchBytes;
         priv->ColorSpace            = 0u;
-        priv->ModifierCookie        = res->IsHevcDpb ? (ULONGLONG)res->HevcAllocSlot : 0ull;
+        priv->ModifierCookie        = res->IsHevcDpb
+            ? (ULONGLONG)res->HevcAllocSlot
+            : ((res->SandSwapMetaPage4K != 0u)
+                   ? (((ULONGLONG)0x53313238UL << 32) | (ULONGLONG)res->SandSwapMetaPage4K)
+                   : 0ull);
     } else {
         res->TilingMode             = res->Layout.Slices[0].Tiling;
         priv->TilingMode            = res->Layout.Slices[0].Tiling;
@@ -922,12 +983,32 @@ static void CreateResourceCommon(
         priv->Flags               = (priv->Flags & ~VC7_ALLOC_FLAG_PRIMARY) |
                                     VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
         UINT64 totalLinRetry = 0ull;
-        ComputeLinearSubresourceInfo(res, 0u, 0u, NULL, &res->RowPitch, &res->DepthPitch, &totalLinRetry);
-        res->SizeBytes          = totalLinRetry;
-        allocBytes              = AlignUp64(totalLinRetry, 4096ull);
+        if (isPlanarYuv) {
+            totalLinRetry = res->SizeBytes;
+        } else {
+            ComputeLinearSubresourceInfo(res, 0u, 0u, NULL, &res->RowPitch, &res->DepthPitch, &totalLinRetry);
+            res->SizeBytes = totalLinRetry;
+        }
+        allocBytes = AlignUp64(totalLinRetry, 4096ull);
+        if (isYuy2 && res->Plane1OffsetBytes > 0u) {
+            UINT32 evenH = AlignUp32(res->Height, 2u);
+            res->Plane1OffsetBytes = (UINT32)allocBytes;
+            allocBytes = AlignUp64(allocBytes + (UINT64)res->Plane1PitchBytes * (UINT64)(evenH + (evenH / 2u)), 4096ull);
+        } else if (isPlanarYuv && res->SandSwapMetaPage4K != 0u) {
+            UINT32 sColH  = AlignUp32(res->Height, 64u);
+            UINT32 sCols  = (Format == DXGI_FORMAT_P010) ? ((res->Width + 95u) / 96u) : ((res->Width + 127u) / 128u);
+            UINT32 sUvOff = AlignUp32(sCols * 128u * sColH, 4096u);
+            UINT64 sTotal = AlignUp64((UINT64)sUvOff + (UINT64)sCols * 128ull * (UINT64)(sColH / 2u), 4096ull);
+            UINT64 payload = (allocBytes > sTotal) ? allocBytes : sTotal;
+            res->SandSwapMetaPage4K = (UINT32)(payload >> 12);
+            priv->ModifierCookie    = ((ULONGLONG)0x53313238UL << 32) | (ULONGLONG)res->SandSwapMetaPage4K;
+            allocBytes              = payload + 4096ull;
+        }
         if (allocBytes == 0ull) allocBytes = 4096ull;
         priv->SizeBytes         = allocBytes;
         priv->PitchBytes        = res->RowPitch;
+        priv->Plane1OffsetBytes = res->Plane1OffsetBytes;
+        priv->Plane1PitchBytes  = res->Plane1PitchBytes;
         priv->LayerStrideBytes  = res->DepthPitch;
 
         memset(&allocInfo, 0, sizeof(allocInfo));
@@ -966,9 +1047,23 @@ static void CreateResourceCommon(
             pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
         }
         priv->Flags &= ~(VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT);
+        res->SandSwapMetaPage4K = 0u;
+        if (!res->IsHevcDpb) { priv->ModifierCookie = 0ull; }
+        if (isYuy2) {
+            res->Plane1OffsetBytes  = 0u;
+            res->Plane1PitchBytes   = 0u;
+            res->Yuy2ScanoutDirty   = FALSE;
+            priv->Plane1OffsetBytes = 0u;
+            priv->Plane1PitchBytes  = 0u;
+            allocBytes              = AlignUp64(res->SizeBytes, 4096ull);
+            priv->SizeBytes         = allocBytes;
+        } else if (isPlanarYuv) {
+            allocBytes      = AlignUp64(res->SizeBytes, 4096ull);
+            priv->SizeBytes = allocBytes;
+        }
 
         BOOL layoutOk = TRUE;
-        if (!isPlanarYuv) {
+        if (!isPlanarYuv && !isYuy2) {
             BOOL is3D = (Dimension == D3D10DDIRESOURCE_TEXTURE3D) ? TRUE : FALSE;
             res->IsLinear = FALSE;
             if (!Vc7V3dComputeImageLayout3DMsaa(
@@ -1032,8 +1127,22 @@ static void CreateResourceCommon(
             pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
         }
         priv->Flags &= ~(VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT);
+        res->SandSwapMetaPage4K = 0u;
+        if (!res->IsHevcDpb) { priv->ModifierCookie = 0ull; }
+        if (isYuy2) {
+            res->Plane1OffsetBytes  = 0u;
+            res->Plane1PitchBytes   = 0u;
+            res->Yuy2ScanoutDirty   = FALSE;
+            priv->Plane1OffsetBytes = 0u;
+            priv->Plane1PitchBytes  = 0u;
+            allocBytes              = AlignUp64(res->SizeBytes, 4096ull);
+            priv->SizeBytes         = allocBytes;
+        } else if (isPlanarYuv) {
+            allocBytes      = AlignUp64(res->SizeBytes, 4096ull);
+            priv->SizeBytes = allocBytes;
+        }
         BOOL layoutOk2 = TRUE;
-        if (!isPlanarYuv) {
+        if (!isPlanarYuv && !isYuy2) {
             BOOL is3D = (Dimension == D3D10DDIRESOURCE_TEXTURE3D) ? TRUE : FALSE;
             res->IsLinear = FALSE;
             if (!Vc7V3dComputeImageLayout3DMsaa(
@@ -1792,6 +1901,8 @@ extern "C" VC7_PIXEL_FORMAT Vc7UmdDxgiToPixelFormat(
         return VC7_FMT_R8_UNORM;
     case DXGI_FORMAT_P010:
         return VC7_FMT_R16_UNORM;
+    case DXGI_FORMAT_YUY2:
+        return VC7_FMT_R8G8B8A8_UNORM;
     default:
         return VC7_FMT_UNKNOWN;
     }
@@ -1860,6 +1971,7 @@ extern "C" UINT32 Vc7UmdDxgiFormatBpp(DXGI_FORMAT Fmt)
     case DXGI_FORMAT_B5G5R5A1_UNORM:
     case DXGI_FORMAT_B4G4R4A4_UNORM:
     case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_YUY2:
         return 2u;
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
@@ -2015,6 +2127,7 @@ extern "C" ULONG Vc7UmdDxgiToD3dddiFormat(DXGI_FORMAT Fmt)
     case DXGI_FORMAT_B4G4R4A4_UNORM:          return (ULONG)D3DDDIFMT_A4R4G4B4;
     case DXGI_FORMAT_NV12:                    return 0x3231564EUL; /* MAKEFOURCC('N','V','1','2') */
     case DXGI_FORMAT_P010:                    return 0x30313050UL; /* MAKEFOURCC('P','0','1','0') */
+    case DXGI_FORMAT_YUY2:                    return 0x32595559UL; /* MAKEFOURCC('Y','U','Y','2') */
     default:                                  return (ULONG)D3DDDIFMT_A8R8G8B8;
     }
 }
@@ -2023,6 +2136,7 @@ extern "C" DXGI_FORMAT Vc7UmdD3dddiToDxgiFormat(ULONG D3dddiFmt)
 {
     if (D3dddiFmt == 0x3231564EUL) { return DXGI_FORMAT_NV12; }
     if (D3dddiFmt == 0x30313050UL) { return DXGI_FORMAT_P010; }
+    if (D3dddiFmt == 0x32595559UL) { return DXGI_FORMAT_YUY2; }
     switch ((D3DDDIFORMAT)D3dddiFmt) {
     case D3DDDIFMT_A8R8G8B8:       return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8:       return DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -2089,10 +2203,29 @@ extern "C" VOID APIENTRY Vc7CheckFormatSupport(
         break;
 
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
         caps = kFullRtBlend | kVpIo |
                D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
                D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
+        break;
+
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        caps = kFullRtBlend | kVpIo |
+               D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
+               D3D11_1DDI_FORMAT_SUPPORT_BUFFER |
+               D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        if ((featFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+        }
+        break;
+
+    /* Packed 4:2:2 8-bit YUV (YUY2): Sampleable + VideoProcessor Input + HVS6 MPO3 */
+    case DXGI_FORMAT_YUY2:
+        caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+               D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT;
+        if ((featFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY |
+                    D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        }
         break;
 
     /* sRGB / X8 formats (never typed BUFFER or VERTEX_BUFFER) */
@@ -2607,12 +2740,20 @@ extern "C" VOID APIENTRY Vc7OpenResource(
                     res->ShadowUifSingleSlice = TRUE;
                     res->ShadowUifCachedSlice = 0xFFFFFFFFu;
                 }
+            } else if (isV2 && (UINT32)(priv.ModifierCookie >> 32) == 0x53313238u) {
+                res->SandSwapMetaPage4K = (UINT32)(priv.ModifierCookie & 0xFFFFFFFFull);
             }
         } else {
+            if (res->DxgiFormat == DXGI_FORMAT_YUY2 && isV2) {
+                res->Plane1OffsetBytes = priv.Plane1OffsetBytes;
+                res->Plane1PitchBytes  = priv.Plane1PitchBytes;
+            }
             res->DepthPitch = (isV2 && priv.LayerStrideBytes > 0u)
                 ? priv.LayerStrideBytes
                 : (priv.PitchBytes * res->Height);
-            res->SizeBytes  = priv.SizeBytes;
+            res->SizeBytes  = (res->DxgiFormat == DXGI_FORMAT_YUY2)
+                ? ((UINT64)res->DepthPitch * (UINT64)res->ArraySize)
+                : priv.SizeBytes;
         }
     }
 
@@ -3156,6 +3297,13 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
 
     /* Ensure any deferred clears or active TBDR pass touching this resource are emitted first */
     Vc7UmdMaterializePendingClear(dev, res);
+    if (res->RuntimeSand128Active) {
+        if (MapType == D3D10_DDI_MAP_WRITE_DISCARD) {
+            Vc7UmdClearSandRuntimeTag(dev, res);
+        } else {
+            (void)Vc7UmdMaterializeDeferredSandLinear(dev, res);
+        }
+    }
     Vc7UmdEndPassIfReferencing(dev, res);
 
     /* Wait for in-flight GPU writes (or reads on non-NOOVERWRITE writes) */
@@ -3285,6 +3433,9 @@ extern "C" VOID APIENTRY Vc7ResourceUnmap(
 
     if (res->MapWasWrite) {
         ResourceWcBarrier();
+        if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u) {
+            res->Yuy2ScanoutDirty = TRUE;
+        }
         /* Off-DPC PASSIVE_LEVEL cache clean for Tier-3 staging upload buffers (e.g. Chrome VP9/AV1/H.264):
          * Cleaning CPU cache lines here on the worker thread clears CpuCacheDirty before GPU DMA
          * submission so Node0Dpc on VSync/ISR CPU 1 never stalls running per-page DC CIVAC loops. */

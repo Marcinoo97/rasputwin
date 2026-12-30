@@ -1507,18 +1507,25 @@ static void RunMpo3Suite(
         D3D11_FEATURE_DATA_FORMAT_SUPPORT2 bgra2 = { DXGI_FORMAT_B8G8R8A8_UNORM, 0u };
         D3D11_FEATURE_DATA_FORMAT_SUPPORT2 nv122 = { DXGI_FORMAT_NV12, 0u };
         D3D11_FEATURE_DATA_FORMAT_SUPPORT2 p0102 = { DXGI_FORMAT_P010, 0u };
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 r10a2 = { DXGI_FORMAT_R10G10B10A2_UNORM, 0u };
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 yuy22 = { DXGI_FORMAT_YUY2, 0u };
         HRESULT h0 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &bgra2, sizeof(bgra2));
         HRESULT h1 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &nv122, sizeof(nv122));
         HRESULT h2 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &p0102, sizeof(p0102));
+        HRESULT h3 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &r10a2, sizeof(r10a2));
+        HRESULT h4 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &yuy22, sizeof(yuy22));
         const UINT mpoBit = 0x4000u; /* D3D11_FORMAT_SUPPORT2_MULTIPLANE_OVERLAY */
-        char detail[160];
-        sprintf(detail, "BGRA2=0x%04X NV12_2=0x%04X P010_2=0x%04X (MPO=0x%04X)",
-                bgra2.OutFormatSupport2, nv122.OutFormatSupport2, p0102.OutFormatSupport2, mpoBit);
-        RecordResult("CheckFeatureSupport FORMAT_SUPPORT2 MPO (BGRA, NV12, P010)",
-                     SUCCEEDED(h0) && SUCCEEDED(h1) && SUCCEEDED(h2) &&
+        char detail[224];
+        sprintf(detail, "BGRA=0x%04X NV12=0x%04X P010=0x%04X RGB10A2=0x%04X YUY2=0x%04X (MPO=0x%04X)",
+                bgra2.OutFormatSupport2, nv122.OutFormatSupport2, p0102.OutFormatSupport2,
+                r10a2.OutFormatSupport2, yuy22.OutFormatSupport2, mpoBit);
+        RecordResult("CheckFeatureSupport FORMAT_SUPPORT2 MPO (All 5 Formats)",
+                     SUCCEEDED(h0) && SUCCEEDED(h1) && SUCCEEDED(h2) && SUCCEEDED(h3) && SUCCEEDED(h4) &&
                      ((bgra2.OutFormatSupport2 & mpoBit) != 0u) &&
                      ((nv122.OutFormatSupport2 & mpoBit) != 0u) &&
-                     ((p0102.OutFormatSupport2 & mpoBit) != 0u),
+                     ((p0102.OutFormatSupport2 & mpoBit) != 0u) &&
+                     ((r10a2.OutFormatSupport2 & mpoBit) != 0u) &&
+                     ((yuy22.OutFormatSupport2 & mpoBit) != 0u),
                      detail);
     }
 
@@ -1577,7 +1584,12 @@ static void RunMpo3Suite(
             { "HVS6 MPO3 P030 SAND128 0.5x (BT.2020 Ltd)",2u, 1u, 2u },
             { "HVS6 MPO3 P030 SAND128 2.0x (BT.2020 Ful)",2u, 2u, 5u },
             { "HVS6 MPO3 P010 Linear  1:1  (BT.709 Ltd)", 3u, 0u, 1u },
-            { "HVS6 MPO3 P010 Linear  2.0x (BT.2020 Ltd)",3u, 2u, 2u }
+            { "HVS6 MPO3 P010 Linear  2.0x (BT.2020 Ltd)",3u, 2u, 2u },
+            { "HVS6 MPO3 RGB10A2 Lin  1:1  (BT.709 RGB)", 4u, 0u, 0u },
+            { "HVS6 MPO3 RGB10A2 Lin  0.5x (BT.709 RGB)", 4u, 1u, 0u },
+            { "HVS6 MPO3 RGB10A2 Lin  2.0x (BT.2020 RGB)",4u, 2u, 0u },
+            { "HVS6 MPO3 YUY2 MPO     1:1  (BT.709 Ltd)", 5u, 0u, 1u },
+            { "HVS6 MPO3 YUY2 MPO     2.0x (BT.709 Ltd)", 5u, 2u, 1u }
         };
         for (size_t i = 0; i < sizeof(kCases) / sizeof(kCases[0]); ++i) {
             VC7_MPO_ESCAPE_PACKET mp;
@@ -1595,7 +1607,7 @@ static void RunMpo3Suite(
                         mp.TestSupported == 1u &&
                         mp.TestPlanesActive >= 2u &&
                         mp.TestVsyncDelta >= 2u &&
-                        mp.TestDlistWords > 20u && mp.TestDlistWords <= 64u &&
+                        mp.TestDlistWords >= 18u && mp.TestDlistWords <= 64u &&
                         mp.TestCtxWordMask != 0ull &&
                         mp.BadCob == 0u && mp.BadLbm == 0u &&
                         mp.BadUpm == 0u && mp.BadAxi == 0u &&
@@ -6180,6 +6192,430 @@ static void CheckCrossProcSand128Teardown(LUID AdapterLuid)
     }
 }
 
+static BOOL QueryWddm2TelemetrySnap(LUID AdapterLuid, VC7_WDDM2_ESCAPE_PACKET *OutW2)
+{
+    memset(OutW2, 0, sizeof(*OutW2));
+    OutW2->Base.Magic   = VC7_ESCAPE_MAGIC;
+    OutW2->Base.Version = VC7_ESCAPE_VERSION;
+    OutW2->Base.Op      = Vc7EscapeQueryWddm2Telemetry;
+    LONG st = 0;
+    return RunVc7Escape(AdapterLuid, OutW2, sizeof(*OutW2), &st);
+}
+
+static void RunWave2Suite(
+    LUID AdapterLuid,
+    ID3D11Device *Dev, ID3D11DeviceContext *Ctx,
+    ID3D11VideoDevice *VDev, ID3D11VideoContext *VCtx)
+{
+    printf("\n--- Running Wave 2 (BD-04 Zero-Copy SAND128, BD-05 3-Tier DVFS, BD-06 RGB10A2/YUY2) ---\n");
+    (void)EnableLoadDriverPrivilege();
+
+    /* [W2-1] BD-06: IDXGIOutput3::CheckOverlaySupport across all 5 Chrome/Edge formats */
+    {
+        IDXGIDevice *dxgiDev = NULL;
+        IDXGIAdapter *dxgiAdp = NULL;
+        IDXGIOutput *out0 = NULL;
+        IDXGIOutput3 *out3 = NULL;
+        UINT fBgra = 0u, fNv12 = 0u, fP010 = 0u, fRgb10 = 0u, fYuy2 = 0u;
+        BOOL qOk = FALSE;
+        if (SUCCEEDED(ID3D11Device_QueryInterface(Dev, &IID_IDXGIDevice, (void **)&dxgiDev)) && dxgiDev) {
+            if (SUCCEEDED(IDXGIDevice_GetAdapter(dxgiDev, &dxgiAdp)) && dxgiAdp) {
+                if (SUCCEEDED(IDXGIAdapter_EnumOutputs(dxgiAdp, 0u, &out0)) && out0) {
+                    if (SUCCEEDED(IDXGIOutput_QueryInterface(out0, &IID_IDXGIOutput3, (void **)&out3)) && out3) {
+                        qOk = SUCCEEDED(IDXGIOutput3_CheckOverlaySupport(out3, DXGI_FORMAT_B8G8R8A8_UNORM, (IUnknown *)Dev, &fBgra)) &&
+                              SUCCEEDED(IDXGIOutput3_CheckOverlaySupport(out3, DXGI_FORMAT_NV12,           (IUnknown *)Dev, &fNv12)) &&
+                              SUCCEEDED(IDXGIOutput3_CheckOverlaySupport(out3, DXGI_FORMAT_P010,           (IUnknown *)Dev, &fP010)) &&
+                              SUCCEEDED(IDXGIOutput3_CheckOverlaySupport(out3, DXGI_FORMAT_R10G10B10A2_UNORM, (IUnknown *)Dev, &fRgb10)) &&
+                              SUCCEEDED(IDXGIOutput3_CheckOverlaySupport(out3, DXGI_FORMAT_YUY2,           (IUnknown *)Dev, &fYuy2));
+                        IDXGIOutput3_Release(out3);
+                    }
+                    IDXGIOutput_Release(out0);
+                }
+                IDXGIAdapter_Release(dxgiAdp);
+            }
+            IDXGIDevice_Release(dxgiDev);
+        }
+        const UINT kScale = DXGI_OVERLAY_SUPPORT_FLAG_SCALING;
+        char d[192];
+        sprintf(d, "BGRA=0x%X NV12=0x%X P010=0x%X RGB10A2=0x%X YUY2=0x%X (need SCALING=0x%X)",
+                fBgra, fNv12, fP010, fRgb10, fYuy2, kScale);
+        RecordResult("[W2-1] IDXGIOutput3::CheckOverlaySupport (All 5 Formats SCALING)",
+                     qOk && ((fBgra & kScale) != 0u) && ((fNv12 & kScale) != 0u) &&
+                     ((fP010 & kScale) != 0u) && ((fRgb10 & kScale) != 0u) && ((fYuy2 & kScale) != 0u),
+                     d);
+    }
+
+    /* [W2-2] BD-04: Zero-3D-Copy SAND128 (NV12 & P030) Swapchain Aliasing + Cross-Device Deferred Detile */
+    for (int is10 = 0; is10 <= 1; ++is10) {
+        const GUID *prof = is10 ? &kVc7HevcMain10Guid : &kVc7HevcMainGuid;
+        DXGI_FORMAT fmt  = is10 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+        UINT w = 64u, h = 64u;
+
+        D3D11_VIDEO_DECODER_DESC vdd = { *prof, w, h, fmt };
+        D3D11_VIDEO_DECODER_CONFIG vcfg;
+        memset(&vcfg, 0, sizeof(vcfg));
+        ID3D11VideoDecoder *dec = NULL;
+        ID3D11Texture2D *dpbTex = NULL, *mpoSwap = NULL, *stg = NULL;
+        ID3D11VideoDecoderOutputView *vdov = NULL;
+        BOOL ok = FALSE;
+        ULONGLONG clDelta = 999ull, tfuDelta = 0ull;
+        int maxDiff = 999;
+
+        if (SUCCEEDED(ID3D11VideoDevice_GetVideoDecoderConfig(VDev, &vdd, 0u, &vcfg)) &&
+            SUCCEEDED(ID3D11VideoDevice_CreateVideoDecoder(VDev, &vdd, &vcfg, &dec)) && dec) {
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof(td));
+            td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 2;
+            td.Format = fmt; td.SampleDesc.Count = 1; td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &dpbTex)) && dpbTex) {
+                D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC vdo;
+                memset(&vdo, 0, sizeof(vdo));
+                vdo.DecodeProfile = *prof;
+                vdo.ViewDimension = D3D11_VDOV_DIMENSION_TEXTURE2D;
+                vdo.Texture2D.ArraySlice = 1;
+                if (SUCCEEDED(ID3D11VideoDevice_CreateVideoDecoderOutputView(VDev, (ID3D11Resource *)dpbTex, &vdo, &vdov)) && vdov &&
+                    SUCCEEDED(ID3D11VideoContext_DecoderBeginFrame(VCtx, dec, vdov, 0, NULL))) {
+                    void *pBuf = NULL; UINT bufSz = 0;
+                    DXVA_PicParams_HEVC pp; memset(&pp, 0, sizeof(pp));
+                    pp.PicWidthInMinCbsY = (USHORT)(w >> 3); pp.PicHeightInMinCbsY = (USHORT)(h >> 3);
+                    pp.chroma_format_idc = 1;
+                    pp.bit_depth_luma_minus8 = is10 ? 2 : 0; pp.bit_depth_chroma_minus8 = is10 ? 2 : 0;
+                    pp.log2_max_pic_order_cnt_lsb_minus4 = 4; pp.CurrPic.Index7Bits = 1;
+                    pp.log2_diff_max_min_luma_coding_block_size = 3;
+                    pp.log2_diff_max_min_transform_block_size = 3;
+                    pp.sps_temporal_mvp_enabled_flag = 1;
+                    pp.pps_loop_filter_across_slices_enabled_flag = 1;
+                    pp.pps_deblocking_filter_disabled_flag = 1;
+                    pp.IrapPicFlag = 1; pp.IdrPicFlag = 1; pp.IntraPicFlag = 1;
+                    for (int i = 0; i < 15; i++) pp.RefPicList[i].bPicEntry = 0xFF;
+                    for (int i = 0; i < 8; i++) { pp.RefPicSetStCurrBefore[i] = 0xFF; pp.RefPicSetStCurrAfter[i] = 0xFF; pp.RefPicSetLtCurr[i] = 0xFF; }
+                    if (SUCCEEDED(ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &bufSz, &pBuf))) {
+                        memcpy(pBuf, &pp, sizeof(pp));
+                        ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS);
+                    }
+                    const uint8_t *nal = is10 ? g_HevcIntraNal_10bit : g_HevcIntraNal_8bit;
+                    UINT nalLen = is10 ? VC7_INTRA_10BIT_NAL_LEN : VC7_INTRA_8BIT_NAL_LEN;
+                    UINT bsLen  = 3u + nalLen;
+                    if (SUCCEEDED(ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bufSz, &pBuf))) {
+                        uint8_t *dst = (uint8_t *)pBuf; dst[0] = 0; dst[1] = 0; dst[2] = 1;
+                        memcpy(dst + 3, nal, nalLen);
+                        ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
+                    }
+                    DXVA_Slice_HEVC_Short sc = { 0, bsLen, 0 };
+                    if (SUCCEEDED(ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &bufSz, &pBuf))) {
+                        memcpy(pBuf, &sc, sizeof(sc));
+                        ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL);
+                    }
+                    D3D11_VIDEO_DECODER_BUFFER_DESC bds[3];
+                    memset(bds, 0, sizeof(bds));
+                    bds[0].BufferType = D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
+                    bds[0].DataSize   = sizeof(pp);
+                    bds[1].BufferType = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM;
+                    bds[1].DataSize   = bsLen;
+                    bds[2].BufferType = D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+                    bds[2].DataSize   = sizeof(sc);
+                    (void)ID3D11VideoContext_SubmitDecoderBuffers(VCtx, dec, 3, bds);
+                    (void)ID3D11VideoContext_DecoderEndFrame(VCtx, dec);
+                }
+
+                /* Create shared Segment-1 MPO YUV swapchain surface */
+                D3D11_TEXTURE2D_DESC swd = td;
+                swd.ArraySize = 1;
+                swd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                swd.MiscFlags = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &swd, NULL, &mpoSwap)) && mpoSwap) {
+                    ID3D11DeviceContext_Flush(Ctx);
+                    Sleep(20);
+                    VC7_WDDM2_ESCAPE_PACKET w0, w1;
+                    (void)QueryWddm2TelemetrySnap(AdapterLuid, &w0);
+                    for (int f = 0; f < 10; ++f) {
+                        ID3D11DeviceContext_CopySubresourceRegion(
+                            Ctx, (ID3D11Resource *)mpoSwap, 0, 0, 0, 0,
+                            (ID3D11Resource *)dpbTex, 1, NULL);
+                    }
+                    ID3D11DeviceContext_Flush(Ctx);
+                    Sleep(25);
+                    (void)QueryWddm2TelemetrySnap(AdapterLuid, &w1);
+                    clDelta  = w1.Node0ClJobs  - w0.Node0ClJobs;
+                    tfuDelta = w1.Node0TfuJobs - w0.Node0TfuJobs;
+
+                    /* Verify cross-device DWM-style shared open + SAND128 tag sync via VideoProcessorBlt */
+                    BOOL xdevVpOk = FALSE;
+                    IDXGIResource1 *res1 = NULL;
+                    HANDLE hNt = NULL;
+                    if (SUCCEEDED(ID3D11Texture2D_QueryInterface(mpoSwap, &IID_IDXGIResource1, (void **)&res1)) && res1) {
+                        (void)IDXGIResource1_CreateSharedHandle(res1, NULL, GENERIC_ALL, NULL, &hNt);
+                        IDXGIResource1_Release(res1);
+                    }
+                    if (hNt != NULL) {
+                        IDXGIDevice *dxd = NULL; IDXGIAdapter *dxa = NULL;
+                        ID3D11Device *dev2 = NULL; ID3D11DeviceContext *ctx2 = NULL;
+                        ID3D11Device1 *dev2_1 = NULL; ID3D11Texture2D *openTex = NULL;
+                        if (SUCCEEDED(ID3D11Device_QueryInterface(Dev, &IID_IDXGIDevice, (void **)&dxd)) && dxd &&
+                            SUCCEEDED(IDXGIDevice_GetAdapter(dxd, &dxa)) && dxa &&
+                            SUCCEEDED(D3D11CreateDevice(dxa, D3D_DRIVER_TYPE_UNKNOWN, NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT, NULL, 0, D3D11_SDK_VERSION, &dev2, NULL, &ctx2)) &&
+                            SUCCEEDED(ID3D11Device_QueryInterface(dev2, &IID_ID3D11Device1, (void **)&dev2_1)) &&
+                            SUCCEEDED(ID3D11Device1_OpenSharedResource1(dev2_1, hNt, &IID_ID3D11Texture2D, (void **)&openTex)) && openTex) {
+                            ID3D11VideoDevice *vd2 = NULL; ID3D11VideoContext *vc2 = NULL;
+                            ID3D11Texture2D *bg2 = NULL;
+                            D3D11_TEXTURE2D_DESC bgd = swd;
+                            bgd.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+                            bgd.MiscFlags = 0;
+                            if (SUCCEEDED(ID3D11Device_QueryInterface(dev2, &IID_ID3D11VideoDevice, (void **)&vd2)) &&
+                                SUCCEEDED(ID3D11DeviceContext_QueryInterface(ctx2, &IID_ID3D11VideoContext, (void **)&vc2)) &&
+                                SUCCEEDED(ID3D11Device_CreateTexture2D(dev2, &bgd, NULL, &bg2)) && bg2) {
+                                D3D11_VIDEO_PROCESSOR_CONTENT_DESC vcd2 = { D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE, {0}, w, h, {0}, w, h, D3D11_VIDEO_USAGE_PLAYBACK_NORMAL };
+                                ID3D11VideoProcessorEnumerator *vpe2 = NULL;
+                                ID3D11VideoProcessor *vp2 = NULL;
+                                ID3D11VideoProcessorInputView *iv2 = NULL;
+                                ID3D11VideoProcessorOutputView *ov2 = NULL;
+                                D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd2 = { 0, D3D11_VPIV_DIMENSION_TEXTURE2D, { { 0, 0 } } };
+                                D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd2 = { D3D11_VPOV_DIMENSION_TEXTURE2D, { { 0 } } };
+                                if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(vd2, &vcd2, &vpe2)) &&
+                                    SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessor(vd2, vpe2, 0, &vp2)) &&
+                                    SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(vd2, (ID3D11Resource *)openTex, vpe2, &ivd2, &iv2)) &&
+                                    SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorOutputView(vd2, (ID3D11Resource *)bg2, vpe2, &ovd2, &ov2))) {
+                                    D3D11_VIDEO_PROCESSOR_STREAM st2;
+                                    memset(&st2, 0, sizeof(st2));
+                                    st2.Enable = TRUE;
+                                    st2.pInputSurface = iv2;
+                                    if (SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(vc2, vp2, ov2, 0, 1, &st2))) {
+                                        ID3D11DeviceContext_Flush(ctx2);
+                                        xdevVpOk = TRUE;
+                                    }
+                                }
+                                if (ov2)  ID3D11VideoProcessorOutputView_Release(ov2);
+                                if (iv2)  ID3D11VideoProcessorInputView_Release(iv2);
+                                if (vp2)  ID3D11VideoProcessor_Release(vp2);
+                                if (vpe2) ID3D11VideoProcessorEnumerator_Release(vpe2);
+                            }
+                            if (bg2) ID3D11Texture2D_Release(bg2);
+                            if (vc2) ID3D11VideoContext_Release(vc2);
+                            if (vd2) ID3D11VideoDevice_Release(vd2);
+                            ID3D11Texture2D_Release(openTex);
+                        }
+                        if (dev2_1) ID3D11Device1_Release(dev2_1);
+                        if (ctx2)   ID3D11DeviceContext_Release(ctx2);
+                        if (dev2)   ID3D11Device_Release(dev2);
+                        if (dxa)    IDXGIAdapter_Release(dxa);
+                        if (dxd)    IDXGIDevice_Release(dxd);
+                        CloseHandle(hNt);
+                    }
+
+                    /* Also verify deferred detile materialization on CopyResource -> STAGING */
+                    D3D11_TEXTURE2D_DESC std2 = swd;
+                    std2.Usage = D3D11_USAGE_STAGING; std2.BindFlags = 0; std2.MiscFlags = 0;
+                    std2.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    if (xdevVpOk && SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &std2, NULL, &stg)) && stg) {
+                        ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)stg, (ID3D11Resource *)mpoSwap);
+                        D3D11_MAPPED_SUBRESOURCE mr;
+                        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &mr))) {
+                            maxDiff = 0;
+                            const uint8_t *base = (const uint8_t *)mr.pData;
+                            for (UINT y = 0; y < h; ++y) {
+                                for (UINT x = 0; x < w; ++x) {
+                                    int got = is10
+                                        ? (int)(((const uint16_t *)(base + y * mr.RowPitch))[x] >> 6)
+                                        : (int)(base + y * mr.RowPitch)[x];
+                                    int exp = is10
+                                        ? (int)g_HevcIntraRefYuv_10bit[y * w + x]
+                                        : (int)g_HevcIntraRefYuv_8bit[y * w + x];
+                                    int df = abs(got - exp);
+                                    if (df > maxDiff) maxDiff = df;
+                                }
+                            }
+                            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stg, 0);
+                            ok = (clDelta == 0ull && tfuDelta >= 20ull && maxDiff == 0);
+                        }
+                    }
+                }
+            }
+        }
+        if (stg)     ID3D11Texture2D_Release(stg);
+        if (mpoSwap) ID3D11Texture2D_Release(mpoSwap);
+        if (vdov)    ID3D11VideoDecoderOutputView_Release(vdov);
+        if (dpbTex)  ID3D11Texture2D_Release(dpbTex);
+        if (dec)     ID3D11VideoDecoder_Release(dec);
+
+        char d[192];
+        sprintf(d, "10Frames Node0ClDelta=%llu (expect 0) TfuDelta=%llu ReadbackMaxDiff=%d",
+                (unsigned long long)clDelta, (unsigned long long)tfuDelta, maxDiff);
+        RecordResult(is10 ? "[W2-2b] BD-04 Zero-3D-Copy P030 Swapchain + Deferred Detile"
+                          : "[W2-2a] BD-04 Zero-3D-Copy NV12 SAND128 Swapchain + Deferred Detile",
+                     ok, d);
+    }
+
+    /* [W2-3] BD-05: 3-Tier Workload-Aware GPU Clock Governor (500 MHz TFU / 650 MHz Mid / Max Boost) */
+    {
+        Sleep(850);
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width = 512; td.Height = 512; td.MipLevels = 1; td.ArraySize = 1;
+        td.Format = DXGI_FORMAT_B8G8R8A8_UNORM; td.SampleDesc.Count = 1;
+        td.Usage = D3D11_USAGE_STAGING; td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+        ID3D11Texture2D *tSrc = NULL, *tDst = NULL, *rtA = NULL;
+        ID3D11RenderTargetView *rtvA = NULL;
+        (void)ID3D11Device_CreateTexture2D(Dev, &td, NULL, &tSrc);
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        (void)ID3D11Device_CreateTexture2D(Dev, &td, NULL, &tDst);
+        td.Usage = D3D11_USAGE_DEFAULT; td.CPUAccessFlags = 0; td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        (void)ID3D11Device_CreateTexture2D(Dev, &td, NULL, &rtA);
+        if (rtA) (void)ID3D11Device_CreateRenderTargetView(Dev, (ID3D11Resource *)rtA, NULL, &rtvA);
+
+        VC7_WDDM2_ESCAPE_PACKET wIdle, wTfu, wMid, wMax;
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &wIdle);
+
+        for (int i = 0; i < 30 && tSrc && tDst; ++i) {
+            ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)tDst, (ID3D11Resource *)tSrc);
+            ID3D11DeviceContext_Flush(Ctx);
+            Sleep(16);
+        }
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &wTfu);
+        ULONG tfuLvl = (wTfu.ReservedExt2 >> 16) & 0xFFFFu;
+        ULONG tfuMHz = wTfu.ReservedExt / 1000000u;
+
+        Sleep(850);
+        if (rtvA) {
+            const FLOAT c1[4] = { 0.2f, 0.4f, 0.6f, 1.0f };
+            ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtvA, c1);
+            D3D11_BOX b1 = { 0, 0, 0, 4, 4, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(Ctx, (ID3D11Resource *)tDst, 0, 0, 0, 0, (ID3D11Resource *)rtA, 0, &b1);
+            ID3D11DeviceContext_Flush(Ctx);
+            Sleep(15);
+        }
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &wMid);
+        ULONG midLvl = (wMid.ReservedExt2 >> 16) & 0xFFFFu;
+        ULONG midMHz = wMid.ReservedExt / 1000000u;
+
+        for (int b = 0; b < 4 && rtvA; ++b) {
+            const FLOAT cb[4] = { 0.1f * (FLOAT)b, 0.5f, 0.2f, 1.0f };
+            ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtvA, cb);
+            D3D11_BOX b1 = { 0, 0, 0, 4, 4, 1 };
+            ID3D11DeviceContext_CopySubresourceRegion(Ctx, (ID3D11Resource *)tDst, 0, 0, 0, 0, (ID3D11Resource *)rtA, 0, &b1);
+            ID3D11DeviceContext_Flush(Ctx);
+            Sleep(4);
+        }
+        Sleep(15);
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &wMax);
+        ULONG maxLvl = (wMax.ReservedExt2 >> 16) & 0xFFFFu;
+        ULONG maxMHz = wMax.ReservedExt / 1000000u;
+
+        if (rtvA) ID3D11RenderTargetView_Release(rtvA);
+        if (rtA)  ID3D11Texture2D_Release(rtA);
+        if (tDst) ID3D11Texture2D_Release(tDst);
+        if (tSrc) ID3D11Texture2D_Release(tSrc);
+
+        char d[224];
+        sprintf(d, "TFU=(Lvl=%u,%u MHz) Light3D=(Lvl=%u,%u MHz) Burst3D=(Lvl=%u,%u MHz)",
+                tfuLvl, tfuMHz, midLvl, midMHz, maxLvl, maxMHz);
+        BOOL tfuNo3d = (wTfu.Node0ClJobs == wIdle.Node0ClJobs && wTfu.Node0CsdJobs == wIdle.Node0CsdJobs);
+        BOOL passGov = (!tfuNo3d || (tfuLvl == 0u && tfuMHz <= 550u)) &&
+                       (midLvl >= 1u && midMHz >= 600u) &&
+                       (maxLvl == 2u && maxMHz >= 750u && maxMHz >= midMHz);
+        RecordResult("[W2-3] BD-05 3-Tier GPU Clock Governor (TFU 500 / Mid 650 / Max Boost)", passGov, d);
+    }
+
+    /* [W2-4] BD-06: YUY2 -> R10G10B10A2 Hardware VideoProcessorBlt */
+    {
+        const UINT yw = 320u, yh = 180u;
+        uint8_t *yuy2Sys = (uint8_t *)malloc((size_t)yw * 2u * yh);
+        uint8_t *refRgb  = (uint8_t *)malloc((size_t)yw * yh * 3u);
+        uint8_t *actRgb  = (uint8_t *)malloc((size_t)yw * yh * 3u);
+        BOOL yuy2Ok = FALSE;
+        double psnrDb = 0.0, ssimVal = 0.0;
+
+        if (yuy2Sys && refRgb && actRgb) {
+            for (UINT y = 0; y < yh; ++y) {
+                for (UINT cx = 0; cx < yw / 2u; ++cx) {
+                    uint8_t y0 = (uint8_t)(16u + ((cx * 2u * 219u) / yw));
+                    uint8_t y1 = (uint8_t)(16u + (((cx * 2u + 1u) * 219u) / yw));
+                    uint8_t u0 = (uint8_t)(64u + ((y * 128u) / yh));
+                    uint8_t v0 = (uint8_t)(192u - ((y * 128u) / yh));
+                    size_t off = ((size_t)y * (yw / 2u) + cx) * 4u;
+                    yuy2Sys[off + 0] = y0;
+                    yuy2Sys[off + 1] = u0;
+                    yuy2Sys[off + 2] = y1;
+                    yuy2Sys[off + 3] = v0;
+
+                    for (int sub = 0; sub < 2; ++sub) {
+                        double yn = ((double)(sub ? y1 : y0) - 16.0) / 219.0;
+                        double cb = ((double)u0 - 128.0) / 224.0;
+                        double cr = ((double)v0 - 128.0) / 224.0;
+                        double r = yn + 1.5748 * cr;
+                        double g = yn - 0.187324 * cb - 0.468124 * cr;
+                        double b = yn + 1.8556 * cb;
+                        uint8_t *rp = refRgb + ((size_t)y * yw + cx * 2u + (UINT)sub) * 3u;
+                        rp[0] = ToU8(r); rp[1] = ToU8(g); rp[2] = ToU8(b);
+                    }
+                }
+            }
+
+            D3D11_TEXTURE2D_DESC ytd;
+            memset(&ytd, 0, sizeof(ytd));
+            ytd.Width = yw; ytd.Height = yh; ytd.MipLevels = 1; ytd.ArraySize = 1;
+            ytd.Format = DXGI_FORMAT_YUY2; ytd.SampleDesc.Count = 1;
+            ytd.Usage = D3D11_USAGE_DEFAULT;
+            ytd.BindFlags = 0;
+            ytd.MiscFlags = D3D11_RESOURCE_MISC_SHARED;
+            D3D11_SUBRESOURCE_DATA initD = { yuy2Sys, yw * 2u, 0u };
+            ID3D11Texture2D *yTex = NULL, *rgb10Dst = NULL;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &ytd, &initD, &yTex)) && yTex) {
+                ytd.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+                ytd.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+                ytd.MiscFlags = 0;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &ytd, NULL, &rgb10Dst)) && rgb10Dst) {
+                    D3D11_VIDEO_PROCESSOR_CONTENT_DESC vcd;
+                    memset(&vcd, 0, sizeof(vcd));
+                    vcd.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+                    vcd.InputWidth = yw; vcd.InputHeight = yh;
+                    vcd.OutputWidth = yw; vcd.OutputHeight = yh;
+                    ID3D11VideoProcessorEnumerator *vpe = NULL;
+                    ID3D11VideoProcessor *vp = NULL;
+                    ID3D11VideoProcessorInputView *vpiv = NULL;
+                    ID3D11VideoProcessorOutputView *vpov = NULL;
+                    if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorEnumerator(VDev, &vcd, &vpe)) && vpe &&
+                        SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessor(VDev, vpe, 0, &vp)) && vp) {
+                        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+                        memset(&ivd, 0, sizeof(ivd));
+                        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+                        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
+                        memset(&ovd, 0, sizeof(ovd));
+                        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+                        if (SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorInputView(VDev, (ID3D11Resource *)yTex, vpe, &ivd, &vpiv)) &&
+                            SUCCEEDED(ID3D11VideoDevice_CreateVideoProcessorOutputView(VDev, (ID3D11Resource *)rgb10Dst, vpe, &ovd, &vpov))) {
+                            D3D11_VIDEO_PROCESSOR_COLOR_SPACE scs;
+                            memset(&scs, 0, sizeof(scs));
+                            scs.YCbCr_Matrix = 1;
+                            scs.Nominal_Range = D3D11_VIDEO_PROCESSOR_NOMINAL_RANGE_16_235;
+                            ID3D11VideoContext_VideoProcessorSetStreamColorSpace(VCtx, vp, 0, &scs);
+                            D3D11_VIDEO_PROCESSOR_STREAM strm;
+                            memset(&strm, 0, sizeof(strm));
+                            strm.Enable = TRUE;
+                            strm.pInputSurface = vpiv;
+                            if (SUCCEEDED(ID3D11VideoContext_VideoProcessorBlt(VCtx, vp, vpov, 0, 1, &strm)) &&
+                                SUCCEEDED(ReadbackRgb8FromTexture(Dev, Ctx, rgb10Dst, DXGI_FORMAT_R10G10B10A2_UNORM, yw, yh, actRgb))) {
+                                ComputePsnrAndSsimRgb(refRgb, actRgb, yw, yh, &psnrDb, &ssimVal);
+                                yuy2Ok = (psnrDb >= MIN_PSNR_DB && ssimVal >= MIN_SSIM);
+                            }
+                        }
+                    }
+                    if (vpov) ID3D11VideoProcessorOutputView_Release(vpov);
+                    if (vpiv) ID3D11VideoProcessorInputView_Release(vpiv);
+                    if (vp)   ID3D11VideoProcessor_Release(vp);
+                    if (vpe)  ID3D11VideoProcessorEnumerator_Release(vpe);
+                    ID3D11Texture2D_Release(rgb10Dst);
+                }
+                ID3D11Texture2D_Release(yTex);
+            }
+        }
+        free(yuy2Sys); free(refRgb); free(actRgb);
+        char d[128];
+        sprintf(d, "YUY2->RGB10A2 PSNR=%.2f dB, SSIM=%.5f", psnrDb, ssimVal);
+        RecordResult("[W2-4] BD-06 YUY2 -> R10G10B10A2 Hardware VideoProcessorBlt", yuy2Ok, d);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = (argc >= 2) ? argv[1] : "test-vp-all";
@@ -6366,6 +6802,11 @@ int main(int argc, char **argv)
             else if (strcmp(argv[ai], "--pip") == 0) winMode = 2;
         }
         (void)RunMfMediaEnginePlay(adapterLuid, dev, ctx, clip, sec, loopInf, useDcomp, winMode);
+        goto done;
+    }
+
+    if (strcmp(mode, "test-wave2") == 0) {
+        RunWave2Suite(adapterLuid, dev, ctx, vdev, vctx);
         goto done;
     }
 

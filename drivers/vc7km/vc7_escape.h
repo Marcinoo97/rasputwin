@@ -28,7 +28,8 @@ typedef enum _VC7_ESCAPE_OP {
     Vc7EscapeTestHdmiAudio       = 9,
     Vc7EscapeMpoDiag             = 10,
     Vc7EscapeNode1Diag           = 11,
-    Vc7EscapeUserCacheMaintain   = 12
+    Vc7EscapeUserCacheMaintain   = 12,
+    Vc7EscapeQuerySeg1SandTag    = 13
 } VC7_ESCAPE_OP;
 
 typedef struct _VC7_TARGET_TELEMETRY {
@@ -185,7 +186,7 @@ typedef struct _VC7_HDMI_AUDIO_ESCAPE_PACKET {
 
 typedef enum _VC7_MPO_ESCAPE_SUBOP {
     Vc7MpoEscQueryTelemetry  = 0, /* Query live MPO3 counters, LBM/UPM usage & SCALER6_BAD_* */
-    Vc7MpoEscTestLiveScanout = 1, /* Param1=FormatCase(0=NV12_Lin,1=NV12_S128,2=P030_S128,3=P010_Lin), Param2=ScaleMode(0=1:1,1=0.5x,2=2.0x) | (CscSlot<<8) */
+    Vc7MpoEscTestLiveScanout = 1, /* Param1=FormatCase(0=NV12_Lin,1=NV12_S128,2=P030_S128,3=P010_Lin,4=RGB10A2_Lin,5=YUY2_Mpo), Param2=ScaleMode(0=1:1,1=0.5x,2=2.0x) | (CscSlot<<8) */
     Vc7MpoEscTestOverBudget  = 2  /* Test deliberate LBM/UPM/contiguity over-budget rejection */
 } VC7_MPO_ESCAPE_SUBOP;
 
@@ -284,5 +285,16 @@ typedef struct _VC7_USER_CACHE_ESCAPE {
     ULONGLONG UserVa;         /* Caller user-mode virtual address */
     ULONGLONG ByteLength;     /* Byte count (<= 256 MB) */
 } VC7_USER_CACHE_ESCAPE, *PVC7_USER_CACHE_ESCAPE;
+
+/* Unprivileged read-only query of caller-mapped Segment-1 SAND128 runtime tag page (BD-04, Op == 13):
+ * Translates MetaGpuVa via caller's own V3D RootPdPhys, validates Segment-1 bounds, and returns TagWords[0..3]. */
+typedef struct _VC7_SEG1_SAND_TAG_ESCAPE {
+    ULONG     Magic;          /* VC7_ESCAPE_MAGIC */
+    ULONG     Version;        /* VC7_ESCAPE_VERSION */
+    ULONG     Op;             /* Vc7EscapeQuerySeg1SandTag (13) */
+    ULONG     Reserved;       /* 0 */
+    ULONGLONG MetaGpuVa;      /* Caller-mapped 4KB-aligned GPU VA of Segment-1 runtime tag page */
+    ULONG     TagWords[4];    /* Out: [0]=Magic('S128'), [1]=ColH, [2]=UvOff, [3]=UvColH */
+} VC7_SEG1_SAND_TAG_ESCAPE, *PVC7_SEG1_SAND_TAG_ESCAPE;
 
 #endif /* _VC7_ESCAPE_H_ */

@@ -954,7 +954,9 @@ Vc7CreateAllocation(
             if ((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0) {
                 ULONG minBpp = (priv.DxgiFormat == VC7_DXGI_FMT_NV12)
                                    ? 1UL
-                                   : ((priv.DxgiFormat == VC7_DXGI_FMT_P010) ? 2UL : 4UL);
+                                   : ((priv.DxgiFormat == VC7_DXGI_FMT_P010 ||
+                                       priv.DxgiFormat == VC7_DXGI_FMT_YUY2)
+                                          ? 2UL : 4UL);
                 ULONG minPitch = (priv.PitchBytes > 0) ? priv.PitchBytes : (priv.Width * minBpp);
                 if (priv.Width == 0 || priv.Height == 0 || minPitch < (priv.Width * minBpp) ||
                     ((ULONGLONG)minPitch * (ULONGLONG)priv.Height) > (ULONGLONG)allocBytes ||
@@ -2171,7 +2173,12 @@ Vc7InferDxgiFormatFromAlloc(
     if (Alloc->DxgiFormat != 0UL) {
         return Alloc->DxgiFormat;
     }
+    if ((ULONG)Alloc->Format == 0x32595559UL /* 'YUY2' */) {
+        return VC7_DXGI_FMT_YUY2;
+    }
     switch (Alloc->Format) {
+    case D3DDDIFMT_A2B10G10R10:
+        return VC7_DXGI_FMT_R10G10B10A2_UNORM;
     case D3DDDIFMT_A8B8G8R8:
     case D3DDDIFMT_X8B8G8R8:
         return VC7_DXGI_FMT_R8G8B8A8_UNORM;
@@ -2197,7 +2204,10 @@ Vc7BuildPlaneDescFromAlloc(
 )
 {
     ULONG dxgiFmt;
+    ULONG hvsDxgiFmt;
+    ULONG effTiling;
     BOOLEAN isYuv;
+    BOOLEAN isYuy2;
     BOOLEAN csOk = FALSE;
     ULONG cscSlot;
     ULONGLONG physY;
@@ -2225,8 +2235,11 @@ Vc7BuildPlaneDescFromAlloc(
         return FALSE;
     }
 
-    dxgiFmt = Vc7InferDxgiFormatFromAlloc(Alloc);
-    isYuv   = (dxgiFmt == VC7_DXGI_FMT_NV12 || dxgiFmt == VC7_DXGI_FMT_P010) ? TRUE : FALSE;
+    dxgiFmt    = Vc7InferDxgiFormatFromAlloc(Alloc);
+    hvsDxgiFmt = dxgiFmt;
+    effTiling  = Alloc->TilingMode;
+    isYuy2     = (dxgiFmt == VC7_DXGI_FMT_YUY2) ? TRUE : FALSE;
+    isYuv      = (dxgiFmt == VC7_DXGI_FMT_NV12 || dxgiFmt == VC7_DXGI_FMT_P010 || isYuy2) ? TRUE : FALSE;
 
     if (!isYuv &&
         dxgiFmt != VC7_DXGI_FMT_B8G8R8A8_UNORM &&
@@ -2234,12 +2247,14 @@ Vc7BuildPlaneDescFromAlloc(
         dxgiFmt != VC7_DXGI_FMT_B8G8R8A8_UNORM_SRGB &&
         dxgiFmt != VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB &&
         dxgiFmt != VC7_DXGI_FMT_R8G8B8A8_UNORM &&
-        dxgiFmt != VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB) {
+        dxgiFmt != VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB &&
+        dxgiFmt != VC7_DXGI_FMT_R10G10B10A2_UNORM) {
         return FALSE;
     }
 
-    if (Alloc->TilingMode != VC7_TILING_RASTER &&
-        !(isYuv && Alloc->TilingMode == VC7_TILING_SAND128)) {
+    if (effTiling != VC7_TILING_RASTER &&
+        !((dxgiFmt == VC7_DXGI_FMT_NV12 || dxgiFmt == VC7_DXGI_FMT_P010) &&
+          effTiling == VC7_TILING_SAND128)) {
         return FALSE;
     }
 
@@ -2259,40 +2274,91 @@ Vc7BuildPlaneDescFromAlloc(
         if (reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
             return FALSE;
         }
-    } else if (Alloc->TilingMode == VC7_TILING_SAND128) {
-        ULONG uvOff = Alloc->Plane1OffsetBytes;
-        ULONG colH  = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : Alloc->Height;
-        ULONG uvColH = (Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : (colH >> 1);
-        ULONG cols  = (dxgiFmt == VC7_DXGI_FMT_P010)
-                          ? ((Alloc->Width + 95UL) / 96UL)
-                          : ((Alloc->Width + 127UL) / 128UL);
-        if (uvOff == 0UL) {
-            uvOff = cols * colH * 128UL;
-        }
-        reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)cols * (ULONGLONG)uvColH * 128ULL);
-        if (colH == 0UL || uvColH == 0UL || reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+    } else if (isYuy2) {
+        /* BD-06: YUY2 MPO plane scans out via co-located NV12 region at Plane1OffsetBytes */
+        ULONG nv12Off   = Alloc->Plane1OffsetBytes;
+        ULONG nv12Pitch = (Alloc->Plane1PitchBytes >= Alloc->Width) ? Alloc->Plane1PitchBytes : ((Alloc->Width + 63UL) & ~63UL);
+        ULONG evenH     = (Alloc->Height + 1UL) & ~1UL;
+        ULONG uvOffRel  = nv12Pitch * evenH;
+        if ((Alloc->Width & 1UL) != 0UL || nv12Off == 0UL || (nv12Pitch & 3UL) != 0UL) {
             return FALSE;
         }
-        pitchY  = colH;
-        pitchUV = uvColH;
-        physUV  = physY + (ULONGLONG)uvOff;
-    } else {
-        /* Linear NV12 or Linear P010 */
-        ULONG bpp    = (dxgiFmt == VC7_DXGI_FMT_P010) ? 2UL : 1UL;
-        ULONG uvOff  = Alloc->Plane1OffsetBytes;
-        pitchY       = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : (Alloc->Width * bpp);
-        pitchUV      = (Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : pitchY;
-        if (pitchY < (Alloc->Width * bpp) || pitchUV < (Alloc->Width * bpp)) {
-            return FALSE;
-        }
-        if (uvOff == 0UL) {
-            uvOff = pitchY * Alloc->Height;
-        }
-        reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)pitchUV * (ULONGLONG)((Alloc->Height + 1UL) >> 1));
+        reqBytes = (ULONGLONG)nv12Off + (ULONGLONG)uvOffRel + ((ULONGLONG)nv12Pitch * (ULONGLONG)(evenH >> 1));
         if (reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
             return FALSE;
         }
-        physUV = physY + (ULONGLONG)uvOff;
+        hvsDxgiFmt = VC7_DXGI_FMT_NV12;
+        effTiling  = VC7_TILING_RASTER;
+        pitchY     = nv12Pitch;
+        pitchUV    = nv12Pitch;
+        physY     += (ULONGLONG)nv12Off;
+        physUV     = physY + (ULONGLONG)uvOffRel;
+    } else {
+        /* BD-04: Detect GPU-timeline SAND128 runtime tag on Segment-1 MPO YUV swapchains */
+        ULONG rtColH = 0UL, rtUvOff = 0UL, rtUvColH = 0UL;
+        if (effTiling == VC7_TILING_RASTER &&
+            (ULONG)(Alloc->ModifierCookie >> 32) == VC7_SAND128_TAG_COOKIE_HI &&
+            Ext->LocalVramVirt != NULL) {
+            ULONGLONG metaOff = (Alloc->ModifierCookie & 0xFFFFFFFFULL) << 12;
+            if (metaOff >= 4096ULL &&
+                metaOff <= ((ULONGLONG)Ext->LocalVramBytes - SegOffset) &&
+                (SegOffset + metaOff + 32ULL) <= (ULONGLONG)Ext->LocalVramBytes) {
+                const volatile ULONG *tag =
+                    (const volatile ULONG *)((const UCHAR *)Ext->LocalVramVirt + (SIZE_T)(SegOffset + metaOff));
+                if (tag[0] == VC7_SAND128_RUNTIME_MAGIC) {
+                    ULONG candColH   = tag[1];
+                    ULONG candUvOff  = tag[2];
+                    ULONG candUvColH = tag[3];
+                    ULONG cols = (dxgiFmt == VC7_DXGI_FMT_P010)
+                                     ? ((Alloc->Width + 95UL) / 96UL)
+                                     : ((Alloc->Width + 127UL) / 128UL);
+                    if (candColH >= Alloc->Height && candColH <= 8192UL &&
+                        candUvColH >= ((Alloc->Height + 1UL) >> 1) && candUvColH <= 4096UL &&
+                        ((ULONGLONG)candUvOff + (ULONGLONG)cols * (ULONGLONG)candUvColH * 128ULL) <= metaOff) {
+                        effTiling = VC7_TILING_SAND128;
+                        rtColH    = candColH;
+                        rtUvOff   = candUvOff;
+                        rtUvColH  = candUvColH;
+                    }
+                }
+            }
+        }
+
+        if (effTiling == VC7_TILING_SAND128) {
+            ULONG uvOff  = (rtUvOff  > 0UL) ? rtUvOff  : Alloc->Plane1OffsetBytes;
+            ULONG colH   = (rtColH   > 0UL) ? rtColH   : ((Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : Alloc->Height);
+            ULONG uvColH = (rtUvColH > 0UL) ? rtUvColH : ((Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : (colH >> 1));
+            ULONG cols   = (dxgiFmt == VC7_DXGI_FMT_P010)
+                               ? ((Alloc->Width + 95UL) / 96UL)
+                               : ((Alloc->Width + 127UL) / 128UL);
+            if (uvOff == 0UL) {
+                uvOff = cols * colH * 128UL;
+            }
+            reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)cols * (ULONGLONG)uvColH * 128ULL);
+            if (colH == 0UL || uvColH == 0UL || reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+                return FALSE;
+            }
+            pitchY  = colH;
+            pitchUV = uvColH;
+            physUV  = physY + (ULONGLONG)uvOff;
+        } else {
+            /* Linear NV12 or Linear P010 */
+            ULONG bpp   = (dxgiFmt == VC7_DXGI_FMT_P010) ? 2UL : 1UL;
+            ULONG uvOff = Alloc->Plane1OffsetBytes;
+            pitchY      = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : (Alloc->Width * bpp);
+            pitchUV     = (Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : pitchY;
+            if (pitchY < (Alloc->Width * bpp) || pitchUV < (Alloc->Width * bpp)) {
+                return FALSE;
+            }
+            if (uvOff == 0UL) {
+                uvOff = pitchY * Alloc->Height;
+            }
+            reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)pitchUV * (ULONGLONG)((Alloc->Height + 1UL) >> 1));
+            if (reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+                return FALSE;
+            }
+            physUV = physY + (ULONGLONG)uvOff;
+        }
     }
 
     OutDesc->Enabled    = TRUE;
@@ -2304,9 +2370,9 @@ Vc7BuildPlaneDescFromAlloc(
     OutDesc->PitchUV    = pitchUV;
     OutDesc->SurfWidth  = Alloc->Width;
     OutDesc->SurfHeight = Alloc->Height;
-    OutDesc->DxgiFormat = dxgiFmt;
-    OutDesc->TilingMode = Alloc->TilingMode;
-    OutDesc->IsP030     = (dxgiFmt == VC7_DXGI_FMT_P010 && Alloc->TilingMode == VC7_TILING_SAND128) ? TRUE : FALSE;
+    OutDesc->DxgiFormat = hvsDxgiFmt;
+    OutDesc->TilingMode = effTiling;
+    OutDesc->IsP030     = (hvsDxgiFmt == VC7_DXGI_FMT_P010 && effTiling == VC7_TILING_SAND128) ? TRUE : FALSE;
     OutDesc->SrcRect    = Attrs->SrcRect;
     OutDesc->DstRect    = Attrs->DstRect;
     OutDesc->ClipRect   = Attrs->ClipRect;

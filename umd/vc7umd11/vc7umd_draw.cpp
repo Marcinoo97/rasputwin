@@ -930,8 +930,9 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
                 return FALSE;
             }
         } else {
+            UINT32 shadowW = (Res->DxgiFormat == DXGI_FORMAT_YUY2) ? ((Res->Width + 1u) / 2u) : Res->Width;
             if (!Vc7V3dComputeImageLayout3DMsaa(
-                    Res->Width, Res->Height, Res->Depth, Res->MipLevels,
+                    shadowW, Res->Height, Res->Depth, Res->MipLevels,
                     Res->ArraySize, Res->IsCube ? true : false,
                     is3D ? true : false, 1u,
                     Res->InternalFormat, true, &Res->ShadowUifLayout)) {
@@ -1111,15 +1112,18 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
         }
         UINT64 pendingFence = Dev->NextFenceValue + 1ull;
         Res->LastReadFence  = pendingFence;
-    } else if (!is3D && Res->MipLevels == 1u && layers == 1u && bpp == 4u &&
+    } else if (!is3D && Res->MipLevels == 1u && layers == 1u &&
+               (bpp == 4u || Res->DxgiFormat == DXGI_FORMAT_YUY2) &&
                Res->BcFormat == (VC7_BC_FORMAT)0 &&
                Res->Width > 0u && Res->Width <= 16384u &&
                Res->Height > 0u && Res->Height <= 16384u &&
-               (Res->RowPitch & 3u) == 0u && Res->RowPitch >= (Res->Width * 4u) &&
+               (Res->RowPitch & 3u) == 0u &&
+               Res->RowPitch >= (((Res->DxgiFormat == DXGI_FORMAT_YUY2) ? ((Res->Width + 1u) / 2u) : Res->Width) * 4u) &&
                Res->ShadowUifLayout.Slices[0].Tiling >= VC7_TILING_LINEARTILE &&
                Res->ShadowUifLayout.Slices[0].Tiling <= VC7_TILING_UIF_XOR) {
         /* Zero-stall V3D 7.1 Hardware TFU RASTER -> UIF conversion directly in command stream
          * (zero transient BO alloc, zero CPU wait, zero _CCA=0 DC IVAC DPC cost!). */
+        UINT32 tfuW      = (Res->DxgiFormat == DXGI_FORMAT_YUY2) ? ((Res->Width + 1u) / 2u) : Res->Width;
         UINT32 dstTiling = Res->ShadowUifLayout.Slices[0].Tiling;
         UINT32 iocFmt    = 3u + (dstTiling - VC7_TILING_LINEARTILE); /* V3D71_TFU_IOC_FORMAT_LINEARTILE..UIF_XOR */
         UINT32 iocStride = (dstTiling >= VC7_TILING_UIF_NO_XOR)
@@ -1133,10 +1137,10 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
         pkt.SizeBytes                    = sizeof(pkt);
         pkt.u.TfuBlit.SrcGpuVa           = Res->Bo.GpuVa;
         pkt.u.TfuBlit.DstGpuVa           = Res->ShadowUifBo.GpuVa;
-        pkt.u.TfuBlit.WidthPx            = Res->Width;
+        pkt.u.TfuBlit.WidthPx            = tfuW;
         pkt.u.TfuBlit.HeightPx           = Res->Height;
         pkt.u.TfuBlit.SrcPitchBytes      = Res->RowPitch;
-        pkt.u.TfuBlit.DstPitchBytes      = Res->Width * 4u;
+        pkt.u.TfuBlit.DstPitchBytes      = tfuW * 4u;
         pkt.u.TfuBlit.IcfgFormat         = 0u;
         pkt.u.TfuBlit.IocFormat          = (iocFmt << 12) | (iocStride << 16);
         pkt.u.TfuBlit.DstBytesOverride   = Res->ShadowUifLayout.TotalBytes;
@@ -1246,10 +1250,17 @@ static BOOL RefreshSrvTextureState(VC7_UMD_DEVICE *Dev, VC7_UMD_SRV *Srv)
     }
 
     if (res->IsLinear) {
-        if (res->IsHevcDpb && res->TilingMode == VC7_TILING_SAND128) {
-            /* HEVC-WP5: Single-slice GPU-only SAND128 -> UIF shadow detile (0 CPU waits/copies!) */
-            UINT32 sliceIdx = (Srv->FirstArraySlice < res->ArraySize) ? Srv->FirstArraySlice : 0u;
-            UINT32 curGen = (sliceIdx < VC7_UMD_MAX_HEVC_DPB_SLICES) ? res->SliceWriteGen[sliceIdx] : 0u;
+        if (res->IsOpened && res->SandSwapMetaPage4K != 0u && !Dev->ActivePass.Active) {
+            (void)Vc7UmdSyncSharedSandRuntimeTag(Dev, res);
+        }
+        if ((res->IsHevcDpb && res->TilingMode == VC7_TILING_SAND128) || res->RuntimeSand128Active) {
+            /* HEVC-WP5 / BD-04: Single-slice GPU-only SAND128 -> UIF shadow detile (0 CPU waits/copies!) */
+            UINT32 sliceIdx = res->RuntimeSand128Active
+                ? 0u
+                : ((Srv->FirstArraySlice < res->ArraySize) ? Srv->FirstArraySlice : 0u);
+            UINT32 curGen = res->RuntimeSand128Active
+                ? res->RuntimeSandWriteSeq
+                : ((sliceIdx < VC7_UMD_MAX_HEVC_DPB_SLICES) ? res->SliceWriteGen[sliceIdx] : 0u);
             if (!res->ShadowUifValid) {
                 res->ShadowUifSingleSlice = TRUE;
                 VC7_PIXEL_FORMAT p0Fmt = (res->DxgiFormat == DXGI_FORMAT_P010) ? VC7_FMT_R16_UNORM : VC7_FMT_R8_UNORM;
@@ -3231,14 +3242,18 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
     UINT32 dstW  = dx1 - dx0;
     UINT32 dstH  = dy1 - dy0;
 
-    /* Fast Path 1: Linear -> Linear 1:1 unrotated 32bpp -> V3D TFU Hardware DMA */
-    UINT32 srcBpp = PixelFormatCpp(SrcRes->InternalFormat);
-    UINT32 dstBpp = PixelFormatCpp(DstRes->InternalFormat);
+    /* Fast Path 1: Linear -> Linear 1:1 unrotated 32bpp (or even-width YUY2) -> V3D TFU Hardware DMA */
+    UINT32 srcBpp = (SrcRes->DxgiFormat == DXGI_FORMAT_YUY2) ? 2u : PixelFormatCpp(SrcRes->InternalFormat);
+    UINT32 dstBpp = (DstRes->DxgiFormat == DXGI_FORMAT_YUY2) ? 2u : PixelFormatCpp(DstRes->InternalFormat);
+    BOOL isYuy2Pair = (SrcRes->DxgiFormat == DXGI_FORMAT_YUY2 &&
+                       DstRes->DxgiFormat == DXGI_FORMAT_YUY2 &&
+                       ((sx0 | dx0 | copyW) & 1u) == 0u);
     if (SrcRes->IsLinear && DstRes->IsLinear &&
         Rotate == DXGI_DDI_MODE_ROTATION_IDENTITY &&
         copyW == dstW && copyH == dstH &&
-        srcBpp == 4u && dstBpp == 4u &&
-        StripSrgbFormat(SrcRes->InternalFormat) == StripSrgbFormat(DstRes->InternalFormat)) {
+        (isYuy2Pair ||
+         (srcBpp == 4u && dstBpp == 4u &&
+          StripSrgbFormat(SrcRes->InternalFormat) == StripSrgbFormat(DstRes->InternalFormat)))) {
         UINT64 srcSubOff = 0ull, dstSubOff = 0ull;
         UINT32 srcRp = 0u, dstRp = 0u;
         ComputeLinearSubInfoLocal(SrcRes, srcMip, srcLayer, &srcSubOff, &srcRp, NULL);
@@ -3262,9 +3277,9 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
             pkt.Opcode                  = Vc7CmdTfuBlit;
             pkt.Flags                   = flags;
             pkt.SizeBytes               = sizeof(pkt);
-            pkt.u.TfuBlit.SrcGpuVa      = SrcRes->Bo.GpuVa + srcSubOff + (UINT64)sy0 * srcRp + (UINT64)sx0 * 4ull;
-            pkt.u.TfuBlit.DstGpuVa      = DstRes->Bo.GpuVa + dstSubOff + (UINT64)dy0 * dstRp + (UINT64)dx0 * 4ull;
-            pkt.u.TfuBlit.WidthPx       = copyW;
+            pkt.u.TfuBlit.SrcGpuVa      = SrcRes->Bo.GpuVa + srcSubOff + (UINT64)sy0 * srcRp + (UINT64)sx0 * srcBpp;
+            pkt.u.TfuBlit.DstGpuVa      = DstRes->Bo.GpuVa + dstSubOff + (UINT64)dy0 * dstRp + (UINT64)dx0 * dstBpp;
+            pkt.u.TfuBlit.WidthPx       = isYuy2Pair ? (copyW / 2u) : copyW;
             pkt.u.TfuBlit.HeightPx      = copyH;
             pkt.u.TfuBlit.SrcPitchBytes = srcRp;
             pkt.u.TfuBlit.DstPitchBytes = dstRp;
@@ -3274,6 +3289,9 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
                 DstRes->LastWriteFence = pf;
                 SrcRes->LastReadFence  = pf;
                 DstRes->ShadowUifDirty = TRUE;
+                if (DstRes->DxgiFormat == DXGI_FORMAT_YUY2 && DstRes->Plane1OffsetBytes > 0u) {
+                    DstRes->Yuy2ScanoutDirty = TRUE;
+                }
                 Dev->DirtyFlags       |= VC7_DIRTY_SRV;
             }
             return hr;
@@ -4361,7 +4379,7 @@ static BOOL CopyPlanarYuvRegion(
     UINT32 dstMips  = (Dst->MipLevels > 0u) ? Dst->MipLevels : 1u;
     UINT32 dstLayer = DstSubresource / dstMips;
 
-    /* SAND128 -> Linear detile path (full frame or cropped-height staging readback, e.g. 3840x2176 -> 3840x2160) */
+    /* SAND128 -> MPO Swapchain (BD-04 zero-3D-copy TFU) or Linear detile path */
     BOOL topLeftSrcBox = (pSrcBox == NULL ||
                           (pSrcBox->left == 0 && pSrcBox->top == 0 &&
                            (UINT32)pSrcBox->right >= Dst->Width &&
@@ -4369,7 +4387,25 @@ static BOOL CopyPlanarYuvRegion(
     if (Src->TilingMode == VC7_TILING_SAND128 && Dst->TilingMode == VC7_TILING_RASTER &&
         topLeftSrcBox && DstX == 0u && DstY == 0u &&
         Dst->Width <= Src->Width && Dst->Height <= Src->Height) {
+        if (Dst->SandSwapMetaPage4K != 0u && dstLayer == 0u && Dst->ArraySize == 1u &&
+            SUCCEEDED(Vc7UmdCopySandToMpoSwapchain(Dev, Dst, Src, srcLayer))) {
+            return TRUE;
+        }
+        if (Dst->RuntimeSand128Active) {
+            Vc7UmdClearSandRuntimeTag(Dev, Dst);
+        }
         return SUCCEEDED(Vc7UmdDetileSandToLinear(Dev, Dst, dstLayer, Src, srcLayer));
+    }
+
+    if (Src->RuntimeSand128Active) {
+        (void)Vc7UmdMaterializeDeferredSandLinear(Dev, Src);
+    }
+    if (Dst->RuntimeSand128Active) {
+        if (pSrcBox != NULL || DstX != 0u || DstY != 0u) {
+            (void)Vc7UmdMaterializeDeferredSandLinear(Dev, Dst);
+        } else {
+            Vc7UmdClearSandRuntimeTag(Dev, Dst);
+        }
     }
 
     Vc7UmdMaterializePendingClear(Dev, Src);
@@ -4907,6 +4943,13 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
         ? res->LastWriteFence : res->LastReadFence;
     if (syncFence > 0ull) {
         (void)Vc7UmdWaitFenceValue(dev, syncFence);
+    }
+
+    if (res->RuntimeSand128Active) {
+        Vc7UmdClearSandRuntimeTag(dev, res);
+    }
+    if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u) {
+        res->Yuy2ScanoutDirty = TRUE;
     }
 
     if (FAILED(LockBoLocal(dev, &res->Bo))) {

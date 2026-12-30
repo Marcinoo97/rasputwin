@@ -996,10 +996,11 @@ Vc7Node0KickTfuHw(
     Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_V7_TFU_COEF2, Coef[2]);
     Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_V7_TFU_COEF3, Coef[3]);
     __dsb(_ARM64_BARRIER_SY);
-    /* Write ICFG last to kick TFU DMA; GIC 281 V3D_HUB_INT_TFUC fires on completion */
+    /* Write ICFG last to kick TFU DMA; GIC 281 V3D_HUB_INT_TFUC fires on completion.
+     * BD-05: Isolated TFU DMA blits run at memory bus speed even at 500 MHz V3D clock,
+     * so do NOT wake the V3D 3D clock boost on pure TFU video/upload transfers. */
     Vc7MmioWrite32NoFence(Ext, Vc7MmioV3dHub, V3D_V7_TFU_ICFG, icfg);
     __dmb(_ARM64_BARRIER_OSH);
-    Vc7GpuClkNotifyActivity(Ext);
 }
 
 static VOID
@@ -2427,6 +2428,7 @@ Vc7Node0SubmitVirtual(
     BOOLEAN atDpc;
     BOOLEAN inDxgkDpc;
     BOOLEAN needKickNow = FALSE;
+    ULONG submit3dCount = 0UL;
     ULONGLONG rootPdPhys;
     ULONGLONG kernelEndVa = 0ULL;
     KIRQL oldIrql = PASSIVE_LEVEL;
@@ -2599,6 +2601,12 @@ Vc7Node0SubmitVirtual(
                         dstJob->DeferredSize        = 0UL;
                         dstJob->PacketCount         = cnt;
                         hitInline                   = TRUE;
+                        for (ULONG pi = 0UL; pi < cnt; pi++) {
+                            ULONG op = dstJob->Packets[pi].Opcode;
+                            if (op == Vc7CmdClSubmit || op == Vc7CmdCsdDispatch) {
+                                submit3dCount++;
+                            }
+                        }
                     }
                 }
             }
@@ -2624,6 +2632,17 @@ Vc7Node0SubmitVirtual(
     }
 
     Vc7TraceSlot(Ext, 13, VC7_TRACE_GREEN);
+    if (submit3dCount > 0UL) {
+        ULONGLONG now100ns = KeQueryInterruptTime();
+        ULONGLONG prev100ns = (ULONGLONG)InterlockedExchange64(
+            &Ext->GpuClkLast3dSubmit100ns, (LONGLONG)now100ns);
+        LONG targetLvl = (submit3dCount >= 2UL ||
+                          (prev100ns != 0ULL && now100ns >= prev100ns &&
+                           (now100ns - prev100ns) <= 250000ULL))
+                             ? VC7_GPU_CLK_LEVEL_MAX
+                             : VC7_GPU_CLK_LEVEL_MID;
+        Vc7GpuClkNotify3dActivity(Ext, targetLvl);
+    }
     if (needKickNow) {
         Vc7Node0RequestKick(Ext);
     }

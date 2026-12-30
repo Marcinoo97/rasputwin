@@ -340,6 +340,60 @@ float4 VpRgbPS(VSOut i) : SV_Target {
     return VpFormatOut(s.rgb, a);
 }
 
+float LoadYuy2Y(uint x, uint y) {
+    uint addr = gLayout.x + y * gLayout.y + ((x >> 1u) << 2u);
+    uint w = gSrcBuf.Load(addr & ~3u);
+    uint sh = (x & 1u) ? 16u : 0u;
+    return (float)((w >> sh) & 0xFFu) * (1.0 / 255.0);
+}
+
+float2 LoadYuy2UV(uint cx, uint y) {
+    uint addr = gLayout.x + y * gLayout.y + (cx << 2u);
+    uint w = gSrcBuf.Load(addr & ~3u);
+    float u = (float)((w >> 8u)  & 0xFFu) * (1.0 / 255.0);
+    float v = (float)((w >> 24u) & 0xFFu) * (1.0 / 255.0);
+    return float2(u, v);
+}
+
+float4 VpYuy2PS(VSOut i) : SV_Target {
+    float lx = clamp(gSrcRect.x + i.uv.x * gSrcRect.z - 0.5, gClampRect.x, gClampRect.z);
+    float ly = clamp(gSrcRect.y + i.uv.y * gSrcRect.w - 0.5, gClampRect.y, gClampRect.w);
+    float fx = frac(lx);
+    float fy = frac(ly);
+    uint x0 = (uint)floor(lx);
+    uint y0 = (uint)floor(ly);
+    uint x1 = min(x0 + 1u, (uint)gClampRect.z);
+    uint y1 = min(y0 + 1u, (uint)gClampRect.w);
+    float Y = lerp(
+        lerp(LoadYuy2Y(x0, y0), LoadYuy2Y(x1, y0), fx),
+        lerp(LoadYuy2Y(x0, y1), LoadYuy2Y(x1, y1), fx),
+        fy);
+    float cx = clamp((gSrcRect.x + i.uv.x * gSrcRect.z) * 0.5 - 0.5, gChromaClamp.x, gChromaClamp.z);
+    float cfx = frac(cx);
+    uint cx0 = (uint)floor(cx);
+    uint cx1 = min(cx0 + 1u, (uint)gChromaClamp.z);
+    float2 UV = lerp(
+        lerp(LoadYuy2UV(cx0, y0), LoadYuy2UV(cx1, y0), cfx),
+        lerp(LoadYuy2UV(cx0, y1), LoadYuy2UV(cx1, y1), cfx),
+        fy);
+    return VpFormatOut(float3(Y, UV.x, UV.y), gAlphaOut.x);
+}
+
+float4 UnpackYuy2YPS(VSOut i) : SV_Target {
+    uint x = (uint)i.pos.x;
+    uint y = (uint)i.pos.y;
+    return float4(LoadYuy2Y(x, y), 0.0, 0.0, 1.0);
+}
+
+float4 UnpackYuy2UVPS(VSOut i) : SV_Target {
+    uint cx = (uint)i.pos.x;
+    uint cy = (uint)i.pos.y;
+    uint y0 = cy << 1u;
+    uint y1 = min(y0 + 1u, (gLayout.z > 0u) ? (gLayout.z - 1u) : y0);
+    float2 uv = 0.5 * (LoadYuy2UV(cx, y0) + LoadYuy2UV(cx, y1));
+    return float4(uv.x, uv.y, 0.0, 1.0);
+}
+
 /* Fast 1-tap bit-exact 1:1 SAND128 detilers (no bilinear / no chroma-luma cross-fetch / no CSC) */
 float4 DetileSand8YPS(VSOut i) : SV_Target {
     uint x = (uint)i.pos.x;
@@ -395,10 +449,13 @@ $genVpH = New-Object System.Text.StringBuilder
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "VpSand8PS"       "g_Vc7BuiltinVpSand8PsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "VpSand30PS"      "g_Vc7BuiltinVpSand30PsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "VpRgbPS"         "g_Vc7BuiltinVpRgbPsDxbc"))
+[void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "VpYuy2PS"        "g_Vc7BuiltinVpYuy2PsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "DetileSand8YPS"  "g_Vc7BuiltinDetileSand8YPsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "DetileSand8UVPS" "g_Vc7BuiltinDetileSand8UvPsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "DetileSand30YPS" "g_Vc7BuiltinDetileSand30YPsDxbc"))
 [void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "DetileSand30UVPS" "g_Vc7BuiltinDetileSand30UvPsDxbc"))
+[void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "UnpackYuy2YPS"   "g_Vc7BuiltinUnpackYuy2YPsDxbc"))
+[void]$genVpH.AppendLine((Compile-UmdFxcToCArray $vpHlslPath "ps_5_0" "UnpackYuy2UVPS"  "g_Vc7BuiltinUnpackYuy2UvPsDxbc"))
 [System.IO.File]::WriteAllText((Join-Path $outDir "vc7umd_vp_shaders_gen.h"), $genVpH.ToString(), [System.Text.UTF8Encoding]::new($false))
 
 $cppFiles = Get-ChildItem -Path $srcDir -File |
