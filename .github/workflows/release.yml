@@ -36,7 +36,8 @@ jobs:
   prepare-version:
     name: Resolve UTC Datetime Release Tag
     if: github.event_name == 'push' || inputs.action != 'promote-to-latest'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
     outputs:
       tag: ${{ steps.ver.outputs.tag }}
       firmware_version: ${{ steps.ver.outputs.firmware_version }}
@@ -115,7 +116,8 @@ jobs:
     needs:
       - prepare-version
       - build-and-test
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
       id-token: write
@@ -243,7 +245,8 @@ jobs:
   promote-release:
     name: Promote Pre-Release to Latest GA Release
     if: github.event_name == 'workflow_dispatch' && inputs.action == 'promote-to-latest'
-    runs-on: ubuntu-24.04-arm
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
