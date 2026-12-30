@@ -24,10 +24,42 @@ typedef struct {
 #define RPI_PLATFORM_FORMSET_GUID_STR L"{677a7ac5-7d92-4288-8bf0-97048102d11c}"
 #define RASPUTWIN_EEPROM_INFO_MAGIC   0x45575052U
 #define RPI5_MIN_EEPROM_EPOCH         1796169600U
-#define RASPUTWIN_PE_LAUNCHER_VERSION "1.0.0"
+#define RASPUTWIN_PE_LAUNCHER_VERSION "1.1.0"
 
 static BOOL PathExists(LPCWSTR path) {
     return GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES;
+}
+
+static DWORD CopyMatchingFilesInDir(LPCWSTR srcDir, LPCWSTR pattern, LPCWSTR dstDir) {
+    WCHAR searchSpec[MAX_PATH];
+    if (swprintf_s(searchSpec, _countof(searchSpec), L"%ls\\%ls", srcDir, pattern) < 0) {
+        return 0;
+    }
+
+    WIN32_FIND_DATAW fd;
+    HANDLE hFind = FindFirstFileW(searchSpec, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) {
+        return 0;
+    }
+
+    DWORD copiedCount = 0;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+            continue;
+        }
+        WCHAR srcPath[MAX_PATH];
+        WCHAR dstPath[MAX_PATH];
+        if (swprintf_s(srcPath, _countof(srcPath), L"%ls\\%ls", srcDir, fd.cFileName) >= 0 &&
+            swprintf_s(dstPath, _countof(dstPath), L"%ls\\%ls", dstDir, fd.cFileName) >= 0)
+        {
+            if (CopyFileW(srcPath, dstPath, FALSE)) {
+                ++copiedCount;
+            }
+        }
+    } while (FindNextFileW(hFind, &fd));
+
+    FindClose(hFind);
+    return copiedCount;
 }
 
 static BOOL EnableSystemEnvironmentPrivilege(void) {
@@ -240,25 +272,21 @@ static void SyncTargetEspVolumes(void) {
         /* Ensure setuphost.exe / bfsvc.exe has completely closed the BCD store */
         WaitForExclusiveBcdReady(bcdPath, 5000);
 
-        WCHAR dstEfiFd[128], dstCfg[128], dstDtb[128], dstDtbD0[128], dstOvDir[128], dstNospi[128];
+        WCHAR dstRootNoSlash[8] = { freeLetter, L':', L'\0' };
+        WCHAR dstEfiFd[128], dstCfg[128], dstLic[128], dstOvDir[128];
         swprintf_s(dstEfiFd, _countof(dstEfiFd), L"%lsRPI_EFI.fd", dosRoot);
         swprintf_s(dstCfg, _countof(dstCfg), L"%lsconfig.txt", dosRoot);
-        swprintf_s(dstDtb, _countof(dstDtb), L"%lsbcm2712-rpi-5-b.dtb", dosRoot);
-        swprintf_s(dstDtbD0, _countof(dstDtbD0), L"%lsbcm2712d0-rpi-5-b.dtb", dosRoot);
+        swprintf_s(dstLic, _countof(dstLic), L"%lsCOPYING.linux", dosRoot);
         swprintf_s(dstOvDir, _countof(dstOvDir), L"%lsoverlays", dosRoot);
-        swprintf_s(dstNospi, _countof(dstNospi), L"%lsoverlays\\nospi10.dtbo", dosRoot);
 
         BOOL ok1 = CopyFileW(L"X:\\RasPutWin\\Firmware\\RPI_EFI.fd", dstEfiFd, FALSE);
         BOOL ok2 = CopyFileW(L"X:\\RasPutWin\\Firmware\\config.txt", dstCfg, FALSE);
-        BOOL ok3 = CopyFileW(L"X:\\RasPutWin\\Firmware\\bcm2712-rpi-5-b.dtb", dstDtb, FALSE);
-        BOOL ok4 = TRUE;
-        if (PathExists(L"X:\\RasPutWin\\Firmware\\bcm2712d0-rpi-5-b.dtb")) {
-            ok4 = CopyFileW(L"X:\\RasPutWin\\Firmware\\bcm2712d0-rpi-5-b.dtb", dstDtbD0, FALSE);
+        if (PathExists(L"X:\\RasPutWin\\Firmware\\COPYING.linux")) {
+            CopyFileW(L"X:\\RasPutWin\\Firmware\\COPYING.linux", dstLic, FALSE);
         }
+        DWORD dtbCopied = CopyMatchingFilesInDir(L"X:\\RasPutWin\\Firmware", L"bcm2712*.dtb", dstRootNoSlash);
         CreateDirectoryW(dstOvDir, NULL);
-        if (PathExists(L"X:\\RasPutWin\\Firmware\\overlays\\nospi10.dtbo")) {
-            CopyFileW(L"X:\\RasPutWin\\Firmware\\overlays\\nospi10.dtbo", dstNospi, FALSE);
-        }
+        DWORD ovCopied  = CopyMatchingFilesInDir(L"X:\\RasPutWin\\Firmware\\overlays", L"*", dstOvDir);
 
         WCHAR efiDir[128], bootDir[128], srcMgfw[128], dstBootAa64[128];
         swprintf_s(efiDir, _countof(efiDir), L"%lsEFI", dosRoot);
@@ -283,8 +311,8 @@ static void SyncTargetEspVolumes(void) {
         if (hTag != INVALID_HANDLE_VALUE) {
             char logLine[256];
             int n = _snprintf_s(logLine, sizeof(logLine), _TRUNCATE,
-                                "vol=%lu efi=%d cfg=%d dtb=%d dtb_d0=%d rc_ts=%lu rc_ni=%lu\r\n",
-                                v, (int)ok1, (int)ok2, (int)ok3, (int)ok4, rc1, rc2);
+                                "vol=%lu efi=%d cfg=%d dtbs=%lu ovs=%lu rc_ts=%lu rc_ni=%lu\r\n",
+                                v, (int)ok1, (int)ok2, dtbCopied, ovCopied, rc1, rc2);
             if (n > 0) {
                 DWORD written = 0;
                 WriteFile(hTag, logLine, (DWORD)n, &written, NULL);

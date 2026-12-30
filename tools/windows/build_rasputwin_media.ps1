@@ -26,7 +26,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RasPutWinMediaBuilderVersion = "1.2.0"
+$RasPutWinMediaBuilderVersion = "1.3.0"
 
 $ScriptBaseDir = if ((Test-Path (Join-Path $PSScriptRoot "..\..\drivers")) -or (Test-Path (Join-Path $PSScriptRoot "..\..\ga_bundle"))) {
     (Resolve-Path (Join-Path $PSScriptRoot "..\..")).Path
@@ -294,35 +294,106 @@ function Ensure-Rtl8156Arm64WhqlDriver {
     return $rtlDir
 }
 
-function Test-ValidRpi5Dtb {
-    param([Parameter(Mandatory = $true)][string]$Path)
+function Test-ValidFdtBlob {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [int]$MinBytes = 256,
+        [int]$MaxBytes = 126976,
+        [string[]]$RequiredMarkers = @()
+    )
     if (-not (Test-Path -LiteralPath $Path)) { return $false }
     $bytes = [System.IO.File]::ReadAllBytes($Path)
-    # Must fit safely inside config.txt 128 KB window [0x1f0000..0x210000) with overlay headroom
-    if ($bytes.Length -lt 32768 -or $bytes.Length -gt 126976) { return $false }
+    if ($bytes.Length -lt $MinBytes -or $bytes.Length -gt $MaxBytes) { return $false }
     if ($bytes[0] -ne 0xD0 -or $bytes[1] -ne 0x0D -or $bytes[2] -ne 0xFE -or $bytes[3] -ne 0xED) { return $false }
     $fdtLen = ([int]$bytes[4] -shl 24) -bor ([int]$bytes[5] -shl 16) -bor ([int]$bytes[6] -shl 8) -bor [int]$bytes[7]
     if ($fdtLen -ne $bytes.Length) { return $false }
-    $rawLatin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
-    foreach ($marker in @("spi10`0", "ethernet0`0", "wifi0`0", "bluetooth`0")) {
-        if ($rawLatin1.IndexOf($marker, [System.StringComparison]::Ordinal) -lt 0) { return $false }
+    if ($RequiredMarkers.Count -gt 0) {
+        $rawLatin1 = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+        foreach ($marker in $RequiredMarkers) {
+            if ($rawLatin1.IndexOf($marker, [System.StringComparison]::Ordinal) -lt 0) { return $false }
+        }
     }
     return $true
+}
+
+function Test-ValidRpi5Dtb {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    # Must fit safely inside config.txt 128 KB window [0x1f0000..0x210000) with overlay headroom
+    # and expose brcm,bcm2712 + spi10 (target of first-party nospi10.dtbo).
+    return (Test-ValidFdtBlob -Path $Path -MinBytes 32768 -MaxBytes 126976 -RequiredMarkers @("brcm,bcm2712", "spi10`0"))
+}
+
+function Get-UpstreamBcm2712DtbNames {
+    param([string]$CacheDir = "")
+
+    $fallbackNames = @(
+        "bcm2712-d-rpi-5-b.dtb",
+        "bcm2712-rpi-5-b.dtb",
+        "bcm2712-rpi-500.dtb",
+        "bcm2712-rpi-cm5-cm4io.dtb",
+        "bcm2712-rpi-cm5-cm5io.dtb",
+        "bcm2712-rpi-cm5l-cm4io.dtb",
+        "bcm2712-rpi-cm5l-cm5io.dtb",
+        "bcm2712d0-rpi-5-b.dtb"
+    )
+
+    $apiUrls = @(
+        "https://api.github.com/repos/raspberrypi/firmware/contents/boot?ref=stable",
+        "https://api.github.com/repos/raspberrypi/firmware/contents/boot?ref=master"
+    )
+    foreach ($apiUrl in $apiUrls) {
+        $tmpJson = Join-Path $env:TEMP ("rasputwin_fw_tree_{0}.json" -f [Guid]::NewGuid().ToString("N"))
+        try {
+            & C:\Windows\System32\curl.exe -sL --fail --max-time 15 `
+                -H "Accept: application/vnd.github+json" `
+                -H "User-Agent: RasPutWin-MediaBuilder" `
+                -o $tmpJson $apiUrl
+            if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpJson)) {
+                $entries = Get-Content -LiteralPath $tmpJson -Raw -Encoding UTF8 | ConvertFrom-Json
+                $discovered = @(
+                    $entries |
+                        Where-Object { $_.type -eq "file" -and $_.name -match '^bcm2712[a-z0-9_-]*\.dtb$' } |
+                        ForEach-Object { [string]$_.name } |
+                        Sort-Object -Unique
+                )
+                if ($discovered.Count -ge 2) {
+                    Write-Host ("Discovered {0} BCM2712 Device Trees dynamically from raspberrypi/firmware: {1}" -f $discovered.Count, ($discovered -join ", ")) -ForegroundColor Cyan
+                    return $discovered
+                }
+            }
+        } catch {
+            # Fall through to next mirror or rate-limit fallback list
+        } finally {
+            Remove-Item -LiteralPath $tmpJson -Force -ErrorAction SilentlyContinue
+        }
+    }
+
+    $merged = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($n in $fallbackNames) { [void]$merged.Add($n) }
+    if ($CacheDir -and (Test-Path -LiteralPath $CacheDir)) {
+        Get-ChildItem -LiteralPath $CacheDir -Filter "bcm2712*.dtb" -File -ErrorAction SilentlyContinue | ForEach-Object {
+            if (Test-ValidRpi5Dtb -Path $_.FullName) { [void]$merged.Add($_.Name) }
+        }
+    }
+    $result = @($merged | Sort-Object)
+    Write-Host ("Using fallback BCM2712 Device Tree list ({0} files): {1}" -f $result.Count, ($result -join ", ")) -ForegroundColor Yellow
+    return $result
 }
 
 function Ensure-Rpi5DeviceTrees {
     param([Parameter(Mandatory = $true)][string]$CacheRootDir)
 
     $dtbDir = Join-Path $CacheRootDir "ThirdPartyFirmware"
-    New-Item -ItemType Directory -Path $dtbDir -Force | Out-Null
+    $ovDir  = Join-Path $dtbDir "overlays"
+    New-Item -ItemType Directory -Path $dtbDir, $ovDir -Force | Out-Null
 
-    $dtbNames = @("bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb")
+    $dtbNames = Get-UpstreamBcm2712DtbNames -CacheDir $dtbDir
     $baseUrls = @(
         "https://raw.githubusercontent.com/raspberrypi/firmware/stable/boot",
         "https://raw.githubusercontent.com/raspberrypi/firmware/master/boot"
     )
 
-    Write-Host "Downloading official Raspberry Pi 5 C1 & D0 Device Trees from raspberrypi/firmware (stable)..." -ForegroundColor Cyan
+    Write-Host "Downloading & FDT-validating BCM2712 Device Trees (Pi 5 / Pi 500 / CM5) from raspberrypi/firmware..." -ForegroundColor Cyan
     foreach ($name in $dtbNames) {
         $dstPath = Join-Path $dtbDir $name
         $tmpPath = Join-Path $env:TEMP "rasputwin_${name}"
@@ -344,13 +415,97 @@ function Ensure-Rpi5DeviceTrees {
             if (Test-ValidRpi5Dtb -Path $dstPath) {
                 Write-Host "  Using valid cached $name ($((Get-Item -LiteralPath $dstPath).Length) bytes)" -ForegroundColor Yellow
             } else {
-                throw "Failed to download or validate Raspberry Pi 5 Device Tree '$name' from github.com/raspberrypi/firmware"
+                throw "Failed to download or validate BCM2712 Device Tree '$name' from github.com/raspberrypi/firmware"
             }
         } else {
             Write-Host "  Verified $name ($((Get-Item -LiteralPath $dstPath).Length) bytes, FDT 0xD00DFEED)" -ForegroundColor Green
         }
     }
+
+    $overlaySpecs = @(
+        @{ Rel = "overlays/overlay_map.dtb"; Leaf = "overlay_map.dtb"; Min = 512; Max = 65536; Markers = @("bcm2712") },
+        @{ Rel = "overlays/bcm2712d0.dtbo";  Leaf = "bcm2712d0.dtbo";  Min = 256; Max = 65536; Markers = @("brcm,bcm2712") }
+    )
+    foreach ($spec in $overlaySpecs) {
+        $dstOv = Join-Path $ovDir $spec.Leaf
+        $tmpOv = Join-Path $env:TEMP "rasputwin_$($spec.Leaf)"
+        Remove-Item -LiteralPath $tmpOv -Force -ErrorAction SilentlyContinue
+        $fetchedOv = $false
+        foreach ($baseUrl in $baseUrls) {
+            & C:\Windows\System32\curl.exe -sL --fail --retry 3 -o $tmpOv "$baseUrl/$($spec.Rel)"
+            if ($LASTEXITCODE -eq 0 -and (Test-ValidFdtBlob -Path $tmpOv -MinBytes $spec.Min -MaxBytes $spec.Max -RequiredMarkers $spec.Markers)) {
+                Move-Item -LiteralPath $tmpOv -Destination $dstOv -Force
+                $fetchedOv = $true
+                break
+            }
+            Remove-Item -LiteralPath $tmpOv -Force -ErrorAction SilentlyContinue
+        }
+        if (-not $fetchedOv) {
+            if (Test-ValidFdtBlob -Path $dstOv -MinBytes $spec.Min -MaxBytes $spec.Max -RequiredMarkers $spec.Markers) {
+                Write-Host "  Using valid cached overlays/$($spec.Leaf)" -ForegroundColor Yellow
+            } else {
+                throw "Failed to download or validate '$($spec.Rel)' from github.com/raspberrypi/firmware"
+            }
+        } else {
+            Write-Host "  Verified overlays/$($spec.Leaf) ($((Get-Item -LiteralPath $dstOv).Length) bytes, FDT 0xD00DFEED)" -ForegroundColor Green
+        }
+    }
+
+    $dstLic = Join-Path $dtbDir "COPYING.linux"
+    $tmpLic = Join-Path $env:TEMP "rasputwin_COPYING.linux"
+    Remove-Item -LiteralPath $tmpLic -Force -ErrorAction SilentlyContinue
+    foreach ($baseUrl in $baseUrls) {
+        & C:\Windows\System32\curl.exe -sL --fail --retry 2 -o $tmpLic "$baseUrl/COPYING.linux"
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $tmpLic)) {
+            $licItem = Get-Item -LiteralPath $tmpLic
+            if ($licItem.Length -ge 1024 -and $licItem.Length -le 131072) {
+                $licTxt = Get-Content -LiteralPath $tmpLic -Raw -Encoding UTF8
+                if ($licTxt -match "GNU GENERAL PUBLIC LICENSE") {
+                    Move-Item -LiteralPath $tmpLic -Destination $dstLic -Force
+                    break
+                }
+            }
+        }
+        Remove-Item -LiteralPath $tmpLic -Force -ErrorAction SilentlyContinue
+    }
+
     return $dtbDir
+}
+
+function Copy-StagedRpi5Firmware {
+    param(
+        [Parameter(Mandatory = $true)][string]$BundleUefiDir,
+        [Parameter(Mandatory = $true)][string]$DtbCacheDir,
+        [Parameter(Mandatory = $true)][string]$DestDir
+    )
+    $destOv = Join-Path $DestDir "overlays"
+    New-Item -ItemType Directory -Path $DestDir, $destOv -Force | Out-Null
+
+    Copy-Item -LiteralPath (Join-Path $BundleUefiDir "RPI_EFI.fd") -Destination (Join-Path $DestDir "RPI_EFI.fd") -Force
+    Copy-Item -LiteralPath (Join-Path $BundleUefiDir "config.txt") -Destination (Join-Path $DestDir "config.txt") -Force
+
+    $dtbs = @(Get-ChildItem -LiteralPath $DtbCacheDir -Filter "bcm2712*.dtb" -File)
+    if ($dtbs.Count -eq 0) {
+        throw "No staged bcm2712*.dtb files found in $DtbCacheDir"
+    }
+    foreach ($dtb in $dtbs) {
+        Copy-Item -LiteralPath $dtb.FullName -Destination (Join-Path $DestDir $dtb.Name) -Force
+    }
+
+    $licPath = Join-Path $DtbCacheDir "COPYING.linux"
+    if (Test-Path -LiteralPath $licPath) {
+        Copy-Item -LiteralPath $licPath -Destination (Join-Path $DestDir "COPYING.linux") -Force
+    }
+
+    $srcOvDir = Join-Path $DtbCacheDir "overlays"
+    if (Test-Path -LiteralPath $srcOvDir) {
+        Get-ChildItem -LiteralPath $srcOvDir -File | ForEach-Object {
+            Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $destOv $_.Name) -Force
+        }
+    }
+
+    # Always write first-party nospi10.dtbo last so it remains authoritative
+    Copy-Item -LiteralPath (Join-Path $BundleUefiDir "overlays\nospi10.dtbo") -Destination (Join-Path $destOv "nospi10.dtbo") -Force
 }
 
 function Ensure-DirectoryClean {
@@ -1313,12 +1468,7 @@ try {
             Invoke-Checked "reg.exe" @("unload", "HKLM\TempPeSys")
         }
 
-        New-Item -ItemType Directory -Path "$mntBoot\RasPutWin\Firmware\overlays" -Force | Out-Null
-        Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$mntBoot\RasPutWin\Firmware\RPI_EFI.fd" -Force
-        Copy-Item "$BundleDir\uefi\config.txt" "$mntBoot\RasPutWin\Firmware\config.txt" -Force
-        Copy-Item "$rpi5DtbDir\bcm2712-rpi-5-b.dtb" "$mntBoot\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" -Force
-        Copy-Item "$rpi5DtbDir\bcm2712d0-rpi-5-b.dtb" "$mntBoot\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
-        Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$mntBoot\RasPutWin\Firmware\overlays\nospi10.dtbo" -Force
+        Copy-StagedRpi5Firmware -BundleUefiDir "$BundleDir\uefi" -DtbCacheDir $rpi5DtbDir -DestDir "$mntBoot\RasPutWin\Firmware"
 
         Copy-Item "$BundleDir\tools\rasputwin_pe_launcher.exe" "$mntBoot\Windows\System32\rasputwin_pe_launcher.exe" -Force
         $winpeshlIni = "[LaunchApps]`r`n%SYSTEMROOT%\System32\rasputwin_pe_launcher.exe`r`n"
@@ -1392,10 +1542,10 @@ echo Configuring UEFI boot partition S:\...
 if exist "X:\RasPutWin\Firmware\RPI_EFI.fd" (
     copy /Y "X:\RasPutWin\Firmware\RPI_EFI.fd" "S:\RPI_EFI.fd" >nul
     copy /Y "X:\RasPutWin\Firmware\config.txt" "S:\config.txt" >nul
-    if exist "X:\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" copy /Y "X:\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" "S:\bcm2712-rpi-5-b.dtb" >nul
-    if exist "X:\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" copy /Y "X:\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" "S:\bcm2712d0-rpi-5-b.dtb" >nul
+    for %%F in ("X:\RasPutWin\Firmware\bcm2712*.dtb") do copy /Y "%%~fF" "S:\%%~nxF" >nul
+    if exist "X:\RasPutWin\Firmware\COPYING.linux" copy /Y "X:\RasPutWin\Firmware\COPYING.linux" "S:\COPYING.linux" >nul
     if not exist "S:\overlays" mkdir "S:\overlays"
-    if exist "X:\RasPutWin\Firmware\overlays\nospi10.dtbo" copy /Y "X:\RasPutWin\Firmware\overlays\nospi10.dtbo" "S:\overlays\nospi10.dtbo" >nul
+    for %%O in ("X:\RasPutWin\Firmware\overlays\*") do copy /Y "%%~fO" "S:\overlays\%%~nxO" >nul
 )
 W:\Windows\System32\bcdboot.exe W:\Windows /s S: /f UEFI
 if errorlevel 1 (
@@ -1488,11 +1638,7 @@ exit /b 0
         Copy-Item "$BundleDir\tools\rasputwin_config.exe" "$osProgRas\rasputwin_config.exe" -Force
         Copy-Item "$BundleDir\tools\rasputwin_config.exe" "$osRas\rasputwin_config.exe" -Force
         Copy-Item "$BundleDir\tools\rasputwin_diag.exe" "$osRas\rasputwin_diag.exe" -Force
-        Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$osRas\Firmware\RPI_EFI.fd" -Force
-        Copy-Item "$BundleDir\uefi\config.txt" "$osRas\Firmware\config.txt" -Force
-        Copy-Item "$rpi5DtbDir\bcm2712-rpi-5-b.dtb" "$osRas\Firmware\bcm2712-rpi-5-b.dtb" -Force
-        Copy-Item "$rpi5DtbDir\bcm2712d0-rpi-5-b.dtb" "$osRas\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
-        Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$osRas\Firmware\overlays\nospi10.dtbo" -Force
+        Copy-StagedRpi5Firmware -BundleUefiDir "$BundleDir\uefi" -DtbCacheDir $rpi5DtbDir -DestDir "$osRas\Firmware"
         if ($EnableLabRemoteAccess) {
             New-Item -ItemType Directory -Path "$osRas\OpenSSH-ARM64" -Force | Out-Null
             Expand-Archive -Path "$BundleDir\tools\OpenSSH-ARM64.zip" -DestinationPath "$osRas\OpenSSH-ARM64" -Force
@@ -1648,17 +1794,19 @@ try {
         if (Test-Path "$espLetter\EFI") {
             Copy-Item "$rasRoot\Firmware\RPI_EFI.fd" "$espLetter\RPI_EFI.fd" -Force
             Copy-Item "$rasRoot\Firmware\config.txt" "$espLetter\config.txt" -Force
-            if (Test-Path "$rasRoot\Firmware\bcm2712-rpi-5-b.dtb") {
-                Copy-Item "$rasRoot\Firmware\bcm2712-rpi-5-b.dtb" "$espLetter\bcm2712-rpi-5-b.dtb" -Force
+            Get-ChildItem -Path "$rasRoot\Firmware" -Filter "bcm2712*.dtb" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $espLetter $_.Name) -Force
             }
-            if (Test-Path "$rasRoot\Firmware\bcm2712d0-rpi-5-b.dtb") {
-                Copy-Item "$rasRoot\Firmware\bcm2712d0-rpi-5-b.dtb" "$espLetter\bcm2712d0-rpi-5-b.dtb" -Force
+            if (Test-Path "$rasRoot\Firmware\COPYING.linux") {
+                Copy-Item "$rasRoot\Firmware\COPYING.linux" "$espLetter\COPYING.linux" -Force
             }
-            if (Test-Path "$rasRoot\Firmware\overlays\nospi10.dtbo") {
+            if (Test-Path "$rasRoot\Firmware\overlays") {
                 New-Item -ItemType Directory -Path "$espLetter\overlays" -Force | Out-Null
-                Copy-Item "$rasRoot\Firmware\overlays\nospi10.dtbo" "$espLetter\overlays\nospi10.dtbo" -Force
+                Get-ChildItem -Path "$rasRoot\Firmware\overlays" -File -ErrorAction SilentlyContinue | ForEach-Object {
+                    Copy-Item -LiteralPath $_.FullName -Destination (Join-Path "$espLetter\overlays" $_.Name) -Force
+                }
             }
-            Write-FbLog "Synced RPI_EFI.fd + config.txt + bcm2712/bcm2712d0 DTBs onto ESP ($espLetter)"
+            Write-FbLog "Synced RPI_EFI.fd + config.txt + bcm2712*.dtb + overlays onto ESP ($espLetter)"
         }
         & mountvol.exe $espLetter /D 2>$null | Out-Null
     }
@@ -1769,12 +1917,7 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
             Copy-Item "$mediaRoot\$fileName" -Destination "$bootRoot\$fileName" -Force
         }
     }
-    Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$bootRoot\RPI_EFI.fd" -Force
-    Copy-Item "$BundleDir\uefi\config.txt" "$bootRoot\config.txt" -Force
-    Copy-Item "$rpi5DtbDir\bcm2712-rpi-5-b.dtb" "$bootRoot\bcm2712-rpi-5-b.dtb" -Force
-    Copy-Item "$rpi5DtbDir\bcm2712d0-rpi-5-b.dtb" "$bootRoot\bcm2712d0-rpi-5-b.dtb" -Force
-    New-Item -ItemType Directory -Path "$bootRoot\overlays" -Force | Out-Null
-    Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$bootRoot\overlays\nospi10.dtbo" -Force
+    Copy-StagedRpi5Firmware -BundleUefiDir "$BundleDir\uefi" -DtbCacheDir $rpi5DtbDir -DestDir $bootRoot
     Copy-Item "$WorkDir\Install-ToUsbSsd.cmd" "$bootRoot\Install-ToUsbSsd.cmd" -Force
 
     New-Item -ItemType Directory -Path "$bootRoot\sources" -Force | Out-Null
@@ -1819,11 +1962,7 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
         New-Item -ItemType Directory -Path "$setupRoot\RasPutWin\Drivers\rtl8156-arm64" -Force | Out-Null
         Copy-Item "$cachedRtlDir\*" "$setupRoot\RasPutWin\Drivers\rtl8156-arm64\" -Recurse -Force
     }
-    Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$setupRoot\RasPutWin\Firmware\RPI_EFI.fd" -Force
-    Copy-Item "$BundleDir\uefi\config.txt" "$setupRoot\RasPutWin\Firmware\config.txt" -Force
-    Copy-Item "$rpi5DtbDir\bcm2712-rpi-5-b.dtb" "$setupRoot\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" -Force
-    Copy-Item "$rpi5DtbDir\bcm2712d0-rpi-5-b.dtb" "$setupRoot\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
-    Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$setupRoot\RasPutWin\Firmware\overlays\nospi10.dtbo" -Force
+    Copy-StagedRpi5Firmware -BundleUefiDir "$BundleDir\uefi" -DtbCacheDir $rpi5DtbDir -DestDir "$setupRoot\RasPutWin\Firmware"
     Copy-Item "$BundleDir\tools\rasputwin_config.exe" "$setupRoot\RasPutWin\Tools\rasputwin_config.exe" -Force
     Copy-Item "$BundleDir\tools\rasputwin_diag.exe" "$setupRoot\RasPutWin\Tools\rasputwin_diag.exe" -Force
     if (Test-Path "$BundleDir\tools\Update-Drivers-Live.cmd") {
@@ -1838,8 +1977,13 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
     Start-Sleep -Seconds 2
 
     Write-Host "=== USB Verification ==="
-    Get-Item "$bootRoot\RPI_EFI.fd", "$bootRoot\config.txt", "$bootRoot\bcm2712-rpi-5-b.dtb", "$bootRoot\bcm2712d0-rpi-5-b.dtb", "$bootRoot\EFI\Boot\bootaa64.efi", "$bootRoot\EFI\Boot\winpe_bootaa64.efi", "$bootRoot\sources\boot.wim", "$setupRoot\sources\install.wim", "$setupRoot\sources\ei.cfg" |
-        Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
+    $verifyItems = @(
+        Get-Item "$bootRoot\RPI_EFI.fd", "$bootRoot\config.txt"
+        Get-ChildItem "$bootRoot" -Filter "bcm2712*.dtb" -File
+        Get-ChildItem "$bootRoot\overlays" -File
+        Get-Item "$bootRoot\EFI\Boot\bootaa64.efi", "$bootRoot\EFI\Boot\winpe_bootaa64.efi", "$bootRoot\sources\boot.wim", "$setupRoot\sources\install.wim", "$setupRoot\sources\ei.cfg"
+    )
+    $verifyItems | Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
     Write-Host "=== BCD ($bootRoot\efi\microsoft\boot\bcd) ==="
     & bcdedit.exe /store "$bootRoot\efi\microsoft\boot\bcd" /enum all | Out-String | Write-Host
     Write-Host "SUCCESS! Bootable Windows 11 GA ARM64 USB Installer is ready on Disk $($targetUsb.Number)."

@@ -72,9 +72,9 @@ UEFI, ACPI, and ARM SMC / TPM 2.0 CRB interfaces (`ACPI\MSFT0101`). It is built 
    - **Complete Corresponding Source in Tree:** `firmware/third_party/wolfssl/` (together with `firmware/third_party/ms-tpm-20-ref/`, `firmware/third_party/arm-trusted-firmware/`, and `firmware/ftpm-el3/`, providing 100% offline reproducible source for `BL31`; full GPLv3 text at `firmware/third_party/wolfssl/COPYING` and `LICENSING`).
    - **License:** `GPL-3.0-or-later` (compiled into `libftpm_el3.a` and linked solely inside the standalone EL3 Secure Monitor `BL31` binary embedded in `firmware/out/RPI_EFI.fd`; zero wolfSSL code is used in or linked with any Windows kernel or user-mode driver).
    - **Copyright:** Copyright (C) 2006-2026 wolfSSL Inc.
-5. **Raspberry Pi 5 Device Tree Blobs (`bcm2712-rpi-5-b.dtb` & `bcm2712d0-rpi-5-b.dtb` — Downloaded Dynamically, Not Redistributed):**
-   - **Upstream:** https://github.com/raspberrypi/firmware (`stable` branch)
-   - **Distribution Note:** Precompiled `.dtb` files are **not** hosted in this repository or redistributed in RasPutWin release archives; `tools/windows/build_rasputwin_media.ps1` (and `Update-Drivers-Live.cmd`) downloads and structurally validates them directly onto the user's machine from `github.com/raspberrypi/firmware`. The companion `overlays/nospi10.dtbo` is compiled from first-party `BSD-2-Clause-Patent` source (`firmware/overlays/nospi10.dts`).
+5. **BCM2712 Device Tree Blobs (`bcm2712*.dtb`, `overlays/overlay_map.dtb`, `overlays/bcm2712d0.dtbo` — Downloaded Dynamically, Not Redistributed):**
+   - **Upstream:** https://github.com/raspberrypi/firmware (`stable` branch, accompanied by `COPYING.linux` on the target ESP)
+   - **Distribution Note:** Precompiled `.dtb` / upstream `.dtbo` files are **not** hosted in this repository or redistributed in RasPutWin release archives; `tools/windows/build_rasputwin_media.ps1` and `tools/windows/Update-Drivers-Live.cmd` dynamically discover all `bcm2712*.dtb` files (Pi 5 `C1`/`D0`, Pi 500, CM5/CM5 Lite) plus `overlay_map.dtb` and `bcm2712d0.dtbo`, validate their FDT headers, and download them directly onto the user's machine from `github.com/raspberrypi/firmware`. The companion `overlays/nospi10.dtbo` is compiled from first-party `BSD-2-Clause-Patent` source (`firmware/overlays/nospi10.dts`).
 
 ---
 

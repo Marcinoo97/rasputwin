@@ -522,7 +522,7 @@ def generate_release_notes(
         f"| **`RPI_EFI.fd`** | `{fw['uefi_version']}` | EDK2 (`{fw['edk2_sha']}`) + `edk2-platforms` (`{fw['edk2_platforms_sha']}`) + `edk2-non-osi` (`{fw['edk2_non_osi_sha']}`); ACPI CPPC, Secure Boot, SPI NVRAM |",
         f"| **ARM Trusted Firmware-A (`BL31`)** | `{fw['tfa_ver']}` (`{fw['tfa_sha']}`) | Embedded in `RPI_EFI.fd` (`PLAT=rpi5`, PCIe SMC + EL3 fTPM) |",
         f"| **EL3 Firmware TPM 2.0 (`MSFT0101`)** | `ms-tpm-20-ref {fw['tpm_tag']}` (`{fw['tpm_sha']}`) | Bare-metal `wolfCrypt` / `wolfSSL {fw['wolf_ver']}` (`{fw['wolf_sha']}`) |",
-        "| **SPI NVRAM Overlay & DTBs** | `nospi10.dtbo` *(bundled)*; `bcm2712*.dtb` *(dynamic)* | First-party `nospi10.dtbo` reserves SPI0 NOR flash; `C1`/`D0` DTBs fetched from `raspberrypi/firmware` (`stable`) |",
+        "| **SPI NVRAM Overlay & DTBs** | `nospi10.dtbo` *(bundled)*; `bcm2712*.dtb` *(dynamic)* | First-party `nospi10.dtbo` reserves SPI0 NOR flash; Pi 5 (`C1`/`D0`), Pi 500 & CM5 DTBs + `overlay_map.dtb` fetched dynamically from `raspberrypi/firmware` (`stable`) |",
         f"| **CYW43455 Wi-Fi & BT Firmware** | `{fw['cyw_ver']}` | {cyw_detail}; `cyfmac43455-sdio.clm_blob` & `BCM4345C0.hcd` |",
         "",
         "### Apps, User-Mode Graphics & Boot Utilities",
