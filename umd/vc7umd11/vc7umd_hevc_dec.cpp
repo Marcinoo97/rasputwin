@@ -1135,6 +1135,7 @@ static VOID DestroyHevcDecoderInternal(VC7_UMD_DEVICE *Dev, VC7_UMD_HEVC_DECODER
     if (Dev && Dec->hHevcFence != 0) {
         for (VC7_UMD_RESOURCE *r = Dev->HevcDpbListHead; r != NULL; r = r->HevcDpbNext) {
             if (r->LastHevcFence == Dec->hHevcFence) {
+                r->LastHevcContext    = NULL;
                 r->LastHevcFence      = 0;
                 r->LastHevcFenceCpuVa = NULL;
                 r->LastHevcWriteFence = 0ull;
@@ -2019,6 +2020,7 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     }
 
     /* Record cross-engine fence & bump slice generation on target DPB resource */
+    outRes->LastHevcContext    = dec->hHevcContext;
     outRes->LastHevcFence      = dec->hHevcFence;
     outRes->LastHevcFenceCpuVa = dec->pHevcFenceCpuVa;
     outRes->LastHevcWriteFence = fenceVal;

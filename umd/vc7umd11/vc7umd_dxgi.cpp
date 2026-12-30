@@ -43,7 +43,9 @@ static HRESULT PresentCommon(
     VC7_UMD_RESOURCE *DstRes,
     UINT32 DstSub,
     VOID *pDXGIContext,
-    DXGI_DDI_PRESENT_FLAGS Flags)
+    DXGI_DDI_PRESENT_FLAGS Flags,
+    const RECT *pDirtyRects,
+    UINT DirtyRectCount)
 {
     if (!Dev) {
         return E_INVALIDARG;
@@ -65,12 +67,73 @@ static HRESULT PresentCommon(
      * In WDDM 2.x, Flip presents have hDstResource == 0 (or == hSrc) and dxgkrnl
      * invokes DxgkDdiSetVidPnSourceAddress after hContext drains.
      * Blt presents supply a distinct hDstResource (e.g. windowed swapchain or DWM
-     * staging copy); perform the GPU blit on Node 0 before calling pfnPresentCb.
+     * staging copy); honor DXGI Present1 pDirtyRects when matching dimensions so
+     * partial Chrome/DWM updates only DMA dirty regions instead of full-frame surfaces.
      */
     if (SrcRes && DstRes && DstRes != SrcRes && (Flags.Blt || !Flags.Flip)) {
-        HRESULT hrBlit = Vc7UmdGpuBlitSubresource(
-            Dev, DstRes, DstSub, NULL, SrcRes, SrcSub, NULL,
-            DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+        HRESULT hrBlit = S_OK;
+        if (DirtyRectCount > 0u && pDirtyRects != NULL &&
+            SrcRes->Width > 0u && SrcRes->Height > 0u &&
+            SrcRes->Width == DstRes->Width && SrcRes->Height == DstRes->Height) {
+            LONG maxW = (LONG)SrcRes->Width;
+            LONG maxH = (LONG)SrcRes->Height;
+            UINT64 fullArea  = (UINT64)SrcRes->Width * (UINT64)SrcRes->Height;
+            UINT64 sumArea   = 0ull;
+            UINT32 validCnt  = 0u;
+            D3D10_DDI_RECT clipped[8];
+            D3D10_DDI_RECT unionR = { maxW, maxH, 0, 0 };
+
+            for (UINT r = 0u; r < DirtyRectCount; ++r) {
+                LONG l = (pDirtyRects[r].left   > 0)    ? pDirtyRects[r].left   : 0;
+                LONG t = (pDirtyRects[r].top    > 0)    ? pDirtyRects[r].top    : 0;
+                LONG ri = (pDirtyRects[r].right  < maxW) ? pDirtyRects[r].right  : maxW;
+                LONG b = (pDirtyRects[r].bottom < maxH) ? pDirtyRects[r].bottom : maxH;
+                if (l >= ri || t >= b) {
+                    continue;
+                }
+                sumArea += (UINT64)(ri - l) * (UINT64)(b - t);
+                if (l  < unionR.left)   unionR.left   = l;
+                if (t  < unionR.top)    unionR.top    = t;
+                if (ri > unionR.right)  unionR.right  = ri;
+                if (b  > unionR.bottom) unionR.bottom = b;
+                if (validCnt < 8u) {
+                    clipped[validCnt].left   = l;
+                    clipped[validCnt].top    = t;
+                    clipped[validCnt].right  = ri;
+                    clipped[validCnt].bottom = b;
+                }
+                validCnt++;
+            }
+
+            if (validCnt == 0u) {
+                hrBlit = S_OK;
+            } else if (validCnt <= 8u && sumArea * 4ull < fullArea * 3ull) {
+                for (UINT32 k = 0u; k < validCnt; ++k) {
+                    hrBlit = Vc7UmdGpuBlitSubresource(
+                        Dev, DstRes, DstSub, &clipped[k], SrcRes, SrcSub, &clipped[k],
+                        DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+                    if (FAILED(hrBlit)) {
+                        break;
+                    }
+                }
+            } else {
+                UINT64 unionArea = (UINT64)(unionR.right - unionR.left) *
+                                   (UINT64)(unionR.bottom - unionR.top);
+                if (unionArea * 4ull < fullArea * 3ull) {
+                    hrBlit = Vc7UmdGpuBlitSubresource(
+                        Dev, DstRes, DstSub, &unionR, SrcRes, SrcSub, &unionR,
+                        DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+                } else {
+                    hrBlit = Vc7UmdGpuBlitSubresource(
+                        Dev, DstRes, DstSub, NULL, SrcRes, SrcSub, NULL,
+                        DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+                }
+            }
+        } else {
+            hrBlit = Vc7UmdGpuBlitSubresource(
+                Dev, DstRes, DstSub, NULL, SrcRes, SrcSub, NULL,
+                DXGI_DDI_MODE_ROTATION_IDENTITY, FALSE, TRUE);
+        }
         if (FAILED(hrBlit)) {
             return hrBlit;
         }
@@ -103,7 +166,7 @@ static HRESULT __stdcall Vc7DxgiPresent(DXGI_DDI_ARG_PRESENT *p)
     VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->hSurfaceToPresent);
     VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
     return PresentCommon(dev, src, p->SrcSubResourceIndex, dst, p->DstSubResourceIndex,
-                         p->pDXGIContext, p->Flags);
+                         p->pDXGIContext, p->Flags, NULL, 0u);
 }
 
 static HRESULT __stdcall Vc7DxgiPresent1(DXGI_DDI_ARG_PRESENT1 *p)
@@ -119,7 +182,7 @@ static HRESULT __stdcall Vc7DxgiPresent1(DXGI_DDI_ARG_PRESENT1 *p)
     VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
     p->BackBufferMultiplicity = 1u;
     return PresentCommon(dev, src, srcSub, dst, p->DstSubResourceIndex,
-                         p->pDXGIContext, p->Flags);
+                         p->pDXGIContext, p->Flags, p->pDirtyRects, p->DirtyRects);
 }
 
 static HRESULT __stdcall Vc7DxgiPresent1_6_1(DXGI1_6_1_DDI_ARG_PRESENT *p)
@@ -135,7 +198,7 @@ static HRESULT __stdcall Vc7DxgiPresent1_6_1(DXGI1_6_1_DDI_ARG_PRESENT *p)
     VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->hDstResource);
     p->BackBufferMultiplicity = 1u;
     return PresentCommon(dev, src, srcSub, dst, p->DstSubResourceIndex,
-                         p->pDXGIContext, p->Flags);
+                         p->pDXGIContext, p->Flags, p->pDirtyRects, p->DirtyRects);
 }
 
 static HRESULT __stdcall Vc7DxgiBlt(DXGI_DDI_ARG_BLT *p)
@@ -259,6 +322,7 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
         dst->SandSliceBindBytes      = src->SandSliceBindBytes;
         dst->IsHevcDpb               = src->IsHevcDpb;
         dst->HevcAllocSlot           = src->HevcAllocSlot;
+        dst->LastHevcContext         = src->LastHevcContext;
         dst->LastHevcFence           = src->LastHevcFence;
         dst->LastHevcFenceCpuVa      = src->LastHevcFenceCpuVa;
         dst->LastHevcWriteFence      = src->LastHevcWriteFence;
@@ -275,6 +339,7 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
         dst->StencilNonZero          = src->StencilNonZero;
         dst->CpuCacheDirty           = src->CpuCacheDirty;
         dst->GpuWroteNeedsCacheInval = src->GpuWroteNeedsCacheInval;
+        dst->DirtySubresource        = src->DirtySubresource;
     };
 
     VC7_UMD_RESOURCE saved0;
@@ -533,9 +598,13 @@ static HRESULT PresentMpo1Common(
 
     DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO  planeInfos[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
     DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO *pPlaneInfos[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
-    HANDLE                                 ctxHandles[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    HANDLE                                 ctxHandles[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS][2];
     D3DKMT_HANDLE                          allocHandles[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    BOOL canAsyncMpo1 = (Dev->HasDXGICallbacks &&
+                         Dev->Interface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+                         Dev->DXGICallbacks.pfnPresentMultiplaneOverlay1Cb != NULL);
     memset(planeInfos, 0, sizeof(planeInfos));
+    memset(ctxHandles, 0, sizeof(ctxHandles));
 
     for (UINT i = 0u; i < PresentPlaneCount && pPresentPlanes != NULL; ++i) {
         pPlaneInfos[i] = &planeInfos[i];
@@ -544,15 +613,36 @@ static HRESULT PresentMpo1Common(
         }
         VC7_UMD_RESOURCE *res = ResourceFromDxgi(pPresentPlanes[i].hResource);
         if (res) {
+            UINT32 subIdx = pPresentPlanes[i].SubResourceIndex;
+            BOOL attachHevcCtx = FALSE;
             Vc7UmdMaterializePendingClear(Dev, res);
             if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
-                (void)Vc7UmdWaitHevcFenceCpu(Dev, res, pPresentPlanes[i].SubResourceIndex);
+                UINT64 targetVal = (subIdx < VC7_UMD_MAX_HEVC_DPB_SLICES)
+                    ? res->SliceHevcFence[subIdx]
+                    : res->LastHevcWriteFence;
+                BOOL hevcPending = (targetVal > 0ull) &&
+                                   (!res->LastHevcFenceCpuVa || *res->LastHevcFenceCpuVa < targetVal);
+                if (hevcPending) {
+                    if (canAsyncMpo1 && res->LastHevcContext != NULL &&
+                        res->LastHevcContext != Dev->hContext) {
+                        /* BD-02: Hand Node 1's hHevcContext directly to VidSch via pContextList
+                         * so MPO flip queues behind Phase-2 SignalFence DMA_COMPLETED with 0 CPU spin! */
+                        attachHevcCtx = TRUE;
+                    } else {
+                        (void)Vc7UmdWaitHevcFenceCpu(Dev, res, subIdx);
+                    }
+                }
             }
             if (res->Bo.hAllocation != 0) {
-                ctxHandles[i]                 = Dev->hContext;
+                ctxHandles[i][0] = Dev->hContext;
+                if (attachHevcCtx) {
+                    ctxHandles[i][1]          = res->LastHevcContext;
+                    planeInfos[i].ContextCount = 2u;
+                } else {
+                    planeInfos[i].ContextCount = 1u;
+                }
                 allocHandles[i]               = res->Bo.hAllocation;
-                planeInfos[i].ContextCount    = 1u;
-                planeInfos[i].pContextList    = &ctxHandles[i];
+                planeInfos[i].pContextList    = &ctxHandles[i][0];
                 planeInfos[i].pAllocationList = &allocHandles[i];
             }
         }

@@ -1445,7 +1445,11 @@ Vc7Node0DpcProcess(
                 ULONGLONG rootPd         = job->RootPdPhys;
                 (VOID)InterlockedExchange(&Ext->Node0ActiveHw, VC7_NODE0_HW_NONE);
                 KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-                Vc7V3dFlushTmuWriteCache(Ext);
+                if (pkt.u.Cl.AuxTargetGpuVa != 0ULL) {
+                    Vc7V3dFlushCoreCaches(Ext);
+                } else {
+                    Vc7V3dFlushTmuWriteCache(Ext);
+                }
                 (VOID)InterlockedExchange(&Ext->OverflowNextChunk, 0);
                 if ((pkt.Flags & VC7_CMD_FLAG_DST_CACHED) != 0 &&
                     pkt.u.Cl.TargetGpuVa != 0 && pkt.u.Cl.TargetBytes > 0 && rootPd != 0) {

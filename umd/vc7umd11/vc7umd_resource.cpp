@@ -2732,13 +2732,21 @@ extern "C" VOID APIENTRY Vc7SetResourceMinLod(
  * ResourceMap / ResourceUnmap & Zero-Syscall DYNAMIC DISCARD Fast Path
  * ========================================================================= */
 
-extern "C" HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+extern "C" HRESULT Vc7UmdMaintainStagingCacheRange(
+    VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 ByteOffset, UINT64 ByteLength)
 {
     if (!Dev || !Res || !Dev->Adapter || !Dev->KTCallbacks.pfnEscapeCb) {
         return E_INVALIDARG;
     }
-    if (Res->Bo.Tier != Vc7TierCachedReadback || Res->Bo.SizeBytes == 0ull) {
+    if (Res->Bo.Tier != Vc7TierCachedReadback || Res->Bo.SizeBytes == 0ull || ByteLength == 0ull) {
         return S_OK;
+    }
+    if (ByteOffset >= Res->Bo.SizeBytes) {
+        return S_OK;
+    }
+    UINT64 maxLen = Res->Bo.SizeBytes - ByteOffset;
+    if (ByteLength > maxLen) {
+        ByteLength = maxLen;
     }
     HRESULT hr = LockResourceBo(Dev, &Res->Bo, FALSE);
     if (FAILED(hr) || !Res->Bo.CpuPtr) {
@@ -2759,8 +2767,8 @@ extern "C" HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOU
     escPkt.Version    = 1u;          /* VC7_ESCAPE_VERSION */
     escPkt.Op         = 12u;         /* Vc7EscapeUserCacheMaintain */
     escPkt.Flags      = 0u;
-    escPkt.UserVa     = (UINT64)(uintptr_t)Res->Bo.CpuPtr;
-    escPkt.ByteLength = Res->Bo.SizeBytes;
+    escPkt.UserVa     = (UINT64)(uintptr_t)((const UINT8 *)Res->Bo.CpuPtr + ByteOffset);
+    escPkt.ByteLength = ByteLength;
 
     D3DDDICB_ESCAPE esc;
     memset(&esc, 0, sizeof(esc));
@@ -2770,6 +2778,14 @@ extern "C" HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOU
     esc.hContext              = Dev->hContext;
 
     return Dev->KTCallbacks.pfnEscapeCb(Dev->Adapter->hRTAdapter.handle, &esc);
+}
+
+extern "C" HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Res) {
+        return E_INVALIDARG;
+    }
+    return Vc7UmdMaintainStagingCacheRange(Dev, Res, 0ull, Res->Bo.SizeBytes);
 }
 
 static void MarkDynamicBufferDirty(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *Res)
@@ -3195,7 +3211,12 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     res->MapRefCount++;
     res->MapWasWrite  = (MapType != D3D10_DDI_MAP_READ);
     if (res->MapWasWrite && res->Bo.Tier == Vc7TierCachedReadback) {
-        res->CpuCacheDirty = TRUE;
+        if (!res->CpuCacheDirty) {
+            res->CpuCacheDirty    = TRUE;
+            res->DirtySubresource = SubResource;
+        } else if (res->DirtySubresource != SubResource) {
+            res->DirtySubresource = 0xFFFFFFFFu;
+        }
     }
     if (res->MapWasWrite && isBuffer) {
         res->CbShadowValidBytes = (UINT32)res->SizeBytes;
@@ -3264,6 +3285,33 @@ extern "C" VOID APIENTRY Vc7ResourceUnmap(
 
     if (res->MapWasWrite) {
         ResourceWcBarrier();
+        /* Off-DPC PASSIVE_LEVEL cache clean for Tier-3 staging upload buffers (e.g. Chrome VP9/AV1/H.264):
+         * Cleaning CPU cache lines here on the worker thread clears CpuCacheDirty before GPU DMA
+         * submission so Node0Dpc on VSync/ISR CPU 1 never stalls running per-page DC CIVAC loops. */
+        if (res->MapRefCount == 1u &&
+            res->Bo.Tier == Vc7TierCachedReadback &&
+            res->CpuCacheDirty &&
+            res->Bo.CpuPtr != NULL) {
+            UINT64 cleanOff = 0ull;
+            UINT64 cleanLen = res->Bo.SizeBytes;
+            if (res->DirtySubresource != 0xFFFFFFFFu &&
+                res->Dimension != D3D10DDIRESOURCE_BUFFER &&
+                res->Dimension != D3D11DDIRESOURCE_BUFFEREX &&
+                res->IsLinear &&
+                res->MipLevels <= 1u &&
+                res->ArraySize > 1u &&
+                res->DepthPitch > 0u) {
+                UINT64 sliceOff = (UINT64)res->DirtySubresource * (UINT64)res->DepthPitch;
+                if (sliceOff < res->Bo.SizeBytes) {
+                    cleanOff = sliceOff;
+                    cleanLen = res->DepthPitch;
+                }
+            }
+            if (SUCCEEDED(Vc7UmdMaintainStagingCacheRange(dev, res, cleanOff, cleanLen))) {
+                res->CpuCacheDirty    = FALSE;
+                res->DirtySubresource = 0xFFFFFFFFu;
+            }
+        }
     }
     if (res->MapRefCount > 0u) {
         res->MapRefCount--;

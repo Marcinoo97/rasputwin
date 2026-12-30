@@ -2056,12 +2056,23 @@ static BOOL BuildStageResourceBindings(
 
                 const VC7_UMD_UAV *uav = Uavs ? Uavs[i] : NULL;
                 if (uav && uav->Magic == VC7_UMD_UAV_MAGIC && uav->Resource && uav->Resource->ActiveGpuVa != 0ull) {
-                    if (!EnsureLiveBufferVa(Dev, uav->Resource, Arena)) {
+                    VC7_UMD_RESOURCE *ures = uav->Resource;
+                    if (!EnsureLiveBufferVa(Dev, ures, Arena)) {
                         return FALSE;
                     }
-                    OutBindings->SsboGpuVa[i]     = (UINT32)(uav->Resource->ActiveGpuVa + uav->ByteOffset);
-                    OutBindings->SsboSize[i]      = uav->ByteSize;
-                    uav->Resource->LastWriteFence = pendingFence;
+                    if (ures->Bo.Tier == Vc7TierCachedReadback) {
+                        if (ures->CpuCacheDirty && SUCCEEDED(Vc7UmdMaintainStagingCache(Dev, ures))) {
+                            ures->CpuCacheDirty    = FALSE;
+                            ures->DirtySubresource = 0xFFFFFFFFu;
+                        }
+                        ures->GpuWroteNeedsCacheInval = TRUE;
+                    }
+                    if (ures->IsLinear) {
+                        ures->ShadowUifDirty = TRUE;
+                    }
+                    OutBindings->SsboGpuVa[i] = (UINT32)(ures->ActiveGpuVa + uav->ByteOffset);
+                    OutBindings->SsboSize[i]  = uav->ByteSize;
+                    ures->LastWriteFence      = pendingFence;
                 } else {
                     OutBindings->SsboGpuVa[i] = dummyZeroVa;
                     OutBindings->SsboSize[i]  = 256u;
@@ -2354,6 +2365,21 @@ static void EmitDrawCommon(
                     if (Vc7V3dPassEmitDraw(&hotAp->Builder, &draw)) {
                         draw.PipelineClean = false;
                         draw.AttrsClean    = false;
+                        if (hotProg->Graphics.Fs.SsboCount > 0u) {
+                            for (UINT32 u = 0u; u < VC7_UMD_MAX_UAV_SLOTS; ++u) {
+                                VC7_UMD_UAV *ou = Dev->State.OmUavs[u];
+                                if (ou && ou->Magic == VC7_UMD_UAV_MAGIC && ou->Resource &&
+                                    ou->Resource->ActiveGpuVa != 0ull) {
+                                    ou->Resource->LastWriteFence = pendingFence;
+                                    if (ou->Resource->Bo.Tier == Vc7TierCachedReadback) {
+                                        ou->Resource->GpuWroteNeedsCacheInval = TRUE;
+                                    }
+                                    if (hotAp->PsUavGpuVa == 0ull) {
+                                        hotAp->PsUavGpuVa = ou->Resource->ActiveGpuVa + ou->ByteOffset;
+                                    }
+                                }
+                            }
+                        }
                         hotAp->DrawCount++;
                         RecordOcclusionDraw(Dev);
                         Dev->DirtyFlags = 0u;
@@ -2751,6 +2777,16 @@ static void EmitDrawCommon(
         draw.AttrsClean    = false;
 
         if (!arenaExhausted && Vc7V3dPassEmitDraw(&ap->Builder, &draw)) {
+            if (prog->Graphics.Fs.SsboCount > 0u) {
+                for (UINT32 u = 0u; u < VC7_UMD_MAX_UAV_SLOTS; ++u) {
+                    VC7_UMD_UAV *ou = Dev->State.OmUavs[u];
+                    if (ou && ou->Magic == VC7_UMD_UAV_MAGIC && ou->Resource &&
+                        ou->Resource->ActiveGpuVa != 0ull && ap->PsUavGpuVa == 0ull) {
+                        ap->PsUavGpuVa = ou->Resource->ActiveGpuVa + ou->ByteOffset;
+                        break;
+                    }
+                }
+            }
             ap->DrawCount++;
             RecordOcclusionDraw(Dev);
             ap->ScratchDrawValid = TRUE;
@@ -2797,8 +2833,18 @@ static HRESULT TfuCopyLinearBytes(
     }
 
     UINT32 flags = 0u;
-    if (SrcRes->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_SRC_CACHED;
-    if (DstRes->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_DST_CACHED;
+    if (SrcRes->Bo.Tier == Vc7TierCachedReadback && SrcRes->CpuCacheDirty) {
+        if (SUCCEEDED(Vc7UmdMaintainStagingCache(Dev, SrcRes))) {
+            SrcRes->CpuCacheDirty    = FALSE;
+            SrcRes->DirtySubresource = 0xFFFFFFFFu;
+        } else {
+            flags |= VC7_CMD_FLAG_SRC_CACHED;
+        }
+    }
+    if (DstRes->Bo.Tier == Vc7TierCachedReadback) {
+        flags |= VC7_CMD_FLAG_DST_CACHED;
+        DstRes->GpuWroteNeedsCacheInval = TRUE;
+    }
 
     UINT64 remDwords = ByteCount / 4ull;
     UINT64 off = 0ull;
@@ -2871,6 +2917,9 @@ extern "C" HRESULT Vc7UmdEndPass(VC7_UMD_DEVICE *Dev)
     }
 
     ClampPacketTargetBytes(ap.RtRes[0], ap.RtMip[0], &pkt);
+    if (ap.PsUavGpuVa != 0ull) {
+        pkt.u.Cl.AuxTargetGpuVa = ap.PsUavGpuVa;
+    }
 
     HRESULT hr = Vc7UmdAppendPacket(Dev, &pkt);
     if (FAILED(hr)) {
@@ -3196,8 +3245,18 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
         ComputeLinearSubInfoLocal(DstRes, dstMip, dstLayer, &dstSubOff, &dstRp, NULL);
         if ((srcRp & 3u) == 0u && (dstRp & 3u) == 0u) {
             UINT32 flags = 0u;
-            if (SrcRes->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_SRC_CACHED;
-            if (DstRes->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_DST_CACHED;
+            if (SrcRes->Bo.Tier == Vc7TierCachedReadback && SrcRes->CpuCacheDirty) {
+                if (SUCCEEDED(Vc7UmdMaintainStagingCache(Dev, SrcRes))) {
+                    SrcRes->CpuCacheDirty    = FALSE;
+                    SrcRes->DirtySubresource = 0xFFFFFFFFu;
+                } else {
+                    flags |= VC7_CMD_FLAG_SRC_CACHED;
+                }
+            }
+            if (DstRes->Bo.Tier == Vc7TierCachedReadback) {
+                flags |= VC7_CMD_FLAG_DST_CACHED;
+                DstRes->GpuWroteNeedsCacheInval = TRUE;
+            }
             VC7_CMD_PACKET pkt;
             memset(&pkt, 0, sizeof(pkt));
             pkt.Opcode                  = Vc7CmdTfuBlit;
@@ -3618,14 +3677,22 @@ extern "C" VOID APIENTRY Vc7Dispatch(
     for (UINT32 i = 0u; i < VC7_UMD_MAX_UAV_SLOTS; ++i) {
         VC7_UMD_UAV *uav = dev->State.CsUavs[i];
         if (uav && uav->Magic == VC7_UMD_UAV_MAGIC && uav->Resource) {
-            if (outGpuVa == 0u) {
-                outGpuVa    = (UINT32)(uav->Resource->ActiveGpuVa + uav->ByteOffset);
-                outBytes    = uav->ByteSize;
-                outIsCached = (uav->Resource->Bo.Tier == Vc7TierCachedReadback);
+            VC7_UMD_RESOURCE *ures = uav->Resource;
+            if (ures->Bo.Tier == Vc7TierCachedReadback) {
+                if (ures->CpuCacheDirty && SUCCEEDED(Vc7UmdMaintainStagingCache(dev, ures))) {
+                    ures->CpuCacheDirty    = FALSE;
+                    ures->DirtySubresource = 0xFFFFFFFFu;
+                }
+                ures->GpuWroteNeedsCacheInval = TRUE;
             }
-            if (uav->Resource->IsLinear) {
-                uav->Resource->ShadowUifDirty = TRUE;
-                dev->DirtyFlags              |= VC7_DIRTY_SRV;
+            if (outGpuVa == 0u) {
+                outGpuVa    = (UINT32)(ures->ActiveGpuVa + uav->ByteOffset);
+                outBytes    = uav->ByteSize;
+                outIsCached = (ures->Bo.Tier == Vc7TierCachedReadback && ures->CpuCacheDirty);
+            }
+            if (ures->IsLinear) {
+                ures->ShadowUifDirty = TRUE;
+                dev->DirtyFlags     |= VC7_DIRTY_SRV;
             }
         }
     }
@@ -4355,8 +4422,18 @@ static BOOL CopyPlanarYuvRegion(
           Src->RowPitch | Dst->RowPitch | Src->Plane1PitchBytes | Dst->Plane1PitchBytes) & 3u) == 0u &&
         p0Bytes > 0u && copyH > 0u && p1Bytes > 0u && p1CopyH > 0u) {
         UINT32 flags = 0u;
-        if (Src->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_SRC_CACHED;
-        if (Dst->Bo.Tier == Vc7TierCachedReadback) flags |= VC7_CMD_FLAG_DST_CACHED;
+        if (Src->Bo.Tier == Vc7TierCachedReadback && Src->CpuCacheDirty) {
+            if (SUCCEEDED(Vc7UmdMaintainStagingCache(Dev, Src))) {
+                Src->CpuCacheDirty    = FALSE;
+                Src->DirtySubresource = 0xFFFFFFFFu;
+            } else {
+                flags |= VC7_CMD_FLAG_SRC_CACHED;
+            }
+        }
+        if (Dst->Bo.Tier == Vc7TierCachedReadback) {
+            flags |= VC7_CMD_FLAG_DST_CACHED;
+            Dst->GpuWroteNeedsCacheInval = TRUE;
+        }
 
         VC7_CMD_PACKET pktY;
         memset(&pktY, 0, sizeof(pktY));
@@ -4833,8 +4910,138 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
     }
 
     if (FAILED(LockBoLocal(dev, &res->Bo))) {
-        /* Shareable Segment-1 surfaces have CpuVisible=0: upload linear updates via Seg2 WC + GPU TFU */
+        /* Shareable Segment-1 surfaces have CpuVisible=0:
+         * Fast Path (BD-01): Sub-allocate only the updated sub-box directly from the persistent
+         * WC ring Arena (0 syscalls, 0 BO churn) and pipeline TFU DMA without stalling the GPU. */
         if (!isBuf && res->IsLinear && res->SizeBytes > 0ull) {
+            UINT32 mipsFast  = (res->MipLevels > 0u) ? res->MipLevels : 1u;
+            UINT32 mipFast   = DstSubresource % mipsFast;
+            UINT32 layerFast = DstSubresource / mipsFast;
+            UINT32 mwFast    = MinifyDim(res->Width, mipFast);
+            UINT32 mhFast    = MinifyDim(res->Height, mipFast);
+            UINT32 fx0       = pDstBox ? (UINT32)((pDstBox->left   > 0) ? pDstBox->left   : 0) : 0u;
+            UINT32 fy0       = pDstBox ? (UINT32)((pDstBox->top    > 0) ? pDstBox->top    : 0) : 0u;
+            UINT32 fx1       = pDstBox ? (UINT32)((pDstBox->right  > 0) ? pDstBox->right  : 0) : mwFast;
+            UINT32 fy1       = pDstBox ? (UINT32)((pDstBox->bottom > 0) ? pDstBox->bottom : 0) : mhFast;
+            if (fx1 > mwFast) fx1 = mwFast;
+            if (fy1 > mhFast) fy1 = mhFast;
+
+            if (fx0 < fx1 && fy0 < fy1 && dev->RingInitialized) {
+                UINT32 fbw = fx1 - fx0;
+                UINT32 fbh = fy1 - fy0;
+                const UINT8 *srcSliceFast = (const UINT8 *)pSysMemUP;
+
+                if (Vc7UmdIsPlanarYuvFormat(res->DxgiFormat)) {
+                    UINT32 plane0Bpp  = (res->DxgiFormat == DXGI_FORMAT_P010) ? 2u : 1u;
+                    UINT32 p0RowBytes = fbw * plane0Bpp;
+                    UINT32 p0DstXOff  = fx0 * plane0Bpp;
+                    UINT32 p1W        = fbw / 2u;
+                    UINT32 p1H        = fbh / 2u;
+                    UINT32 p1RowBytes = p1W * (plane0Bpp * 2u);
+                    UINT32 p1DstXOff  = (fx0 / 2u) * (plane0Bpp * 2u);
+                    if (((fx0 | fbw | fy0 | fbh) & 1u) == 0u &&
+                        ((p0RowBytes | p0DstXOff | p1RowBytes | p1DstXOff |
+                          res->RowPitch | res->Plane1PitchBytes) & 3u) == 0u &&
+                        p0RowBytes > 0u && p1RowBytes > 0u && p1H > 0u) {
+                        UINT32 yStagePitch  = AlignUp32(p0RowBytes, 64u);
+                        UINT32 uvStagePitch = AlignUp32(p1RowBytes, 64u);
+                        UINT64 yStageBytes  = AlignUp64((UINT64)yStagePitch * fbh, 64ull);
+                        UINT64 totalStage   = yStageBytes + (UINT64)uvStagePitch * p1H;
+                        if (totalStage <= 16ull * 1024ull * 1024ull) {
+                            UINT32 stageGpuVa = 0u;
+                            UINT8 *stagePtr   = Vc7UmdArenaAlloc(dev, (UINT32)totalStage, 64u, &stageGpuVa);
+                            if (stagePtr) {
+                                UINT32 srcRp = (RowPitch >= p0RowBytes) ? RowPitch : p0RowBytes;
+                                for (UINT32 y = 0u; y < fbh; ++y) {
+                                    memcpy(stagePtr + (SIZE_T)y * yStagePitch, srcSliceFast + (SIZE_T)y * srcRp, p0RowBytes);
+                                }
+                                const UINT8 *srcUV = srcSliceFast + (SIZE_T)fbh * srcRp;
+                                UINT8 *dstUV       = stagePtr + (SIZE_T)yStageBytes;
+                                for (UINT32 y = 0u; y < p1H; ++y) {
+                                    memcpy(dstUV + (SIZE_T)y * uvStagePitch, srcUV + (SIZE_T)y * srcRp, p1RowBytes);
+                                }
+                                DrawWcBarrier();
+
+                                UINT64 sliceBase = (UINT64)layerFast * (UINT64)res->DepthPitch;
+                                VC7_CMD_PACKET pktY, pktUV;
+                                memset(&pktY, 0, sizeof(pktY));
+                                pktY.Opcode                  = Vc7CmdTfuBlit;
+                                pktY.SizeBytes               = sizeof(pktY);
+                                pktY.u.TfuBlit.SrcGpuVa      = stageGpuVa;
+                                pktY.u.TfuBlit.DstGpuVa      = res->Bo.GpuVa + sliceBase + (UINT64)fy0 * res->RowPitch + p0DstXOff;
+                                pktY.u.TfuBlit.WidthPx       = p0RowBytes / 4u;
+                                pktY.u.TfuBlit.HeightPx      = fbh;
+                                pktY.u.TfuBlit.SrcPitchBytes = yStagePitch;
+                                pktY.u.TfuBlit.DstPitchBytes = res->RowPitch;
+
+                                memset(&pktUV, 0, sizeof(pktUV));
+                                pktUV.Opcode                  = Vc7CmdTfuBlit;
+                                pktUV.SizeBytes               = sizeof(pktUV);
+                                pktUV.u.TfuBlit.SrcGpuVa      = (UINT64)stageGpuVa + yStageBytes;
+                                pktUV.u.TfuBlit.DstGpuVa      = res->Bo.GpuVa + sliceBase + res->Plane1OffsetBytes +
+                                                                (UINT64)(fy0 / 2u) * res->Plane1PitchBytes + p1DstXOff;
+                                pktUV.u.TfuBlit.WidthPx       = p1RowBytes / 4u;
+                                pktUV.u.TfuBlit.HeightPx      = p1H;
+                                pktUV.u.TfuBlit.SrcPitchBytes = uvStagePitch;
+                                pktUV.u.TfuBlit.DstPitchBytes = res->Plane1PitchBytes;
+
+                                if (SUCCEEDED(Vc7UmdAppendPacket(dev, &pktY)) &&
+                                    SUCCEEDED(Vc7UmdAppendPacket(dev, &pktUV))) {
+                                    res->LastWriteFence = dev->NextFenceValue + 1ull;
+                                    res->ShadowUifDirty = TRUE;
+                                    dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    UINT32 blockBytes = 0u;
+                    BOOL isBc         = IsBcDxgiFormatLocal(res->DxgiFormat, &blockBytes);
+                    UINT32 bpp        = isBc ? 0u : Vc7UmdDxgiFormatBpp(res->DxgiFormat);
+                    if (!isBc && bpp == 0u) bpp = 4u;
+                    UINT64 subOff = 0ull;
+                    UINT32 dstRp  = 0u;
+                    ComputeLinearSubInfoLocal(res, mipFast, layerFast, &subOff, &dstRp, NULL);
+                    UINT32 rows     = isBc ? ((fbh + 3u) / 4u) : fbh;
+                    UINT32 rowBytes = isBc ? (((fbw + 3u) / 4u) * blockBytes) : (fbw * bpp);
+                    UINT32 xByteOff = isBc ? ((fx0 / 4u) * blockBytes) : (fx0 * bpp);
+                    UINT32 yRowOff  = isBc ? (fy0 / 4u) : fy0;
+                    if (rows > 0u && rowBytes > 0u && ((rowBytes | xByteOff | dstRp) & 3u) == 0u) {
+                        UINT32 stagePitch = AlignUp32(rowBytes, 64u);
+                        UINT64 totalStage = (UINT64)stagePitch * rows;
+                        if (totalStage <= 16ull * 1024ull * 1024ull) {
+                            UINT32 stageGpuVa = 0u;
+                            UINT8 *stagePtr   = Vc7UmdArenaAlloc(dev, (UINT32)totalStage, 64u, &stageGpuVa);
+                            if (stagePtr) {
+                                UINT32 srcRp = (RowPitch >= rowBytes) ? RowPitch : rowBytes;
+                                for (UINT32 y = 0u; y < rows; ++y) {
+                                    memcpy(stagePtr + (SIZE_T)y * stagePitch, srcSliceFast + (SIZE_T)y * srcRp, rowBytes);
+                                }
+                                DrawWcBarrier();
+
+                                VC7_CMD_PACKET pkt;
+                                memset(&pkt, 0, sizeof(pkt));
+                                pkt.Opcode                  = Vc7CmdTfuBlit;
+                                pkt.SizeBytes               = sizeof(pkt);
+                                pkt.u.TfuBlit.SrcGpuVa      = stageGpuVa;
+                                pkt.u.TfuBlit.DstGpuVa      = res->Bo.GpuVa + subOff + (UINT64)yRowOff * dstRp + xByteOff;
+                                pkt.u.TfuBlit.WidthPx       = rowBytes / 4u;
+                                pkt.u.TfuBlit.HeightPx      = rows;
+                                pkt.u.TfuBlit.SrcPitchBytes = stagePitch;
+                                pkt.u.TfuBlit.DstPitchBytes = dstRp;
+                                if (SUCCEEDED(Vc7UmdAppendPacket(dev, &pkt))) {
+                                    res->LastWriteFence = dev->NextFenceValue + 1ull;
+                                    res->ShadowUifDirty = TRUE;
+                                    dev->DirtyFlags    |= VC7_DIRTY_SRV;
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             UINT64 tmpBytes = (res->SizeBytes + 4095ull) & ~4095ull;
             VC7_UMD_RESOURCE tmpRes;
             memset(&tmpRes, 0, sizeof(tmpRes));
@@ -5050,6 +5257,10 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
     }
 
     DrawWcBarrier();
+    if (res->Bo.Tier == Vc7TierCachedReadback) {
+        res->CpuCacheDirty    = TRUE;
+        res->DirtySubresource = 0xFFFFFFFFu;
+    }
     if (!res->IsPrimary && !res->IsShared && res->Bo.SizeBytes <= (16ull * 1024ull * 1024ull)) {
         res->KeepBoLocked = TRUE;
     }

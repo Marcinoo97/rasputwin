@@ -2007,6 +2007,264 @@ cleanup:
     return (cullOk && a8Ok);
 }
 
+static BOOL TestWave1PipelineOptimizations(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
+{
+    BOOL uav4Ok   = FALSE;
+    BOOL seg1UpOk = FALSE;
+    BOOL stgUpOk  = FALSE;
+    BOOL dirtyOk  = FALSE;
+
+    /* 1. BD-01a: 4-slot Compute UAV (u0..u3) simultaneous write & _CCA=0 readback coherency */
+    {
+        const UINT elemCount = 64u;
+        const UINT byteSize  = elemCount * 4u;
+        ID3D11ComputeShader *cs4 = NULL;
+        ID3D11Buffer *uavBufs[4] = { NULL, NULL, NULL, NULL };
+        ID3D11UnorderedAccessView *uavs[4] = { NULL, NULL, NULL, NULL };
+        ID3D11Buffer *stgBuf = NULL;
+
+        if (SUCCEEDED(ID3D11Device_CreateComputeShader(
+                Dev, g_CsMultiUav4Dxbc, sizeof(g_CsMultiUav4Dxbc), NULL, &cs4))) {
+            D3D11_BUFFER_DESC bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.ByteWidth = byteSize;
+            bd.Usage     = D3D11_USAGE_DEFAULT;
+            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            bd.MiscFlags = D3D11_RESOURCE_MISC_BUFFER_ALLOW_RAW_VIEWS;
+
+            D3D11_UNORDERED_ACCESS_VIEW_DESC ud;
+            memset(&ud, 0, sizeof(ud));
+            ud.Format              = DXGI_FORMAT_R32_TYPELESS;
+            ud.ViewDimension       = D3D11_UAV_DIMENSION_BUFFER;
+            ud.Buffer.FirstElement = 0;
+            ud.Buffer.NumElements  = elemCount;
+            ud.Buffer.Flags        = D3D11_BUFFER_UAV_FLAG_RAW;
+
+            BOOL createdAll = TRUE;
+            for (UINT s = 0u; s < 4u; ++s) {
+                if (FAILED(ID3D11Device_CreateBuffer(Dev, &bd, NULL, &uavBufs[s])) ||
+                    FAILED(ID3D11Device_CreateUnorderedAccessView(
+                        Dev, (ID3D11Resource *)uavBufs[s], &ud, &uavs[s]))) {
+                    createdAll = FALSE;
+                    break;
+                }
+            }
+
+            memset(&bd, 0, sizeof(bd));
+            bd.ByteWidth      = byteSize;
+            bd.Usage          = D3D11_USAGE_STAGING;
+            bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ | D3D11_CPU_ACCESS_WRITE;
+            if (createdAll && SUCCEEDED(ID3D11Device_CreateBuffer(Dev, &bd, NULL, &stgBuf))) {
+                ID3D11DeviceContext_CSSetShader(Ctx, cs4, NULL, 0);
+                ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 4, uavs, NULL);
+                ID3D11DeviceContext_Dispatch(Ctx, 4, 1, 1);
+
+                ID3D11UnorderedAccessView *nullUavs[4] = { NULL, NULL, NULL, NULL };
+                ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 4, nullUavs, NULL);
+                ID3D11DeviceContext_CSSetShader(Ctx, NULL, NULL, 0);
+
+                static const UINT kMul[4]  = { 3u, 5u, 7u, 11u };
+                static const UINT kAdd[4]  = { 1u, 2u, 3u, 4u };
+                static const UINT kHigh[4] = { 0x11000000u, 0x22000000u, 0x33000000u, 0x44000000u };
+                UINT totalBad = 0u;
+                for (UINT s = 0u; s < 4u; ++s) {
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)stgBuf, (ID3D11Resource *)uavBufs[s]);
+                    D3D11_MAPPED_SUBRESOURCE m;
+                    memset(&m, 0, sizeof(m));
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stgBuf, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+                        const uint32_t *got = (const uint32_t *)m.pData;
+                        for (UINT i = 0u; i < elemCount; ++i) {
+                            uint32_t exp = kHigh[s] | (i * kMul[s] + kAdd[s]);
+                            if (got[i] != exp) {
+                                totalBad++;
+                            }
+                        }
+                        ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stgBuf, 0);
+                    } else {
+                        totalBad += elemCount;
+                    }
+                }
+                uav4Ok = (totalBad == 0u);
+            }
+        }
+        if (stgBuf) ID3D11Buffer_Release(stgBuf);
+        for (UINT s = 0u; s < 4u; ++s) {
+            if (uavs[s])    ID3D11UnorderedAccessView_Release(uavs[s]);
+            if (uavBufs[s]) ID3D11Buffer_Release(uavBufs[s]);
+        }
+        if (cs4) ID3D11ComputeShader_Release(cs4);
+    }
+
+    /* 2. BD-01b: Arena-backed sub-box UpdateSubresource on unmappable Segment-1 shared texture */
+    {
+        ID3D11Texture2D *shTex = NULL, *stgRead = NULL;
+        ID3D11RenderTargetView *shRtv = NULL;
+        if (CreateRtAndStaging(Dev, 128, 128, DXGI_FORMAT_B8G8R8A8_UNORM,
+                               D3D11_RESOURCE_MISC_SHARED, &shTex, &shRtv, &stgRead)) {
+            float bg[4] = { 30.0f / 255.0f, 20.0f / 255.0f, 10.0f / 255.0f, 1.0f }; /* R=30, G=20, B=10 -> BGRA (10,20,30,255) */
+            ID3D11DeviceContext_ClearRenderTargetView(Ctx, shRtv, bg);
+
+            uint32_t patch[32 * 32];
+            for (UINT i = 0u; i < 32u * 32u; ++i) {
+                patch[i] = 0xFF6496C8u; /* B=200 (0xC8), G=150 (0x96), R=100 (0x64), A=255 */
+            }
+            D3D11_BOX box = { 48u, 48u, 0u, 80u, 80u, 1u };
+            ID3D11DeviceContext_UpdateSubresource(
+                Ctx, (ID3D11Resource *)shTex, 0, &box, patch, 32u * 4u, 0u);
+
+            uint32_t pxIn = 0u, pxOut = 0u;
+            if (ReadPixelBgra(Ctx, shTex, stgRead, 64, 64, &pxIn) &&
+                ReadPixelBgra(Ctx, shTex, stgRead, 16, 16, &pxOut)) {
+                seg1UpOk = PixelNearBgra(pxIn, 100, 150, 200, 255, 2) &&
+                           PixelNearBgra(pxOut, 30, 20, 10, 255, 2);
+            }
+        }
+        if (shRtv)   ID3D11RenderTargetView_Release(shRtv);
+        if (stgRead) ID3D11Texture2D_Release(stgRead);
+        if (shTex)   ID3D11Texture2D_Release(shTex);
+    }
+
+    /* 3. BD-02: PASSIVE_LEVEL Unmap staging upload -> GPU copy -> readback bit-exactness */
+    {
+        D3D11_TEXTURE2D_DESC td;
+        memset(&td, 0, sizeof(td));
+        td.Width          = 128;
+        td.Height         = 128;
+        td.MipLevels      = 1;
+        td.ArraySize      = 1;
+        td.Format         = DXGI_FORMAT_B8G8R8A8_UNORM;
+        td.SampleDesc.Count = 1;
+        td.Usage          = D3D11_USAGE_STAGING;
+        td.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE | D3D11_CPU_ACCESS_READ;
+
+        ID3D11Texture2D *stgSrc = NULL, *gpuMid = NULL, *stgDst = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &stgSrc)) &&
+            SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &stgDst))) {
+            td.Usage          = D3D11_USAGE_DEFAULT;
+            td.BindFlags      = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
+            td.CPUAccessFlags = 0;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &gpuMid))) {
+                D3D11_MAPPED_SUBRESOURCE mw;
+                memset(&mw, 0, sizeof(mw));
+                if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stgSrc, 0, D3D11_MAP_WRITE, 0, &mw)) && mw.pData) {
+                    for (UINT y = 0u; y < 128u; ++y) {
+                        uint32_t *row = (uint32_t *)((uint8_t *)mw.pData + y * mw.RowPitch);
+                        for (UINT x = 0u; x < 128u; ++x) {
+                            row[x] = 0xFF000000u | (y << 16u) | (x << 8u) | ((x ^ y) & 0xFFu);
+                        }
+                    }
+                    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stgSrc, 0);
+
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)gpuMid, (ID3D11Resource *)stgSrc);
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)stgDst, (ID3D11Resource *)gpuMid);
+
+                    D3D11_MAPPED_SUBRESOURCE mr;
+                    memset(&mr, 0, sizeof(mr));
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stgDst, 0, D3D11_MAP_READ, 0, &mr)) && mr.pData) {
+                        UINT badPx = 0u;
+                        for (UINT y = 0u; y < 128u; ++y) {
+                            const uint32_t *row = (const uint32_t *)((const uint8_t *)mr.pData + y * mr.RowPitch);
+                            for (UINT x = 0u; x < 128u; ++x) {
+                                uint32_t exp = 0xFF000000u | (y << 16u) | (x << 8u) | ((x ^ y) & 0xFFu);
+                                if (row[x] != exp) {
+                                    badPx++;
+                                }
+                            }
+                        }
+                        ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stgDst, 0);
+                        stgUpOk = (badPx == 0u);
+                    }
+                }
+            }
+        }
+        if (stgDst) ID3D11Texture2D_Release(stgDst);
+        if (gpuMid) ID3D11Texture2D_Release(gpuMid);
+        if (stgSrc) ID3D11Texture2D_Release(stgSrc);
+    }
+
+    /* 4. BD-03: IDXGISwapChain1::Present1 with partial DirtyRects on Blt & Flip swapchains */
+    {
+        WNDCLASSW wc;
+        memset(&wc, 0, sizeof(wc));
+        wc.lpfnWndProc   = TestWndProc;
+        wc.hInstance     = GetModuleHandleW(NULL);
+        wc.lpszClassName = L"Vc7Wave1DirtyWnd";
+        RegisterClassW(&wc);
+
+        HWND hWnd = CreateWindowExW(
+            0, wc.lpszClassName, L"VC7 Wave1 DirtyRect Test",
+            WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 128, 128,
+            NULL, NULL, wc.hInstance, NULL);
+        if (hWnd) {
+            IDXGIDevice *dxgiDev   = NULL;
+            IDXGIAdapter *adapter  = NULL;
+            IDXGIFactory2 *factory = NULL;
+            if (SUCCEEDED(ID3D11Device_QueryInterface(Dev, &kIidIdxgiDevice, (void **)&dxgiDev)) &&
+                SUCCEEDED(IDXGIDevice_GetAdapter(dxgiDev, &adapter)) &&
+                SUCCEEDED(IDXGIAdapter_GetParent(adapter, &kIidIdxgiFactory2, (void **)&factory))) {
+                const DXGI_SWAP_EFFECT modes[2] = { DXGI_SWAP_EFFECT_DISCARD, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL };
+                UINT modePasses = 0u;
+                for (UINT m = 0u; m < 2u; ++m) {
+                    IDXGISwapChain1 *sc = NULL;
+                    DXGI_SWAP_CHAIN_DESC1 scd;
+                    memset(&scd, 0, sizeof(scd));
+                    scd.Width            = 128;
+                    scd.Height           = 128;
+                    scd.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+                    scd.SampleDesc.Count = 1;
+                    scd.BufferUsage      = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+                    scd.BufferCount      = 2;
+                    scd.SwapEffect       = modes[m];
+                    scd.Scaling          = DXGI_SCALING_STRETCH;
+                    scd.AlphaMode        = DXGI_ALPHA_MODE_IGNORE;
+                    if (SUCCEEDED(IDXGIFactory2_CreateSwapChainForHwnd(
+                            factory, (IUnknown *)Dev, hWnd, &scd, NULL, NULL, &sc)) && sc) {
+                        ID3D11Texture2D *bb = NULL;
+                        ID3D11RenderTargetView *bbRtv = NULL;
+                        if (SUCCEEDED(IDXGISwapChain1_GetBuffer(sc, 0, &kIidId3d11Texture2D, (void **)&bb)) &&
+                            SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev, (ID3D11Resource *)bb, NULL, &bbRtv))) {
+                            float c0[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
+                            ID3D11DeviceContext_ClearRenderTargetView(Ctx, bbRtv, c0);
+                            DXGI_PRESENT_PARAMETERS pp0;
+                            memset(&pp0, 0, sizeof(pp0));
+                            HRESULT hr0 = IDXGISwapChain1_Present1(sc, 0, 0, &pp0);
+
+                            float c1[4] = { 0.0f, 1.0f, 0.0f, 1.0f };
+                            ID3D11DeviceContext_ClearRenderTargetView(Ctx, bbRtv, c1);
+                            RECT dirty[2] = { { 8, 8, 40, 40 }, { 72, 72, 112, 112 } };
+                            DXGI_PRESENT_PARAMETERS pp1;
+                            memset(&pp1, 0, sizeof(pp1));
+                            pp1.DirtyRectsCount = (modes[m] == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ? 2u : 0u;
+                            pp1.pDirtyRects     = (modes[m] == DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL) ? dirty : NULL;
+                            HRESULT hr1 = IDXGISwapChain1_Present1(sc, 0, 0, &pp1);
+                            if (SUCCEEDED(hr0) && SUCCEEDED(hr1)) {
+                                modePasses++;
+                            }
+                        }
+                        if (bbRtv) ID3D11RenderTargetView_Release(bbRtv);
+                        if (bb)    ID3D11Texture2D_Release(bb);
+                        IDXGISwapChain1_Release(sc);
+                    }
+                }
+                dirtyOk = (modePasses == 2u);
+            }
+            if (factory) IDXGIFactory2_Release(factory);
+            if (adapter) IDXGIAdapter_Release(adapter);
+            if (dxgiDev) IDXGIDevice_Release(dxgiDev);
+            DestroyWindow(hWnd);
+        }
+    }
+
+    BOOL allWave1 = (uav4Ok && seg1UpOk && stgUpOk && dirtyOk);
+    printf("  [7g] Wave 1 Pipeline Opts (MultiUAV4=%s Seg1BoxUp=%s PassiveStg=%s Present1Dirty=%s) -> %s\n",
+           uav4Ok ? "OK" : "FAIL",
+           seg1UpOk ? "OK" : "FAIL",
+           stgUpOk ? "OK" : "FAIL",
+           dirtyOk ? "OK" : "FAIL",
+           allWave1 ? "PASS" : "FAIL");
+    return allWave1;
+}
+
 static int RunStressChildProcess(int ChildIdx, LPCWSTR ReadyEventName, LPCWSTR ReleaseEventName, LPCWSTR ShmName)
 {
     HANDLE hReady   = OpenEventW(EVENT_MODIFY_STATE, FALSE, ReadyEventName);
@@ -2470,13 +2728,14 @@ int RunFullD3d11Mode(int argc, wchar_t **argv)
     BOOL ok5 = TestWarmShaderCacheChild();
     BOOL ok6 = TestSwapChain300Frames(dev, ctx);
     BOOL ok7 = TestFl10_1HardwareGates(dev, ctx);
-    BOOL ok8 = TestComputeDispatchThreadId(dev, ctx, FALSE);
-    BOOL ok9 = TestCullingAndA8RenderTarget(dev, ctx);
+    BOOL ok8  = TestComputeDispatchThreadId(dev, ctx, FALSE);
+    BOOL ok9  = TestCullingAndA8RenderTarget(dev, ctx);
+    BOOL ok10 = TestWave1PipelineOptimizations(dev, ctx);
 
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
 
-    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9);
+    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10);
     printf("%s\n", allOk ? "ALL D3D11 TESTS PASS" : "D3D11 FULL SUITE FAILED");
     return allOk ? 0 : 1;
 }

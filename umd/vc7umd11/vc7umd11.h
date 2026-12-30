@@ -330,6 +330,7 @@ typedef struct _VC7_UMD_RESOURCE {
     UINT8                 *DecoderSysBuf;
 
     /* Node 1 (HEVC) -> Node 0 / MPO3 cross-engine fence & single-slice SRV shadow tracking */
+    HANDLE                 LastHevcContext;
     D3DKMT_HANDLE          LastHevcFence;
     volatile UINT64       *LastHevcFenceCpuVa;
     UINT64                 LastHevcWriteFence;
@@ -372,6 +373,7 @@ typedef struct _VC7_UMD_RESOURCE {
     BOOL                   StencilNonZero;
     BOOL                   CpuCacheDirty;           /* Tier-3 CachedReadback has CPU cache lines to clean before GPU DMA */
     BOOL                   GpuWroteNeedsCacheInval; /* Tier-3 CachedReadback needs PASSIVE_LEVEL DC CIVAC before CPU Map */
+    UINT32                 DirtySubresource;        /* Single dirtied subresource index, or 0xFFFFFFFFu for whole resource */
     UINT32                 CbShadowValidBytes; /* High-water populated range of CbShadow (avoids 64 KB WC copies on partial CB updates) */
     UINT32                 ActiveAllocBytes;   /* Byte length of current ActiveCpuPtr Arena slice */
 } VC7_UMD_RESOURCE;
@@ -621,6 +623,7 @@ typedef struct _VC7_UMD_ACTIVE_PASS {
     UINT32            DrawCount;
     VC7_UMD_RESOURCE *ResolveDstRes;
     UINT32            ResolveDstMip;
+    UINT64            PsUavGpuVa;
     BOOL              DiscardedAny;
     BOOL              ScratchDrawValid;
 } VC7_UMD_ACTIVE_PASS;
@@ -1293,6 +1296,8 @@ BOOL    Vc7UmdEnsureQtsCapacity(VC7_UMD_DEVICE *Dev, UINT32 ReqBytes);
 VOID    Vc7UmdClampPacketTargetBytes(const VC7_UMD_RESOURCE *RtRes, UINT32 RtMip, VC7_CMD_PACKET *Pkt);
 VOID    Vc7UmdEnsureBuiltinStageKeys(VC7_UMD_DEVICE *Dev);
 HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
+HRESULT Vc7UmdMaintainStagingCacheRange(
+    VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT64 ByteOffset, UINT64 ByteLength);
 
 HRESULT Vc7UmdGpuBlitSubresource(
     VC7_UMD_DEVICE *Dev,

@@ -54,6 +54,9 @@ float4 PSMain(VSOut i) : SV_Target {
 
 $csHlsl = @"
 RWByteAddressBuffer gOut : register(u0);
+RWByteAddressBuffer gOut1 : register(u1);
+RWByteAddressBuffer gOut2 : register(u2);
+RWByteAddressBuffer gOut3 : register(u3);
 [numthreads(8, 1, 1)]
 void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
     uint idx = gid.x * 8u + gtid.x;
@@ -63,6 +66,14 @@ void CSMain(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
 void CSDispatchTid(uint3 tid : SV_DispatchThreadID) {
     uint idx = tid.y * 32u + tid.x;
     gOut.Store(idx * 4u, (tid.x << 16u) | (tid.y << 8u) | (idx ^ 0x5Au));
+}
+[numthreads(16, 1, 1)]
+void CSMultiUav4(uint3 tid : SV_DispatchThreadID) {
+    uint i = tid.x;
+    gOut.Store(i * 4u,  0x11000000u | (i * 3u + 1u));
+    gOut1.Store(i * 4u, 0x22000000u | (i * 5u + 2u));
+    gOut2.Store(i * 4u, 0x33000000u | (i * 7u + 3u));
+    gOut3.Store(i * 4u, 0x44000000u | (i * 11u + 4u));
 }
 "@
 
@@ -193,6 +204,7 @@ $genH = New-Object System.Text.StringBuilder
 [void]$genH.AppendLine((Compile-FxcToCArray $gfxPath  "ps_4_0"           "PSMain"      "g_PsSmokeDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $csPath   "cs_4_0"           "CSMain"        "g_CsSmokeDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $csPath   "cs_4_0"           "CSDispatchTid" "g_CsDispatchTidDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $csPath   "cs_5_0"           "CSMultiUav4"   "g_CsMultiUav4Dxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0_level_9_3" "VSFullColor" "g_VsFullColorDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_0_level_9_3" "PSFullColor" "g_PsFullColorDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "vs_4_0_level_9_3" "VSFullTex"   "g_VsFullTexDxbc"))

@@ -2346,6 +2346,17 @@ static int RunCiOfflineSmoke(LPCWSTR DllPath)
     }
     Vc7V3dFreeCompute(&cc);
 
+    memset(&cc, 0, sizeof(cc));
+    if (!Vc7V3dCompileComputeDxbc(comp, g_CsMultiUav4Dxbc, (UINT32)sizeof(g_CsMultiUav4Dxbc),
+                                  &cc, errBuf, sizeof(errBuf)) ||
+        cc.Cs.CodeBytes == 0 || cc.Cs.SsboCount < 4) {
+        printf("FAIL: MultiUav4 CS compile failed (ssbos=%u): %s\n", cc.Cs.SsboCount, errBuf);
+        allShadersOk = FALSE;
+    } else {
+        printf("  [QPU OK] MultiUav4   CS=%u B (SSBOs=%u)\n", cc.Cs.CodeBytes, cc.Cs.SsboCount);
+    }
+    Vc7V3dFreeCompute(&cc);
+
     for (UINT32 bcMode = 1; bcMode <= 3; ++bcMode) {
         VC7_COMPILED_COMPUTE bc;
         memset(&bc, 0, sizeof(bc));
