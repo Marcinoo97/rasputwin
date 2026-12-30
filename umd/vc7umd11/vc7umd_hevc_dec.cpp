@@ -840,17 +840,12 @@ static HRESULT WaitHevcFenceValueCpu(
             LONGLONG spinTicks   = (freq.QuadPart * 200LL)    / 1000000LL;
             LONGLONG maxTicks    = (freq.QuadPart * 250000LL) / 1000000LL;
             LONGLONG settleTicks = (freq.QuadPart * 80LL)     / 1000000LL;
-            HANDLE hHiTimer      = NULL;
-            BOOL timerTried      = FALSE;
             if (spinTicks < 1LL) spinTicks = 1LL;
             if (maxTicks < spinTicks) maxTicks = spinTicks;
             if (settleTicks < 1LL) settleTicks = 1LL;
             do {
                 for (UINT32 s = 0u; s < 64u; ++s) {
                     if (*pFenceCpuVa >= TargetValue) {
-                        if (hHiTimer) {
-                            CloseHandle(hHiTimer);
-                        }
                         LARGE_INTEGER tDone, tCur;
                         if (QueryPerformanceCounter(&tDone)) {
                             while (QueryPerformanceCounter(&tCur) &&
@@ -864,26 +859,10 @@ static HRESULT WaitHevcFenceValueCpu(
                 }
                 if (!QueryPerformanceCounter(&tNow)) break;
                 if ((tNow.QuadPart - t0.QuadPart) >= spinTicks) {
-                    if (!timerTried) {
-                        timerTried = TRUE;
-                        hHiTimer = CreateWaitableTimerExW(
-                            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-                    }
-                    if (hHiTimer) {
-                        LARGE_INTEGER due;
-                        due.QuadPart = -3500LL; /* 0.35 ms high-resolution sleep */
-                        if (SetWaitableTimer(hHiTimer, &due, 0, NULL, NULL, FALSE)) {
-                            (void)WaitForSingleObject(hHiTimer, 5u);
-                        }
-                    } else {
-                        Sleep(1);
-                    }
+                    Vc7UmdYieldShortWait(Dev);
                     if (!QueryPerformanceCounter(&tNow)) break;
                 }
             } while ((tNow.QuadPart - t0.QuadPart) < maxTicks);
-            if (hHiTimer) {
-                CloseHandle(hHiTimer);
-            }
         }
         if (*pFenceCpuVa >= TargetValue) {
             return S_OK;
@@ -1063,8 +1042,27 @@ static HRESULT SubmitOneDecoderBuffer(
         if (DataSize < sizeof(DXVA_PicParams_HEVC)) {
             hr = E_INVALIDARG;
         } else {
-            memcpy(&Dec->PicParams, ptr, sizeof(DXVA_PicParams_HEVC));
-            Dec->HasPicParams = TRUE;
+            const DXVA_PicParams_HEVC *inPp = (const DXVA_PicParams_HEVC *)ptr;
+            UINT32 log2MinCb  = (UINT32)inPp->log2_min_luma_coding_block_size_minus3 + 3u;
+            UINT32 log2MaxCb  = log2MinCb + (UINT32)inPp->log2_diff_max_min_luma_coding_block_size;
+            UINT32 log2MinTb  = (UINT32)inPp->log2_min_transform_block_size_minus2 + 2u;
+            UINT32 log2MaxTb  = log2MinTb + (UINT32)inPp->log2_diff_max_min_transform_block_size;
+            UINT32 picW       = (log2MinCb <= 6u) ? ((UINT32)inPp->PicWidthInMinCbsY  << log2MinCb) : 0u;
+            UINT32 picH       = (log2MinCb <= 6u) ? ((UINT32)inPp->PicHeightInMinCbsY << log2MinCb) : 0u;
+            UINT32 lumaBits   = (UINT32)inPp->bit_depth_luma_minus8 + 8u;
+            UINT32 chromaBits = (UINT32)inPp->bit_depth_chroma_minus8 + 8u;
+            if (log2MinCb < 3u || log2MaxCb < 4u || log2MaxCb > 6u ||
+                log2MinTb < 2u || log2MaxTb > 5u ||
+                picW < 16u || picH < 16u || picW > 4096u || picH > 4096u ||
+                (picW & 1u) != 0u || (picH & 1u) != 0u ||
+                inPp->chroma_format_idc != 1u ||
+                (lumaBits != 8u && lumaBits != 10u) ||
+                chromaBits != lumaBits) {
+                hr = E_INVALIDARG;
+            } else {
+                memcpy(&Dec->PicParams, ptr, sizeof(DXVA_PicParams_HEVC));
+                Dec->HasPicParams = TRUE;
+            }
         }
         break;
 
@@ -1254,7 +1252,8 @@ extern "C" VOID Vc7UmdQueryHevcDecoderCaps(
         IsSupportedHevcProfile(&Caps->DecodeProfile, &isMain10) &&
         cryptoOk &&
         Caps->SampleWidth >= 16u && Caps->SampleWidth <= 4096u &&
-        Caps->SampleHeight >= 16u && Caps->SampleHeight <= 4096u) {
+        Caps->SampleHeight >= 16u && Caps->SampleHeight <= 4096u &&
+        (Caps->SampleWidth & 1u) == 0u && (Caps->SampleHeight & 1u) == 0u) {
         /* 0 == Supported, real-time, no downsampling required */
         Caps->Caps = 0u;
     } else {
@@ -1320,7 +1319,8 @@ extern "C" VOID APIENTRY Vc7HevcGetVideoDecoderConfigCount(
         IsSupportedHevcProfile(&pDesc->Guid, &isMain10) &&
         IsSupportedHevcOutputFormat(isMain10, pDesc->OutputFormat) &&
         pDesc->SampleWidth >= 16u && pDesc->SampleWidth <= 4096u &&
-        pDesc->SampleHeight >= 16u && pDesc->SampleHeight <= 4096u) {
+        pDesc->SampleHeight >= 16u && pDesc->SampleHeight <= 4096u &&
+        (pDesc->SampleWidth & 1u) == 0u && (pDesc->SampleHeight & 1u) == 0u) {
         *pCount = 1u;
     } else {
         *pCount = 0u;
@@ -1337,8 +1337,10 @@ extern "C" VOID APIENTRY Vc7HevcGetVideoDecoderConfig(
     BOOL isMain10 = FALSE;
     if (!HasHevcNode1(dev) || !pDesc || Index != 0u ||
         !IsSupportedHevcProfile(&pDesc->Guid, &isMain10) ||
-        !IsSupportedHevcOutputFormat(isMain10, pDesc->OutputFormat)) {
-        Vc7UmdSetError(dev, E_INVALIDARG);
+        !IsSupportedHevcOutputFormat(isMain10, pDesc->OutputFormat) ||
+        pDesc->SampleWidth < 16u || pDesc->SampleWidth > 4096u ||
+        pDesc->SampleHeight < 16u || pDesc->SampleHeight > 4096u ||
+        (pDesc->SampleWidth & 1u) != 0u || (pDesc->SampleHeight & 1u) != 0u) {
         return;
     }
 
@@ -1369,7 +1371,10 @@ extern "C" VOID APIENTRY Vc7HevcGetVideoDecoderBufferTypeCount(
     BOOL isMain10 = FALSE;
     if (HasHevcNode1(dev) && pDesc &&
         IsSupportedHevcProfile(&pDesc->Guid, &isMain10) &&
-        IsSupportedHevcOutputFormat(isMain10, pDesc->OutputFormat)) {
+        IsSupportedHevcOutputFormat(isMain10, pDesc->OutputFormat) &&
+        pDesc->SampleWidth >= 16u && pDesc->SampleWidth <= 4096u &&
+        pDesc->SampleHeight >= 16u && pDesc->SampleHeight <= 4096u &&
+        (pDesc->SampleWidth & 1u) == 0u && (pDesc->SampleHeight & 1u) == 0u) {
         *pCount = 4u;
     } else {
         *pCount = 0u;
@@ -1439,7 +1444,8 @@ extern "C" HRESULT APIENTRY Vc7HevcCreateVideoDecoder(
     if (!IsSupportedHevcProfile(&pCreate->Desc.Guid, &isMain10) ||
         !IsSupportedHevcOutputFormat(isMain10, pCreate->Desc.OutputFormat) ||
         pCreate->Desc.SampleWidth < 16u || pCreate->Desc.SampleWidth > 4096u ||
-        pCreate->Desc.SampleHeight < 16u || pCreate->Desc.SampleHeight > 4096u) {
+        pCreate->Desc.SampleHeight < 16u || pCreate->Desc.SampleHeight > 4096u ||
+        (pCreate->Desc.SampleWidth & 1u) != 0u || (pCreate->Desc.SampleHeight & 1u) != 0u) {
         return E_INVALIDARG;
     }
 
@@ -1674,14 +1680,18 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     UINT32 log2MinTb = (UINT32)pp->log2_min_transform_block_size_minus2 + 2u;
     UINT32 log2MaxTb = log2MinTb + (UINT32)pp->log2_diff_max_min_transform_block_size;
     if (log2MinCb < 3u || log2MaxCb < 4u || log2MaxCb > 6u || log2MinTb < 2u || log2MaxTb > 5u) {
-        Vc7UmdSetError(dev, E_INVALIDARG);
         return;
     }
 
     UINT32 picW = (UINT32)pp->PicWidthInMinCbsY << log2MinCb;
     UINT32 picH = (UINT32)pp->PicHeightInMinCbsY << log2MinCb;
-    if (picW < 16u || picH < 16u || picW > 4096u || picH > 4096u) {
-        Vc7UmdSetError(dev, E_INVALIDARG);
+    UINT32 lumaBits   = (UINT32)pp->bit_depth_luma_minus8 + 8u;
+    UINT32 chromaBits = (UINT32)pp->bit_depth_chroma_minus8 + 8u;
+    if (picW < 16u || picH < 16u || picW > 4096u || picH > 4096u ||
+        (picW & 1u) != 0u || (picH & 1u) != 0u ||
+        pp->chroma_format_idc != 1u ||
+        (lumaBits != 8u && lumaBits != 10u) ||
+        chromaBits != lumaBits) {
         return;
     }
     UINT32 ctbSize = 1u << log2MaxCb;
@@ -1987,7 +1997,7 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
 
     HRESULT hr = dev->KTCallbacks.pfnSubmitCommandCb(dev->hRTDevice.handle, &sub);
     if (FAILED(hr)) {
-        Vc7UmdSetError(dev, hr);
+        Vc7UmdSetError(dev, (hr == D3DDDIERR_DEVICEREMOVED) ? hr : E_OUTOFMEMORY);
         return;
     }
 
@@ -2004,7 +2014,7 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
 
     hr = dev->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb(dev->hRTDevice.handle, &sig);
     if (FAILED(hr)) {
-        Vc7UmdSetError(dev, hr);
+        Vc7UmdSetError(dev, (hr == D3DDDIERR_DEVICEREMOVED) ? hr : E_OUTOFMEMORY);
         return;
     }
 
@@ -2022,4 +2032,13 @@ extern "C" VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D
     dev->DirtyFlags |= VC7_DIRTY_SRV;
 
     dec->CurSlot = (dec->CurSlot + 1u) & (VC7_UMD_HEVC_RING_SLOTS - 1u);
+
+    /* When decoding directly into a cross-process shared surface (e.g. Chrome zero-copy
+     * SHARED_NTHANDLE DirectComposition), retire Phase-2 DRAM reconstruction before returning
+     * so dwm.exe's Node 0 VideoProcessorBlt never races an in-flight Node 1 decode. */
+    const UINT kCrossProcShareMask =
+        D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
+    if ((outRes->MiscFlags & kCrossProcShareMask) != 0u) {
+        (void)WaitHevcFenceValueCpu(dev, dec->hHevcFence, dec->pHevcFenceCpuVa, fenceVal);
+    }
 }

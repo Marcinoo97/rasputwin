@@ -939,6 +939,12 @@ Vc7CommitVidPn(
                     ext->Sources[s].MpoActivePlaneCount = 0UL;
                     RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
                     RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+                    for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                        if ((newAttachedMask[s] & (1UL << t)) != 0UL) {
+                            ext->Targets[t].HwPostedValid       = FALSE;
+                            ext->Targets[t].HwPostedMpoFlipMode = FALSE;
+                        }
+                    }
                 }
                 ext->Sources[s].Active      = TRUE;
                 ext->Sources[s].Visible     = TRUE;

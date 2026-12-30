@@ -182,6 +182,11 @@ typedef struct _VC7_TARGET_STATE {
     UCHAR              SlotWordCount[VC7_DLIST_RING_SLOTS];
     UCHAR              SlotUpmBank[VC7_DLIST_RING_SLOTS];
     ULONGLONG          SlotCtxWordMask[VC7_DLIST_RING_SLOTS];
+    BOOLEAN            HwPostedValid;
+    BOOLEAN            HwPostedMpoFlipMode;
+    PHYSICAL_ADDRESS   HwPostedPrimarySegOffset;
+    ULONGLONG          HwPostedPresentId[VC7_MPO_MAX_PLANES];
+    BOOLEAN            HwPostedLayerSeen[VC7_MPO_MAX_PLANES];
     VC7_HDMI_ELD_INFO  EldInfo;
     VC7_HDMI_AUDIO_STREAM_CFG AudioCfg;
     BOOLEAN            AudioConfigured;
@@ -467,11 +472,15 @@ typedef struct _VC7_ALLOCATION {
     LIST_ENTRY        HevcAllocLink;
     BOOLEAN           HasContigSlices;
     BOOLEAN           HevcLinkActive;
+    BOOLEAN           ZeroedOnce;
     ULONG             HevcSlotId;
     HANDLE            OwnerProcessId;
     PVC7_PROCESS_CTX  OwnerProcess;
     ULONG             ContigSliceCount;
     PVC7_CONTIG_SLICE ContigSlices;
+    PVC7_PROCESS_CTX  SharedReaders[8];
+    HANDLE            SharedReaderPids[8];
+    ULONG             SharedReaderRefs[8];
 } VC7_ALLOCATION, *PVC7_ALLOCATION;
 
 typedef enum _VC7_NODE0_STAGE {
@@ -1276,6 +1285,17 @@ BOOLEAN Vc7Hvs6ValidateAndEstimatePlane(
     _Out_ PULONG OutLbmWords
 );
 
+BOOLEAN Vc7Hvs6CheckSingleTargetPlanes(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG TargetId,
+    _In_reads_(PlaneCount) const VC7_HVS_PLANE_DESC *Planes,
+    _In_ ULONG PlaneCount,
+    _Out_opt_ PULONG OutFailingIdx,
+    _Out_ PULONG OutUsedHandles,
+    _Out_ PULONG OutUsedUpmWords,
+    _Out_ PULONG OutUsedLbmWords
+);
+
 BOOLEAN Vc7Hvs6CheckMpoBudget(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG TargetId,
@@ -1709,6 +1729,20 @@ VOID Vc7Node1BindAllocProcessBySlot(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONG AllocSlot,
     _In_opt_ PVC7_PROCESS_CTX Process
+);
+
+VOID Vc7Node1RegisterSharedOpen(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG AllocSlot,
+    _In_opt_ PVC7_PROCESS_CTX Process,
+    _In_opt_ HANDLE ProcessId
+);
+
+VOID Vc7Node1UnregisterSharedOpen(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG AllocSlot,
+    _In_opt_ const VC7_PROCESS_CTX *Process,
+    _In_opt_ HANDLE ProcessId
 );
 
 _IRQL_requires_max_(DISPATCH_LEVEL)

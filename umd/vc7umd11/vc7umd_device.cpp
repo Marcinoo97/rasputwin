@@ -46,7 +46,37 @@ static inline void Vc7UmdWcWriteBarrier(void)
  * Paging & Monitored Fence Wait Helpers
  * ========================================================================= */
 
-static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 TargetValue)
+extern "C" VOID Vc7UmdYieldShortWait(VC7_UMD_DEVICE *Dev)
+{
+    if (!Dev) {
+        SwitchToThread();
+        return;
+    }
+    if (!Dev->HiWaitTimerTried) {
+        Dev->HiWaitTimerTried = TRUE;
+        HANDLE h = CreateWaitableTimerExW(
+            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+        if (h != NULL) {
+            if (InterlockedCompareExchangePointer(&Dev->hHiWaitTimer, h, NULL) != NULL) {
+                CloseHandle(h);
+            }
+        }
+    }
+    if (Dev->hHiWaitTimer != NULL) {
+        LARGE_INTEGER due;
+        due.QuadPart = -3500LL; /* 0.35 ms high-resolution yield */
+        if (SetWaitableTimer(Dev->hHiWaitTimer, &due, 0, NULL, NULL, FALSE)) {
+            (void)WaitForSingleObject(Dev->hHiWaitTimer, 5u);
+            return;
+        }
+    }
+    SwitchToThread();
+}
+
+static inline BOOL Vc7UmdSpinPollFenceVa(
+    VC7_UMD_DEVICE *Dev,
+    volatile UINT64 *FenceVa,
+    UINT64 TargetValue)
 {
     if (!FenceVa) {
         return FALSE;
@@ -55,11 +85,8 @@ static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 Target
         return TRUE;
     }
 
-    /* Spin-poll user-mapped monitored fence VA up to 12 ms (< 1 VSync frame; < 0.6% of
-     * 2s TDR timeout) before entering WaitForSynchronizationObjectFromCpuCb: KMD's Node0Dpc
-     * writes *FenceVa on CPU 1 BEFORE queuing Vc7DpcRoutine (VidSchDdiNotifyDpc) on CPU 3,
-     * so multi-millisecond 1,000-fish TBDR passes complete in user mode without registering
-     * a kernel VidSch wait block (eliminating VidSchiUnwaitMonitoredFences -> KeSetEvent DPC spikes). */
+    /* Fast user-mode spin up to ~200 us, then brief cached high-res timer yields up to 12 ms
+     * (< 1 VSync frame) before falling back to kernel WaitForSynchronizationObjectFromCpuCb. */
     static volatile LONGLONG s_QpcFreq = 0;
     LONGLONG freq = InterlockedCompareExchange64(&s_QpcFreq, 0LL, 0LL);
     if (freq <= 0LL) {
@@ -72,27 +99,13 @@ static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 Target
     if (freq > 0LL) {
         LARGE_INTEGER t0, tNow;
         if (QueryPerformanceCounter(&t0)) {
-            LONGLONG spinTicks   = (freq * 200LL)    / 1000000LL; /* 200 us fast spin */
-            LONGLONG maxTicks    = (freq * 250000LL) / 1000000LL; /* 250 ms total before kernel wait */
-            LONGLONG settleTicks = (freq * 80LL)     / 1000000LL; /* 80 us post-fence CPU 3 DMA_COMPLETED settle */
-            HANDLE hHiTimer      = NULL;
-            BOOL timerTried      = FALSE;
+            LONGLONG spinTicks = (freq * 200LL)   / 1000000LL; /* 200 us fast spin */
+            LONGLONG maxTicks  = (freq * 12000LL) / 1000000LL; /* 12 ms total before kernel wait */
             if (spinTicks < 1LL) spinTicks = 1LL;
             if (maxTicks < spinTicks) maxTicks = spinTicks;
-            if (settleTicks < 1LL) settleTicks = 1LL;
             do {
                 for (UINT32 spin = 0; spin < 64u; ++spin) {
                     if (*FenceVa >= TargetValue) {
-                        if (hHiTimer) {
-                            CloseHandle(hHiTimer);
-                        }
-                        LARGE_INTEGER tDone, tCur;
-                        if (QueryPerformanceCounter(&tDone)) {
-                            while (QueryPerformanceCounter(&tCur) &&
-                                   (tCur.QuadPart - tDone.QuadPart) < settleTicks) {
-                                YieldProcessor();
-                            }
-                        }
                         return TRUE;
                     }
                     YieldProcessor();
@@ -101,28 +114,15 @@ static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 Target
                     break;
                 }
                 if ((tNow.QuadPart - t0.QuadPart) >= spinTicks) {
-                    if (!timerTried) {
-                        timerTried = TRUE;
-                        hHiTimer = CreateWaitableTimerExW(
-                            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-                    }
-                    if (hHiTimer) {
-                        LARGE_INTEGER due;
-                        due.QuadPart = -3500LL; /* 0.35 ms high-resolution sleep (avoids 15.6 ms Sleep(1) oversleep) */
-                        if (SetWaitableTimer(hHiTimer, &due, 0, NULL, NULL, FALSE)) {
-                            (void)WaitForSingleObject(hHiTimer, 5u);
-                        }
-                    } else {
-                        Sleep(1);
+                    Vc7UmdYieldShortWait(Dev);
+                    if (*FenceVa >= TargetValue) {
+                        return TRUE;
                     }
                     if (!QueryPerformanceCounter(&tNow)) {
                         break;
                     }
                 }
             } while ((tNow.QuadPart - t0.QuadPart) < maxTicks);
-            if (hHiTimer) {
-                CloseHandle(hHiTimer);
-            }
         }
     }
     return (*FenceVa >= TargetValue) ? TRUE : FALSE;
@@ -133,7 +133,7 @@ extern "C" HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue
     if (!Dev || TargetValue == 0 || !Dev->hPagingFence) {
         return S_OK;
     }
-    if (Vc7UmdSpinPollFenceVa(Dev->pPagingFenceCpuVa, TargetValue)) {
+    if (Vc7UmdSpinPollFenceVa(Dev, Dev->pPagingFenceCpuVa, TargetValue)) {
         return S_OK;
     }
     if (!Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
@@ -166,7 +166,7 @@ extern "C" HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue)
             return S_OK;
         }
     }
-    if (Vc7UmdSpinPollFenceVa(Dev->pFenceCpuVa, TargetValue)) {
+    if (Vc7UmdSpinPollFenceVa(Dev, Dev->pFenceCpuVa, TargetValue)) {
         return S_OK;
     }
     if (!Dev->KTCallbacks.pfnWaitForSynchronizationObjectFromCpuCb) {
@@ -472,6 +472,29 @@ static VOID Vc7UmdTryGrowSlotArena(VC7_UMD_DEVICE *Dev, VC7_RING_SLOT *Slot, UIN
     }
 }
 
+static VOID Vc7UmdDiscardFailedRingSlot(VC7_UMD_DEVICE *Dev, VC7_RING_SLOT *Slot)
+{
+    if (!Dev || !Slot) {
+        return;
+    }
+    while (Slot->RenamedHead != NULL) {
+        VC7_UMD_RESOURCE *cold = Slot->RenamedHead;
+        if (!Vc7UmdPromoteArenaRenamedToBo(Dev, cold)) {
+            Vc7UmdUntrackArenaRenamed(Dev, cold);
+            cold->ArenaRenamed = FALSE;
+            cold->ActiveGpuVa  = cold->Bo.GpuVa;
+            cold->ActiveCpuPtr = NULL;
+        }
+    }
+    Slot->PacketCount      = 0u;
+    Slot->Arena.Offset     = 0u;
+    Slot->RetireFenceValue = 0ull;
+    Dev->ArenaEpoch++;
+    if (Dev->ArenaEpoch == 0ull) {
+        Dev->ArenaEpoch = 1ull;
+    }
+}
+
 extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdle)
 {
     if (!Dev || Dev->Magic != VC7_UMD_DEVICE_MAGIC) {
@@ -492,6 +515,7 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
     if (slot->PacketCount > 0) {
         if (!Dev->KTCallbacks.pfnSubmitCommandCb ||
             !Dev->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb) {
+            Vc7UmdDiscardFailedRingSlot(Dev, slot);
             return E_NOTIMPL;
         }
 
@@ -514,6 +538,9 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
 
         HRESULT hr = Dev->KTCallbacks.pfnSubmitCommandCb(Dev->hRTDevice.handle, &submit);
         if (FAILED(hr)) {
+            /* Always discard rejected command packets & arena state so subsequent void-returning
+             * D3D11 DDIs cannot spin at 100% CPU re-submitting a poisoned CmdBo! */
+            Vc7UmdDiscardFailedRingSlot(Dev, slot);
             Dev->DeviceLost = TRUE;
             return hr;
         }
@@ -532,6 +559,7 @@ extern "C" HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdl
         hr = Dev->KTCallbacks.pfnSignalSynchronizationObjectFromGpu2Cb(
             Dev->hRTDevice.handle, &sig);
         if (FAILED(hr)) {
+            Vc7UmdDiscardFailedRingSlot(Dev, slot);
             Dev->DeviceLost = TRUE;
             return hr;
         }
@@ -1902,6 +1930,12 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
     Vc7UmdBoDestroy(dev, &dev->QueryPoolBo);
     Vc7UmdBoDestroy(dev, &dev->QtsBo);
     Vc7UmdBoDestroy(dev, &dev->QmaBo);
+
+    if (dev->hHiWaitTimer != NULL) {
+        CloseHandle(dev->hHiWaitTimer);
+        dev->hHiWaitTimer     = NULL;
+        dev->HiWaitTimerTried = FALSE;
+    }
 
     for (UINT32 i = 0; i < VC7_UMD_RING_SLOTS; ++i) {
         while (dev->Ring[i].RenamedHead != NULL) {

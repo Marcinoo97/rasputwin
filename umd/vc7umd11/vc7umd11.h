@@ -709,6 +709,8 @@ typedef struct _VC7_UMD_DEVICE {
     /* HEVC-WP5: Lazy Node 0 GPU VA window for Vc7CmdHevcDetileBind & DPB resource list */
     VC7_UMD_BO                            HevcDetileWinBo;
     VC7_UMD_RESOURCE                     *HevcDpbListHead;
+    HANDLE                                hHiWaitTimer;
+    BOOL                                  HiWaitTimerTried;
 
     /* D3D11 pipeline state, lazy TBDR render pass & pending clears */
     VC7_UMD_PIPELINE_STATE                State;
@@ -769,6 +771,7 @@ VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
 
 HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
 HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
+VOID    Vc7UmdYieldShortWait(VC7_UMD_DEVICE *Dev);
 
 HRESULT Vc7UmdAppendPacket(VC7_UMD_DEVICE *Dev, const VC7_CMD_PACKET *Packet);
 HRESULT Vc7UmdFlushCommandStream(VC7_UMD_DEVICE *Dev, BOOL WaitForIdle);

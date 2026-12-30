@@ -514,9 +514,25 @@ static void CreateResourceCommon(
                          Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
                          Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
                          Format == DXGI_FORMAT_R10G10B10A2_UNORM));
+    if (!isBuffer && (BindFlags & D3D11_DDI_BIND_DECODER) != 0u && Usage != D3D10_DDI_USAGE_STAGING) {
+        if (!isPlanarYuv ||
+            res->Width < 16u || res->Width > 4096u ||
+            res->Height < 16u || res->Height > 4096u ||
+            (res->Width & 1u) != 0u || (res->Height & 1u) != 0u ||
+            res->ArraySize == 0u || res->ArraySize > VC7_UMD_MAX_HEVC_DPB_SLICES) {
+            /* WDDM D3D11 UMD contract: only E_OUTOFMEMORY fails CreateResource without d3d11.dll removing Dev */
+            Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+            return;
+        }
+    }
+
     BOOL wantHevcDpb = (isPlanarYuv &&
                         (BindFlags & D3D11_DDI_BIND_DECODER) != 0u &&
                         Usage != D3D10_DDI_USAGE_STAGING &&
+                        res->Width >= 16u && res->Width <= 4096u &&
+                        res->Height >= 16u && res->Height <= 4096u &&
+                        (res->Width & 1u) == 0u && (res->Height & 1u) == 0u &&
+                        res->ArraySize <= VC7_UMD_MAX_HEVC_DPB_SLICES &&
                         (res->ArraySize >= 2u ||
                          pPrimaryDesc == NULL ||
                          (BindFlags & D3D10_DDI_BIND_RENDER_TARGET) == 0u) &&
@@ -541,25 +557,17 @@ static void CreateResourceCommon(
                                    res->MipLevels == 1u &&
                                    res->ArraySize == 1u &&
                                    isExactModePrimary);
-    /* Gate RGB MPO/flip-primary eligibility strictly on isOptFlipPrimary (pPrimaryDesc != NULL)
-     * so IDXGIFactoryMedia / flip swapchains promote to MPO3 & hit the Step 2a/3 ResizeBuffers
-     * fallback ladder, while offscreen XAML DISPLAYABLE_SURFACE tiles (pPrimaryDesc == NULL)
-     * stay in Segment 2 UIF. */
-    BOOL isDisplayableRgb = (!isBuffer &&
-                             isMpoRgbFmt &&
-                             Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
-                             !res->IsCube &&
-                             Usage == D3D10_DDI_USAGE_DEFAULT &&
-                             res->SampleCount == 1u &&
-                             res->MipLevels == 1u &&
-                             res->ArraySize == 1u &&
-                             isOptFlipPrimary);
+    /* Keep windowed/XAML/AppContainer RGB flip swapchains (StartMenuExperienceHost, Explorer,
+     * Chrome UI) in Segment 2 native UIF tiling (CpuVisible=1, zero ShadowUifBo TFU blits in DWM),
+     * while promoting <=4K planar YUV (NV12/P010) video swapchains to Segment 1 Linear MPO3. */
     BOOL wantMpoOverlay = (!isBuffer &&
-                           ((isPlanarYuv && !isSrvOnlyPrivateYuv) || isDisplayableRgb) &&
+                           (isPlanarYuv && !isSrvOnlyPrivateYuv) &&
                            Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
                            !res->IsCube &&
                            !wantHevcDpb &&
                            hasHvs6Mpo &&
+                           res->Width <= 4096u &&
+                           res->Height <= 4096u &&
                            Usage == D3D10_DDI_USAGE_DEFAULT &&
                            res->SampleCount == 1u &&
                            res->MipLevels == 1u &&
@@ -676,7 +684,7 @@ static void CreateResourceCommon(
         }
     } else if (res->Width > 16384u || res->Height > 16384u ||
                res->Depth > 2048u || res->ArraySize > 2048u) {
-        Vc7UmdSetError(Dev, E_INVALIDARG);
+        Vc7UmdSetError(Dev, E_OUTOFMEMORY);
         return;
     }
 
@@ -717,9 +725,13 @@ static void CreateResourceCommon(
         res->IsHevcDpb  = TRUE;
         res->IsLinear   = TRUE;
         res->TilingMode = VC7_TILING_SAND128;
-        res->HevcAllocSlot = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId);
-        if (res->HevcAllocSlot == 0u) {
-            res->HevcAllocSlot = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId);
+        {
+            UINT32 pidSalt = ((GetCurrentProcessId() * 2654435761u) & 0x3FFF0000u) | 0x40000000u;
+            UINT32 seq16   = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId) & 0xFFFFu;
+            if (seq16 == 0u) {
+                seq16 = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId) & 0xFFFFu;
+            }
+            res->HevcAllocSlot = pidSalt | seq16;
         }
         allocFlags |= VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
 
@@ -754,7 +766,8 @@ static void CreateResourceCommon(
                 tier = Vc7TierCachedReadback;
                 allocFlags |= VC7_ALLOC_FLAG_CPU_READBACK;
             }
-        } else if (res->ArraySize <= 2u && !isSrvOnlyPrivateYuv) {
+        } else if (res->ArraySize <= 2u && !isSrvOnlyPrivateYuv &&
+                   res->Width <= 4096u && res->Height <= 4096u) {
             allocFlags |= VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
         }
         UINT32 rp = 0u, p1Off = 0u, p1Pitch = 0u, layerStride = 0u;
@@ -832,7 +845,7 @@ static void CreateResourceCommon(
                 res->ArraySize, res->IsCube ? true : false,
                 is3D ? true : false, res->SampleCount,
                 res->InternalFormat, true, &res->Layout)) {
-            Vc7UmdSetError(Dev, E_INVALIDARG);
+            Vc7UmdSetError(Dev, E_OUTOFMEMORY);
             return;
         }
         res->RowPitch   = res->Layout.Slices[0].Stride;
@@ -997,11 +1010,14 @@ static void CreateResourceCommon(
             HeapFree(GetProcessHeap(), 0, res->DecoderSysBuf);
             res->DecoderSysBuf = NULL;
         }
-        Vc7UmdSetError(Dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
+        Vc7UmdSetError(Dev, (hr == D3DDDIERR_DEVICEREMOVED) ? hr : E_OUTOFMEMORY);
         return;
     }
 
     res->hKMResource = allocCb.hKMResource;
+    if (res->IsHevcDpb && priv->ModifierCookie != 0ull) {
+        res->HevcAllocSlot = (UINT32)priv->ModifierCookie;
+    }
 
     hr = MakeResidentAndMapBo(Dev, allocInfo.hAllocation, allocBytes, tier, &res->Bo);
     if (FAILED(hr) && !isHevcDpb && !isBuffer &&
@@ -1054,6 +1070,9 @@ static void CreateResourceCommon(
             hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
             if (SUCCEEDED(hr) && allocInfo.hAllocation) {
                 res->hKMResource = allocCb.hKMResource;
+    if (res->IsHevcDpb && priv->ModifierCookie != 0ull) {
+        res->HevcAllocSlot = (UINT32)priv->ModifierCookie;
+    }
                 hr = MakeResidentAndMapBo(Dev, allocInfo.hAllocation, allocBytes, tier, &res->Bo);
             } else if (SUCCEEDED(hr)) {
                 hr = E_OUTOFMEMORY;
@@ -1066,7 +1085,7 @@ static void CreateResourceCommon(
             res->DecoderSysBuf = NULL;
         }
         DestroyResourceAllocation(Dev, res);
-        Vc7UmdSetError(Dev, hr);
+        Vc7UmdSetError(Dev, (hr == D3DDDIERR_DEVICEREMOVED) ? hr : E_OUTOFMEMORY);
         return;
     }
 

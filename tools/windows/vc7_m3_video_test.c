@@ -3086,33 +3086,39 @@ static BOOL RunD3d11VaIntraCase(
 
 static BOOL FindFfmpegExe(char *OutPath, size_t OutCap)
 {
-    static const char *kCandidates[] = {
-        "C:\\HEVC_Baseline\\ff\\ffmpeg.exe",
-        "C:\\HEVC_Baseline\\ff\\bin\\ffmpeg.exe"
-    };
-    for (size_t i = 0; i < sizeof(kCandidates) / sizeof(kCandidates[0]); i++) {
-        if (GetFileAttributesA(kCandidates[i]) != INVALID_FILE_ATTRIBUTES) {
-            strncpy(OutPath, kCandidates[i], OutCap - 1);
+    static const char *kRoots[] = { "V:\\HEVC_Baseline\\ff", "C:\\HEVC_Baseline\\ff" };
+    for (size_t r = 0; r < sizeof(kRoots) / sizeof(kRoots[0]); ++r) {
+        char direct1[MAX_PATH], direct2[MAX_PATH], pattern[MAX_PATH];
+        _snprintf(direct1, sizeof(direct1), "%s\\ffmpeg.exe", kRoots[r]);
+        _snprintf(direct2, sizeof(direct2), "%s\\bin\\ffmpeg.exe", kRoots[r]);
+        if (GetFileAttributesA(direct1) != INVALID_FILE_ATTRIBUTES) {
+            strncpy(OutPath, direct1, OutCap - 1);
             OutPath[OutCap - 1] = '\0';
             return TRUE;
         }
-    }
-    WIN32_FIND_DATAA fd;
-    HANDLE hf = FindFirstFileA("C:\\HEVC_Baseline\\ff\\*", &fd);
-    if (hf != INVALID_HANDLE_VALUE) {
-        do {
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
-                char cand[MAX_PATH];
-                _snprintf(cand, sizeof(cand), "C:\\HEVC_Baseline\\ff\\%s\\bin\\ffmpeg.exe", fd.cFileName);
-                if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
-                    strncpy(OutPath, cand, OutCap - 1);
-                    OutPath[OutCap - 1] = '\0';
-                    FindClose(hf);
-                    return TRUE;
+        if (GetFileAttributesA(direct2) != INVALID_FILE_ATTRIBUTES) {
+            strncpy(OutPath, direct2, OutCap - 1);
+            OutPath[OutCap - 1] = '\0';
+            return TRUE;
+        }
+        _snprintf(pattern, sizeof(pattern), "%s\\*", kRoots[r]);
+        WIN32_FIND_DATAA fd;
+        HANDLE hf = FindFirstFileA(pattern, &fd);
+        if (hf != INVALID_HANDLE_VALUE) {
+            do {
+                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && fd.cFileName[0] != '.') {
+                    char cand[MAX_PATH];
+                    _snprintf(cand, sizeof(cand), "%s\\%s\\bin\\ffmpeg.exe", kRoots[r], fd.cFileName);
+                    if (GetFileAttributesA(cand) != INVALID_FILE_ATTRIBUTES) {
+                        strncpy(OutPath, cand, OutCap - 1);
+                        OutPath[OutCap - 1] = '\0';
+                        FindClose(hf);
+                        return TRUE;
+                    }
                 }
-            }
-        } while (FindNextFileA(hf, &fd));
-        FindClose(hf);
+            } while (FindNextFileA(hf, &fd));
+            FindClose(hf);
+        }
     }
     return FALSE;
 }
@@ -3324,7 +3330,8 @@ static void RunHevcConformanceSuite(
     ID3D11Device *Dev,
     ID3D11DeviceContext *Ctx,
     ID3D11VideoDevice *VDev,
-    ID3D11VideoContext *VCtx)
+    ID3D11VideoContext *VCtx,
+    VC7_NODE1_ESCAPE_PACKET *OutTelStorm)
 {
     (void)EnableLoadDriverPrivilege();
 
@@ -3375,22 +3382,25 @@ static void RunHevcConformanceSuite(
     char ffExe[MAX_PATH] = { 0 };
     if (FindFfmpegExe(ffExe, sizeof(ffExe))) {
         static const struct {
-            const char *Path;
+            const char *PrimaryPath;
+            const char *FallbackPath;
             BOOL        Is10Bit;
             int         Frames;
             const char *Label;
         } kVecs[] = {
-            { "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_bpyramid.h265",   FALSE, 16, "Conformance: Main 8-bit IDR/P/B-Pyramid (16f)" },
-            { "C:\\RasPutWinTest\\hevc_vectors\\vec_main10_bpyramid.h265",  TRUE,  16, "Conformance: Main10 10-bit IDR/P/B-Pyramid (16f)" },
-            { "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_tiles_wpp.h265",  FALSE, 12, "Conformance: Main 8-bit Multi-Tile/WPP/WP (12f)" },
-            { "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_custom_sl.h265",  FALSE,  8, "Conformance: Main 8-bit Scaling Lists (8f)" },
-            { "C:\\RasPutWinTest\\hevc_vectors\\vec_main10_wpp_wp.h265",    TRUE,  12, "Conformance: Main10 10-bit WPP + WP (12f)" },
-            { "V:\\HEVC_Baseline\\bbb_4kp60_8bit_22m.mp4",                  FALSE, 12, "Conformance: 4K 3840x2160 8-bit Main (12f)" },
-            { "V:\\HEVC_Baseline\\bbb_4kp60_10bit_25m.mp4",                 TRUE,  12, "Conformance: 4K 3840x2160 10-bit Main10 (12f)" },
-            { "V:\\HEVC_Baseline\\jellyfish_4k_hevc_10bit_120m.mkv",        TRUE,  10, "Conformance: 4K 120Mbps 10-bit Jellyfish (10f)" }
+            { "V:\\HEVC_Baseline\\hevc_vectors\\vec_main8_bpyramid.h265",  "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_bpyramid.h265",  FALSE, 16, "Conformance: Main 8-bit IDR/P/B-Pyramid (16f)" },
+            { "V:\\HEVC_Baseline\\hevc_vectors\\vec_main10_bpyramid.h265", "C:\\RasPutWinTest\\hevc_vectors\\vec_main10_bpyramid.h265", TRUE,  16, "Conformance: Main10 10-bit IDR/P/B-Pyramid (16f)" },
+            { "V:\\HEVC_Baseline\\hevc_vectors\\vec_main8_tiles_wpp.h265", "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_tiles_wpp.h265", FALSE, 12, "Conformance: Main 8-bit Multi-Tile/WPP/WP (12f)" },
+            { "V:\\HEVC_Baseline\\hevc_vectors\\vec_main8_custom_sl.h265", "C:\\RasPutWinTest\\hevc_vectors\\vec_main8_custom_sl.h265", FALSE,  8, "Conformance: Main 8-bit Scaling Lists (8f)" },
+            { "V:\\HEVC_Baseline\\hevc_vectors\\vec_main10_wpp_wp.h265",   "C:\\RasPutWinTest\\hevc_vectors\\vec_main10_wpp_wp.h265",   TRUE,  12, "Conformance: Main10 10-bit WPP + WP (12f)" },
+            { "V:\\HEVC_Baseline\\bbb_4kp60_8bit_22m.mp4",                 "C:\\HEVC_Baseline\\bbb_4kp60_8bit_22m.mp4",                 FALSE, 12, "Conformance: 4K 3840x2160 8-bit Main (12f)" },
+            { "V:\\HEVC_Baseline\\bbb_4kp60_10bit_25m.mp4",                "C:\\HEVC_Baseline\\bbb_4kp60_10bit_25m.mp4",                TRUE,  12, "Conformance: 4K 3840x2160 10-bit Main10 (12f)" },
+            { "V:\\HEVC_Baseline\\jellyfish_4k_hevc_10bit_120m.mkv",       "C:\\HEVC_Baseline\\jellyfish_4k_hevc_10bit_120m.mkv",       TRUE,  10, "Conformance: 4K 120Mbps 10-bit Jellyfish (10f)" }
         };
         for (size_t i = 0; i < sizeof(kVecs) / sizeof(kVecs[0]); i++) {
-            CompareFfmpegD3d11VaVsSw(ffExe, kVecs[i].Path, kVecs[i].Is10Bit, kVecs[i].Frames, kVecs[i].Label);
+            const char *usePath = (GetFileAttributesA(kVecs[i].PrimaryPath) != INVALID_FILE_ATTRIBUTES)
+                ? kVecs[i].PrimaryPath : kVecs[i].FallbackPath;
+            CompareFfmpegD3d11VaVsSw(ffExe, usePath, kVecs[i].Is10Bit, kVecs[i].Frames, kVecs[i].Label);
         }
     } else {
         RecordResult("Find ffmpeg.exe for Multi-Frame Conformance", FALSE, "ffmpeg.exe not found under C:\\HEVC_Baseline\\ff");
@@ -3424,7 +3434,14 @@ static void RunHevcConformanceSuite(
     }
     RunD3d11VaIntraCase(Dev, Ctx, VDev, VCtx, FALSE, "D3D11VA Direct 8-bit Main + Staging Readback");
     RunD3d11VaIntraCase(Dev, Ctx, VDev, VCtx, TRUE,  "D3D11VA Direct 10-bit Main10 + Staging Readback");
+    ID3D11DeviceContext_ClearState(Ctx);
+    ID3D11DeviceContext_Flush(Ctx);
+    if (OutTelStorm) *OutTelStorm = telStorm;
+}
 
+static void CheckHevcConformanceTeardown(LUID AdapterLuid, const VC7_NODE1_ESCAPE_PACKET *pTelStorm)
+{
+    VC7_NODE1_ESCAPE_PACKET telStorm = *pTelStorm;
     /* 4. Final Hardware Telemetry Gate (0 MMU faults, 0 Phase-1 errors, 0 leaks, steady ISR/DPC < 15/50 us) */
     {
         VC7_KMT_API kmt;
@@ -5628,6 +5645,541 @@ static int RunHevcLeakSuite(LUID AdapterLuid, int Iterations)
     return (g_FailCount == 0) ? 0 : 1;
 }
 
+#ifndef DXGI_SHARED_RESOURCE_READ
+#define DXGI_SHARED_RESOURCE_READ (0x80000000L)
+#endif
+
+static int RunCrossProcSand128Child(
+    ID3D11Device *Dev,
+    ID3D11DeviceContext *Ctx,
+    ID3D11VideoDevice *VDev,
+    ID3D11VideoContext *VCtx,
+    ID3D11VideoContext1 *VCtx1,
+    HANDLE hShared,
+    BOOL Is10Bit)
+{
+    const UINT w = 64u, h = 64u;
+    DXGI_FORMAT fmt = Is10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+
+    ID3D11Device1 *dev1 = NULL;
+    HRESULT hr = ID3D11Device_QueryInterface(Dev, &IID_ID3D11Device1, (void **)&dev1);
+    if (FAILED(hr) || !dev1) {
+        printf("  [CHILD] QI ID3D11Device1 failed hr=0x%08X\n", (unsigned)hr);
+        return 10;
+    }
+
+    ID3D11Texture2D *sharedTex = NULL;
+    hr = ID3D11Device1_OpenSharedResource1(dev1, hShared, &IID_ID3D11Texture2D, (void **)&sharedTex);
+    ID3D11Device1_Release(dev1);
+    if (FAILED(hr) || !sharedTex) {
+        printf("  [CHILD] OpenSharedResource1 failed hr=0x%08X\n", (unsigned)hr);
+        return 11;
+    }
+
+    /* 1. Cross-process CopySubresourceRegion detile -> STAGING linear NV12/P010 */
+    D3D11_TEXTURE2D_DESC stDesc;
+    memset(&stDesc, 0, sizeof(stDesc));
+    stDesc.Width            = w;
+    stDesc.Height           = h;
+    stDesc.MipLevels        = 1u;
+    stDesc.ArraySize        = 1u;
+    stDesc.Format           = fmt;
+    stDesc.SampleDesc.Count = 1u;
+    stDesc.Usage            = D3D11_USAGE_STAGING;
+    stDesc.CPUAccessFlags   = D3D11_CPU_ACCESS_READ;
+
+    ID3D11Texture2D *stg = NULL;
+    hr = ID3D11Device_CreateTexture2D(Dev, &stDesc, NULL, &stg);
+    if (FAILED(hr) || !stg) {
+        ID3D11Texture2D_Release(sharedTex);
+        printf("  [CHILD] CreateTexture2D(STAGING) failed hr=0x%08X\n", (unsigned)hr);
+        return 12;
+    }
+
+    ID3D11DeviceContext_CopySubresourceRegion(Ctx, (ID3D11Resource *)stg, 0u, 0u, 0u, 0u,
+                                              (ID3D11Resource *)sharedTex, 0u, NULL);
+    D3D11_MAPPED_SUBRESOURCE mr;
+    memset(&mr, 0, sizeof(mr));
+    hr = ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stg, 0u, D3D11_MAP_READ, 0u, &mr);
+    if (FAILED(hr)) {
+        ID3D11Texture2D_Release(stg);
+        ID3D11Texture2D_Release(sharedTex);
+        printf("  [CHILD] Map(STAGING) failed hr=0x%08X\n", (unsigned)hr);
+        return 13;
+    }
+
+    int mism = 0;
+    const uint8_t *base = (const uint8_t *)mr.pData;
+    if (!Is10Bit) {
+        for (UINT y = 0; y < h; y++) {
+            const uint8_t *row = base + y * mr.RowPitch;
+            for (UINT x = 0; x < w; x++) {
+                if (row[x] != g_HevcIntraRefYuv_8bit[y * w + x]) mism++;
+            }
+        }
+        const uint8_t *uvBase = base + h * mr.RowPitch;
+        for (UINT cy = 0; cy < h / 2u; cy++) {
+            const uint8_t *row = uvBase + cy * mr.RowPitch;
+            for (UINT cx = 0; cx < w / 2u; cx++) {
+                if (row[cx * 2u + 0u] != g_HevcIntraRefYuv_8bit[4096u + cy * 32u + cx]) mism++;
+                if (row[cx * 2u + 1u] != g_HevcIntraRefYuv_8bit[5120u + cy * 32u + cx]) mism++;
+            }
+        }
+    } else {
+        for (UINT y = 0; y < h; y++) {
+            const uint16_t *row = (const uint16_t *)(base + y * mr.RowPitch);
+            for (UINT x = 0; x < w; x++) {
+                if ((row[x] >> 6) != g_HevcIntraRefYuv_10bit[y * w + x] || (row[x] & 0x3Fu) != 0u) mism++;
+            }
+        }
+        const uint8_t *uvBase = base + h * mr.RowPitch;
+        for (UINT cy = 0; cy < h / 2u; cy++) {
+            const uint16_t *row = (const uint16_t *)(uvBase + cy * mr.RowPitch);
+            for (UINT cx = 0; cx < w / 2u; cx++) {
+                if ((row[cx * 2u + 0u] >> 6) != g_HevcIntraRefYuv_10bit[4096u + cy * 32u + cx] ||
+                    (row[cx * 2u + 0u] & 0x3Fu) != 0u) mism++;
+                if ((row[cx * 2u + 1u] >> 6) != g_HevcIntraRefYuv_10bit[5120u + cy * 32u + cx] ||
+                    (row[cx * 2u + 1u] & 0x3Fu) != 0u) mism++;
+            }
+        }
+    }
+    ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stg, 0u);
+    ID3D11Texture2D_Release(stg);
+    if (mism != 0) {
+        ID3D11Texture2D_Release(sharedTex);
+        printf("  [CHILD] Cross-process CopySubresourceRegion YUV mismatch=%d\n", mism);
+        return 14;
+    }
+
+    /* 2. Cross-process VideoProcessorBlt (exact Chrome GPU -> dwm.exe Vc7CmdHevcDetileBind path!) */
+    D3D11_TEXTURE2D_DESC rtDesc;
+    memset(&rtDesc, 0, sizeof(rtDesc));
+    rtDesc.Width            = w;
+    rtDesc.Height           = h;
+    rtDesc.MipLevels        = 1u;
+    rtDesc.ArraySize        = 1u;
+    rtDesc.Format           = DXGI_FORMAT_B8G8R8A8_UNORM;
+    rtDesc.SampleDesc.Count = 1u;
+    rtDesc.Usage            = D3D11_USAGE_DEFAULT;
+    rtDesc.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+
+    ID3D11Texture2D *dstTex = NULL;
+    hr = ID3D11Device_CreateTexture2D(Dev, &rtDesc, NULL, &dstTex);
+    if (FAILED(hr) || !dstTex) {
+        ID3D11Texture2D_Release(sharedTex);
+        printf("  [CHILD] CreateTexture2D(dst BGRA8) failed hr=0x%08X\n", (unsigned)hr);
+        return 15;
+    }
+
+    D3D11_VIDEO_PROCESSOR_CONTENT_DESC cdesc;
+    memset(&cdesc, 0, sizeof(cdesc));
+    cdesc.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+    cdesc.InputWidth       = w;
+    cdesc.InputHeight      = h;
+    cdesc.OutputWidth      = w;
+    cdesc.OutputHeight     = h;
+    cdesc.Usage            = D3D11_VIDEO_USAGE_PLAYBACK_NORMAL;
+
+    ID3D11VideoProcessorEnumerator *vpEnum = NULL;
+    ID3D11VideoProcessor *vp = NULL;
+    ID3D11VideoProcessorInputView *vpiv = NULL;
+    ID3D11VideoProcessorOutputView *vpov = NULL;
+    hr = ID3D11VideoDevice_CreateVideoProcessorEnumerator(VDev, &cdesc, &vpEnum);
+    if (SUCCEEDED(hr)) hr = ID3D11VideoDevice_CreateVideoProcessor(VDev, vpEnum, 0u, &vp);
+    if (SUCCEEDED(hr)) {
+        D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC ivd;
+        memset(&ivd, 0, sizeof(ivd));
+        ivd.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+        ivd.Texture2D.ArraySlice = 0u;
+        hr = ID3D11VideoDevice_CreateVideoProcessorInputView(VDev, (ID3D11Resource *)sharedTex, vpEnum, &ivd, &vpiv);
+    }
+    if (SUCCEEDED(hr)) {
+        D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC ovd;
+        memset(&ovd, 0, sizeof(ovd));
+        ovd.ViewDimension = D3D11_VPOV_DIMENSION_TEXTURE2D;
+        hr = ID3D11VideoDevice_CreateVideoProcessorOutputView(VDev, (ID3D11Resource *)dstTex, vpEnum, &ovd, &vpov);
+    }
+    if (SUCCEEDED(hr)) {
+        ID3D11VideoContext1_VideoProcessorSetStreamColorSpace1(
+            VCtx1, vp, 0u, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709);
+        ID3D11VideoContext1_VideoProcessorSetOutputColorSpace1(
+            VCtx1, vp, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709);
+        D3D11_VIDEO_PROCESSOR_STREAM strm;
+        memset(&strm, 0, sizeof(strm));
+        strm.Enable = TRUE;
+        strm.pInputSurface = vpiv;
+        hr = ID3D11VideoContext_VideoProcessorBlt(VCtx, vp, vpov, 0u, 1u, &strm);
+    }
+
+    uint8_t actRgb[64u * 64u * 3u];
+    uint8_t refRgb[64u * 64u * 3u];
+    memset(actRgb, 0, sizeof(actRgb));
+    memset(refRgb, 0, sizeof(refRgb));
+    if (SUCCEEDED(hr)) {
+        hr = ReadbackRgb8FromTexture(Dev, Ctx, dstTex, DXGI_FORMAT_B8G8R8A8_UNORM, w, h, actRgb);
+    }
+
+    HRESULT hrRemoved = ID3D11Device_GetDeviceRemovedReason(Dev);
+    if (vpov)   ID3D11VideoProcessorOutputView_Release(vpov);
+    if (vpiv)   ID3D11VideoProcessorInputView_Release(vpiv);
+    if (vp)     ID3D11VideoProcessor_Release(vp);
+    if (vpEnum) ID3D11VideoProcessorEnumerator_Release(vpEnum);
+    ID3D11Texture2D_Release(dstTex);
+
+    if (FAILED(hr) || FAILED(hrRemoved)) {
+        ID3D11Texture2D_Release(sharedTex);
+        printf("  [CHILD] Cross-process VideoProcessorBlt failed hr=0x%08X removed=0x%08X\n",
+               (unsigned)hr, (unsigned)hrRemoved);
+        return 16;
+    }
+
+    uint16_t yPlane[64u * 64u];
+    uint16_t uPlane[32u * 32u];
+    uint16_t vPlane[32u * 32u];
+    for (UINT i = 0; i < w * h; ++i) {
+        yPlane[i] = Is10Bit ? g_HevcIntraRefYuv_10bit[i] : (uint16_t)g_HevcIntraRefYuv_8bit[i];
+    }
+    for (UINT i = 0; i < (w / 2u) * (h / 2u); ++i) {
+        uPlane[i] = Is10Bit ? g_HevcIntraRefYuv_10bit[4096u + i] : (uint16_t)g_HevcIntraRefYuv_8bit[4096u + i];
+        vPlane[i] = Is10Bit ? g_HevcIntraRefYuv_10bit[5120u + i] : (uint16_t)g_HevcIntraRefYuv_8bit[5120u + i];
+    }
+    double invMax = Is10Bit ? (1.0 / 1023.0) : (1.0 / 255.0);
+    for (UINT y = 0; y < h; ++y) {
+        for (UINT x = 0; x < w; ++x) {
+            double cx = ((double)x + 0.5) * 0.5 - 0.5;
+            double cy = ((double)y + 0.5) * 0.5 - 0.5;
+            double Ys = (double)yPlane[y * w + x] * invMax;
+            double Us = BilinearSamplePlane(uPlane, w / 2u, h / 2u, cx, cy, 0.0, 0.0, 31.0, 31.0, invMax);
+            double Vs = BilinearSamplePlane(vPlane, w / 2u, h / 2u, cx, cy, 0.0, 0.0, 31.0, 31.0, invMax);
+            double r = 0.0, g = 0.0, b = 0.0;
+            YuvToRgbRef(Ys, Us, Vs, 1, Is10Bit, FALSE, &r, &g, &b);
+            uint8_t *p = refRgb + ((size_t)y * w + x) * 3u;
+            p[0] = ToU8(r);
+            p[1] = ToU8(g);
+            p[2] = ToU8(b);
+        }
+    }
+
+    double psnr = 0.0, ssim = 0.0;
+    ComputePsnrAndSsimRgb(refRgb, actRgb, w, h, &psnr, &ssim);
+
+    /* 3. Cross-process Planar SRV creation on shared SAND128 texture */
+    D3D11_SHADER_RESOURCE_VIEW_DESC srvDesc;
+    memset(&srvDesc, 0, sizeof(srvDesc));
+    srvDesc.Format                    = Is10Bit ? DXGI_FORMAT_R16_UNORM : DXGI_FORMAT_R8_UNORM;
+    srvDesc.ViewDimension             = D3D11_SRV_DIMENSION_TEXTURE2D;
+    srvDesc.Texture2D.MostDetailedMip = 0u;
+    srvDesc.Texture2D.MipLevels       = 1u;
+    ID3D11ShaderResourceView *ySrv = NULL;
+    HRESULT hrSrv = ID3D11Device_CreateShaderResourceView(Dev, (ID3D11Resource *)sharedTex, &srvDesc, &ySrv);
+    if (ySrv) ID3D11ShaderResourceView_Release(ySrv);
+
+    ID3D11Texture2D_Release(sharedTex);
+
+    if (psnr < MIN_PSNR_DB || ssim < MIN_SSIM || FAILED(hrSrv)) {
+        printf("  [CHILD] Cross-process VP quality/SRV fail: PSNR=%.2f SSIM=%.5f hrSrv=0x%08X\n",
+               psnr, ssim, (unsigned)hrSrv);
+        return 17;
+    }
+    printf("  [CHILD] PASS (%s): YUV_mism=0 VP_PSNR=%.2f dB SSIM=%.5f SRV=0x%08X\n",
+           Is10Bit ? "10-bit P010 SAND128" : "8-bit NV12 SAND128", psnr, ssim, (unsigned)hrSrv);
+    fflush(stdout);
+    return 0;
+}
+
+static BOOL RunCrossProcOneCase(
+    ID3D11Device *Dev,
+    ID3D11VideoDevice *VDev,
+    ID3D11VideoContext *VCtx,
+    BOOL Is10Bit,
+    const char *Label)
+{
+    const GUID *profile = Is10Bit ? &kVc7HevcMain10Guid : &kVc7HevcMainGuid;
+    DXGI_FORMAT fmt = Is10Bit ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
+    const UINT w = 64u, h = 64u;
+
+    WCHAR exePath[MAX_PATH];
+    if (GetModuleFileNameW(NULL, exePath, MAX_PATH) == 0u) {
+        RecordResult(Label, FALSE, "GetModuleFileNameW failed");
+        return FALSE;
+    }
+
+    D3D11_VIDEO_DECODER_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.Guid         = *profile;
+    desc.SampleWidth  = w;
+    desc.SampleHeight = h;
+    desc.OutputFormat = fmt;
+
+    D3D11_VIDEO_DECODER_CONFIG cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    HRESULT hr = ID3D11VideoDevice_GetVideoDecoderConfig(VDev, &desc, 0u, &cfg);
+    ID3D11VideoDecoder *dec = NULL;
+    if (SUCCEEDED(hr)) {
+        hr = ID3D11VideoDevice_CreateVideoDecoder(VDev, &desc, &cfg, &dec);
+    }
+    if (FAILED(hr) || !dec) {
+        RecordResult(Label, FALSE, "CreateVideoDecoder failed");
+        return FALSE;
+    }
+
+    D3D11_TEXTURE2D_DESC td;
+    memset(&td, 0, sizeof(td));
+    td.Width            = w;
+    td.Height           = h;
+    td.MipLevels        = 1u;
+    td.ArraySize        = 1u;
+    td.Format           = fmt;
+    td.SampleDesc.Count = 1u;
+    td.Usage            = D3D11_USAGE_DEFAULT;
+    td.BindFlags        = D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE;
+    td.MiscFlags        = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+    ID3D11Texture2D *dpbTex = NULL;
+    hr = ID3D11Device_CreateTexture2D(Dev, &td, NULL, &dpbTex);
+    if (FAILED(hr) || !dpbTex) {
+        ID3D11VideoDecoder_Release(dec);
+        char d[96]; sprintf(d, "CreateTexture2D(SHARED_NTHANDLE|DECODER) failed hr=0x%08X", (unsigned)hr);
+        RecordResult(Label, FALSE, d);
+        return FALSE;
+    }
+
+    D3D11_VIDEO_DECODER_OUTPUT_VIEW_DESC vdovDesc;
+    memset(&vdovDesc, 0, sizeof(vdovDesc));
+    vdovDesc.DecodeProfile        = *profile;
+    vdovDesc.ViewDimension        = D3D11_VDOV_DIMENSION_TEXTURE2D;
+    vdovDesc.Texture2D.ArraySlice = 0u;
+
+    ID3D11VideoDecoderOutputView *vdov = NULL;
+    hr = ID3D11VideoDevice_CreateVideoDecoderOutputView(VDev, (ID3D11Resource *)dpbTex, &vdovDesc, &vdov);
+    if (SUCCEEDED(hr)) {
+        hr = ID3D11VideoContext_DecoderBeginFrame(VCtx, dec, vdov, 0u, NULL);
+    }
+
+    if (SUCCEEDED(hr)) {
+        void *pBuf = NULL;
+        UINT bufSz = 0u;
+        DXVA_PicParams_HEVC pp;
+        memset(&pp, 0, sizeof(pp));
+        pp.PicWidthInMinCbsY  = (USHORT)(w >> 3);
+        pp.PicHeightInMinCbsY = (USHORT)(h >> 3);
+        pp.chroma_format_idc  = 1;
+        pp.bit_depth_luma_minus8   = Is10Bit ? 2 : 0;
+        pp.bit_depth_chroma_minus8 = Is10Bit ? 2 : 0;
+        pp.log2_max_pic_order_cnt_lsb_minus4 = 4;
+        pp.CurrPic.Index7Bits     = 0;
+        pp.CurrPic.AssociatedFlag = 0;
+        pp.log2_min_luma_coding_block_size_minus3     = 0;
+        pp.log2_diff_max_min_luma_coding_block_size   = 3;
+        pp.log2_min_transform_block_size_minus2       = 0;
+        pp.log2_diff_max_min_transform_block_size     = 3;
+        pp.sps_temporal_mvp_enabled_flag              = 1;
+        pp.pps_loop_filter_across_slices_enabled_flag = 1;
+        pp.pps_deblocking_filter_disabled_flag        = 1;
+        pp.IrapPicFlag  = 1;
+        pp.IdrPicFlag   = 1;
+        pp.IntraPicFlag = 1;
+        for (int i = 0; i < 15; i++) pp.RefPicList[i].bPicEntry = 0xFF;
+        for (int i = 0; i < 8; i++) {
+            pp.RefPicSetStCurrBefore[i] = 0xFF;
+            pp.RefPicSetStCurrAfter[i]  = 0xFF;
+            pp.RefPicSetLtCurr[i]       = 0xFF;
+        }
+
+        const uint8_t *nal = Is10Bit ? g_HevcIntraNal_10bit : g_HevcIntraNal_8bit;
+        UINT nalLen        = Is10Bit ? VC7_INTRA_10BIT_NAL_LEN : VC7_INTRA_8BIT_NAL_LEN;
+        UINT bsLen         = 3u + nalLen;
+        DXVA_Slice_HEVC_Short sc;
+        memset(&sc, 0, sizeof(sc));
+        sc.BSNALunitDataLocation = 0;
+        sc.SliceBytesInBuffer    = bsLen;
+
+        hr = ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS, &bufSz, &pBuf);
+        if (SUCCEEDED(hr) && pBuf && bufSz >= sizeof(pp)) {
+            memcpy(pBuf, &pp, sizeof(pp));
+            ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS);
+        }
+        if (SUCCEEDED(hr)) {
+            hr = ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM, &bufSz, &pBuf);
+            if (SUCCEEDED(hr) && pBuf && bufSz >= bsLen) {
+                uint8_t *dst = (uint8_t *)pBuf;
+                dst[0] = 0x00; dst[1] = 0x00; dst[2] = 0x01;
+                memcpy(dst + 3, nal, nalLen);
+                ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_BITSTREAM);
+            }
+        }
+        if (SUCCEEDED(hr)) {
+            hr = ID3D11VideoContext_GetDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL, &bufSz, &pBuf);
+            if (SUCCEEDED(hr) && pBuf && bufSz >= sizeof(sc)) {
+                memcpy(pBuf, &sc, sizeof(sc));
+                ID3D11VideoContext_ReleaseDecoderBuffer(VCtx, dec, D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL);
+            }
+        }
+
+        D3D11_VIDEO_DECODER_BUFFER_DESC bds[3];
+        memset(bds, 0, sizeof(bds));
+        bds[0].BufferType = D3D11_VIDEO_DECODER_BUFFER_PICTURE_PARAMETERS;
+        bds[0].DataSize   = sizeof(pp);
+        bds[1].BufferType = D3D11_VIDEO_DECODER_BUFFER_BITSTREAM;
+        bds[1].DataSize   = bsLen;
+        bds[2].BufferType = D3D11_VIDEO_DECODER_BUFFER_SLICE_CONTROL;
+        bds[2].DataSize   = sizeof(sc);
+        if (SUCCEEDED(hr)) hr = ID3D11VideoContext_SubmitDecoderBuffers(VCtx, dec, 3u, bds);
+        if (SUCCEEDED(hr)) hr = ID3D11VideoContext_DecoderEndFrame(VCtx, dec);
+    }
+
+    IDXGIResource1 *res1 = NULL;
+    HANDLE hRaw = NULL, hInheritable = NULL;
+    if (SUCCEEDED(hr)) {
+        hr = ID3D11Texture2D_QueryInterface(dpbTex, &IID_IDXGIResource1, (void **)&res1);
+        if (SUCCEEDED(hr) && res1) {
+            hr = IDXGIResource1_CreateSharedHandle(res1, NULL, DXGI_SHARED_RESOURCE_READ, NULL, &hRaw);
+            IDXGIResource1_Release(res1);
+        }
+    }
+    if (SUCCEEDED(hr) && hRaw) {
+        if (!DuplicateHandle(GetCurrentProcess(), hRaw, GetCurrentProcess(), &hInheritable,
+                             0u, TRUE, DUPLICATE_SAME_ACCESS)) {
+            hr = HRESULT_FROM_WIN32(GetLastError());
+        }
+    }
+
+    DWORD childExit = 99u;
+    if (SUCCEEDED(hr) && hInheritable) {
+        WCHAR cmdLine[MAX_PATH + 128];
+        STARTUPINFOW si;
+        PROCESS_INFORMATION pi;
+        memset(&si, 0, sizeof(si));
+        si.cb = sizeof(si);
+        memset(&pi, 0, sizeof(pi));
+        _snwprintf(cmdLine, (sizeof(cmdLine) / sizeof(cmdLine[0])) - 1,
+                   L"\"%ls\" test-crossproc-child 0x%llX %d",
+                   exePath, (unsigned long long)(uintptr_t)hInheritable, Is10Bit ? 1 : 0);
+        cmdLine[(sizeof(cmdLine) / sizeof(cmdLine[0])) - 1] = 0;
+
+        if (CreateProcessW(exePath, cmdLine, NULL, NULL, TRUE, 0u, NULL, NULL, &si, &pi)) {
+            if (WaitForSingleObject(pi.hProcess, 15000u) == WAIT_OBJECT_0) {
+                GetExitCodeProcess(pi.hProcess, &childExit);
+            } else {
+                TerminateProcess(pi.hProcess, 98u);
+                childExit = 98u;
+            }
+            CloseHandle(pi.hThread);
+            CloseHandle(pi.hProcess);
+        } else {
+            childExit = 97u;
+        }
+    }
+
+    if (hInheritable) CloseHandle(hInheritable);
+    if (hRaw) CloseHandle(hRaw);
+    if (vdov) ID3D11VideoDecoderOutputView_Release(vdov);
+    ID3D11Texture2D_Release(dpbTex);
+    ID3D11VideoDecoder_Release(dec);
+
+    char d[128];
+    sprintf(d, "hr=0x%08X childExit=%lu", (unsigned)hr, (unsigned long)childExit);
+    RecordResult(Label, SUCCEEDED(hr) && childExit == 0u, d);
+    return (SUCCEEDED(hr) && childExit == 0u);
+}
+
+static void RunCrossProcSand128AndBoundsSuite(
+    LUID AdapterLuid,
+    ID3D11Device *Dev,
+    ID3D11DeviceContext *Ctx,
+    ID3D11VideoDevice *VDev,
+    ID3D11VideoContext *VCtx)
+{
+    (void)AdapterLuid;
+    (void)EnableLoadDriverPrivilege();
+
+    /* 1. Verify 8K (7680x4320), >4096 (4098x2160), odd (3841x2160), and <16 (8x8) cleanly decline HW decode */
+    {
+        static const struct { UINT W; UINT H; DXGI_FORMAT Fmt; } kBadShapes[] = {
+            { 7680u, 4320u, DXGI_FORMAT_NV12 },
+            { 7680u, 4320u, DXGI_FORMAT_P010 },
+            { 4098u, 2160u, DXGI_FORMAT_NV12 },
+            { 3840u, 4098u, DXGI_FORMAT_P010 },
+            { 3841u, 2160u, DXGI_FORMAT_NV12 },
+            {    8u,    8u, DXGI_FORMAT_NV12 },
+            { 3840u, 2160u, DXGI_FORMAT_B8G8R8A8_UNORM }
+        };
+        int declinedCfg = 0;
+        for (size_t i = 0; i < sizeof(kBadShapes) / sizeof(kBadShapes[0]); ++i) {
+            D3D11_VIDEO_DECODER_DESC bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.Guid         = (kBadShapes[i].Fmt == DXGI_FORMAT_P010) ? kVc7HevcMain10Guid : kVc7HevcMainGuid;
+            bd.SampleWidth  = kBadShapes[i].W;
+            bd.SampleHeight = kBadShapes[i].H;
+            bd.OutputFormat = kBadShapes[i].Fmt;
+            UINT cnt = 99u;
+            HRESULT hrC = ID3D11VideoDevice_GetVideoDecoderConfigCount(VDev, &bd, &cnt);
+            if (FAILED(hrC) || cnt == 0u) declinedCfg++;
+        }
+
+        D3D11_TEXTURE2D_DESC td8k;
+        memset(&td8k, 0, sizeof(td8k));
+        td8k.Width            = 7680u;
+        td8k.Height           = 4320u;
+        td8k.MipLevels        = 1u;
+        td8k.ArraySize        = 4u;
+        td8k.Format           = DXGI_FORMAT_NV12;
+        td8k.SampleDesc.Count = 1u;
+        td8k.Usage            = D3D11_USAGE_DEFAULT;
+        td8k.BindFlags        = D3D11_BIND_DECODER;
+        ID3D11Texture2D *tex8k = NULL;
+        HRESULT hr8k = ID3D11Device_CreateTexture2D(Dev, &td8k, NULL, &tex8k);
+        if (tex8k) ID3D11Texture2D_Release(tex8k);
+
+        int totalBad = (int)(sizeof(kBadShapes) / sizeof(kBadShapes[0]));
+        char d[128];
+        sprintf(d, "declinedCfg=%d/%d 8kTexHr=0x%08X", declinedCfg, totalBad, (unsigned)hr8k);
+        RecordResult("8K / >4096 / Odd / Non-YUV Decoder Clean Fallback",
+                     declinedCfg == totalBad && FAILED(hr8k), d);
+    }
+
+    /* 2. Cross-process SHARED_NTHANDLE SAND128 8-bit NV12 & 10-bit P010 -> child VideoProcessorBlt + Copy + SRV */
+    RunCrossProcOneCase(Dev, VDev, VCtx, FALSE, "Cross-Process SHARED_NTHANDLE SAND128 8-bit -> Child VP+Copy");
+    RunCrossProcOneCase(Dev, VDev, VCtx, TRUE,  "Cross-Process SHARED_NTHANDLE SAND128 10-bit -> Child VP+Copy");
+    ID3D11DeviceContext_ClearState(Ctx);
+    ID3D11DeviceContext_Flush(Ctx);
+}
+
+static void CheckCrossProcSand128Teardown(LUID AdapterLuid)
+{
+    /* 3. Verify 0 MMU faults, 0 TDRs, and 0 leaked ContigSlices after cross-process close */
+    {
+        VC7_KMT_API kmt;
+        if (LoadVc7KmtApi(&kmt)) {
+            D3DKMT_OPENADAPTERFROMLUID oa;
+            memset(&oa, 0, sizeof(oa));
+            oa.AdapterLuid = AdapterLuid;
+            if (kmt.OpenAdapterFromLuid(&oa) == 0) {
+                VC7_NODE1_ESCAPE_PACKET tel;
+                BOOL ok = FALSE;
+                for (int w = 0; w < 30; ++w) {
+                    ok = QueryNode1Diag(&kmt, oa.hAdapter, Vc7Node1EscQueryTelemetry, 0, 0, 0, 0, &tel);
+                    if (ok && tel.HevcActiveSlices == 0u) break;
+                    Sleep(10);
+                }
+                char d[160];
+                sprintf(d, "Slices=%u MMUFaults=%llu N0Tdr=%u N1Tdr=%u P1Err=%llu",
+                        tel.HevcActiveSlices, (unsigned long long)tel.MmuFaultCount,
+                        tel.Node0TdrResetCount, tel.Node1TdrResetCount,
+                        (unsigned long long)tel.Node1Phase1Errors);
+                RecordResult("Cross-Process SAND128 Teardown & Zero-Fault Gate",
+                             ok && tel.HevcActiveSlices == 0u &&
+                             tel.MmuFaultCount == 0ull &&
+                             tel.Node0TdrResetCount == 0u &&
+                             tel.Node1TdrResetCount == 0u &&
+                             tel.Node1Phase1Errors == 0ull, d);
+                D3DKMT_CLOSEADAPTER ca = { oa.hAdapter };
+                kmt.CloseAdapter(&ca);
+            }
+        }
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = (argc >= 2) ? argv[1] : "test-vp-all";
@@ -5760,8 +6312,39 @@ int main(int argc, char **argv)
         goto done;
     }
 
+    if (strcmp(mode, "test-crossproc-child") == 0) {
+        HANDLE hShared = (argc >= 3) ? (HANDLE)(uintptr_t)strtoull(argv[2], NULL, 16) : NULL;
+        BOOL is10 = (argc >= 4 && atoi(argv[3]) != 0) ? TRUE : FALSE;
+        int rc = RunCrossProcSand128Child(dev, ctx, vdev, vctx, vctx1, hShared, is10);
+        ID3D11VideoContext1_Release(vctx1);
+        ID3D11VideoContext_Release(vctx);
+        ID3D11VideoDevice_Release(vdev);
+        ID3D11DeviceContext_Release(ctx);
+        ID3D11Device_Release(dev);
+        return rc;
+    }
+
+    if (strcmp(mode, "test-crossproc-sand128") == 0) {
+        RunCrossProcSand128AndBoundsSuite(adapterLuid, dev, ctx, vdev, vctx);
+        ID3D11VideoContext1_Release(vctx1); vctx1 = NULL;
+        ID3D11VideoContext_Release(vctx);   vctx  = NULL;
+        ID3D11VideoDevice_Release(vdev);    vdev  = NULL;
+        ID3D11DeviceContext_Release(ctx);   ctx   = NULL;
+        ID3D11Device_Release(dev);          dev   = NULL;
+        CheckCrossProcSand128Teardown(adapterLuid);
+        goto done;
+    }
+
     if (strcmp(mode, "test-hevc-conformance") == 0) {
-        RunHevcConformanceSuite(adapterLuid, dev, ctx, vdev, vctx);
+        VC7_NODE1_ESCAPE_PACKET telStorm;
+        memset(&telStorm, 0, sizeof(telStorm));
+        RunHevcConformanceSuite(adapterLuid, dev, ctx, vdev, vctx, &telStorm);
+        ID3D11VideoContext1_Release(vctx1); vctx1 = NULL;
+        ID3D11VideoContext_Release(vctx);   vctx  = NULL;
+        ID3D11VideoDevice_Release(vdev);    vdev  = NULL;
+        ID3D11DeviceContext_Release(ctx);   ctx   = NULL;
+        ID3D11Device_Release(dev);          dev   = NULL;
+        CheckHevcConformanceTeardown(adapterLuid, &telStorm);
         goto done;
     }
 

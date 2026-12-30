@@ -126,11 +126,11 @@ foreach ($vc7Req in @("vc7km.inf", "vc7km.cat", "vc7km.sys", "vc7umd11.dll", "vc
     }
 }
 $vc7InfText = Get-Content (Join-Path $vc7PkgDir "vc7km.inf") -Raw
-if ($vc7InfText -notmatch 'DriverVer\s*=\s*[^,\r\n]+,\s*0\.4\.0\.0') {
-    throw "Expected vc7km.inf DriverVer 0.4.0.0 in $vc7PkgDir\vc7km.inf"
+if ($vc7InfText -notmatch 'DriverVer\s*=\s*[^,\r\n]+,\s*0\.4\.1\.0') {
+    throw "Expected vc7km.inf DriverVer 0.4.1.0 in $vc7PkgDir\vc7km.inf"
 }
 
-$staleDtbs = @(Get-ChildItem -Path (Join-Path $BundleDir "uefi") -Recurse -Filter "*.dtb" -File -ErrorAction SilentlyContinue)
+$staleDtbs = @(Get-ChildItem -Path (Join-Path $BundleDir "uefi") -Recurse -Filter "*.dtb" -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".dtb" })
 if ($staleDtbs.Count -gt 0) {
     throw "Third-party .dtb binaries must not be bundled in ga_bundle\uefi (found: $($staleDtbs.Name -join ', '))"
 }

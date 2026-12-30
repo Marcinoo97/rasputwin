@@ -1398,16 +1398,7 @@ extern "C" VOID APIENTRY Vc7QueryGetData(
         ready = (q->TargetFenceValue == 0ull) ||
                 (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
         if (!ready && polls >= 16u) {
-            HANDLE hHiTimer = CreateWaitableTimerExW(
-                NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
-            if (hHiTimer) {
-                LARGE_INTEGER due;
-                due.QuadPart = -3500LL; /* 0.35 ms yield for tight GetData(DONOTFLUSH) poll loops */
-                if (SetWaitableTimer(hHiTimer, &due, 0, NULL, NULL, FALSE)) {
-                    (void)WaitForSingleObject(hHiTimer, 5u);
-                }
-                CloseHandle(hHiTimer);
-            }
+            Vc7UmdYieldShortWait(dev);
             ready = (q->TargetFenceValue == 0ull) ||
                     (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
         }

@@ -226,70 +226,69 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
 
     /*
      * Rotate underlying GPU allocations: res[0] <- res[1] <- ... <- res[N-1] <- old res[0]
-     * Preserve each slot's hRTResource handle while swapping all BO/VA/fence/shadow identities!
+     * Preserve each slot's hRTResource handle while swapping all BO/layout/shadow/HEVC/fence identities!
      */
-    VC7_UMD_RESOURCE *r0 = ResourceFromDxgi(p->pResources[0]);
-    D3DKMT_HANDLE          savedKMRes      = r0->hKMResource;
-    VC7_UMD_BO             savedBo         = r0->Bo;
-    D3DGPU_VIRTUAL_ADDRESS savedActiveVa   = r0->ActiveGpuVa;
-    VOID                  *savedActiveCpu  = r0->ActiveCpuPtr;
-    UINT32                 savedRingSlot   = r0->ActiveRingSlot;
-    BOOL                   savedRenamed    = r0->ArenaRenamed;
-    BOOL                   savedKeepLocked = r0->KeepBoLocked;
-    VC7_UMD_BO             savedShadowBo   = r0->ShadowUifBo;
-    VC7_IMAGE_LAYOUT       savedShadowLay  = r0->ShadowUifLayout;
-    BOOL                   savedShadowVal  = r0->ShadowUifValid;
-    BOOL                   savedShadowDir  = r0->ShadowUifDirty;
-    UINT64                 savedShadowSeq  = r0->ShadowUifRefreshedSeq;
-    UINT8                 *savedShadowMir  = r0->ShadowLinearMirror;
-    SIZE_T                 savedShadowMirB = r0->ShadowLinearMirrorBytes;
-    VC7_ALLOC_PRIV         savedPriv       = r0->AllocPriv;
-    UINT64                 savedWriteF     = r0->LastWriteFence;
-    UINT64                 savedReadF      = r0->LastReadFence;
-    UINT64                 savedPassId     = r0->LastWrittenPassId;
+    auto CopyRotatableFields = [](VC7_UMD_RESOURCE *dst, const VC7_UMD_RESOURCE *src) {
+        dst->hKMResource             = src->hKMResource;
+        dst->RowPitch                = src->RowPitch;
+        dst->DepthPitch              = src->DepthPitch;
+        dst->SizeBytes               = src->SizeBytes;
+        dst->IsPrimary               = src->IsPrimary;
+        dst->IsLinear                = src->IsLinear;
+        dst->VidPnSourceId           = src->VidPnSourceId;
+        dst->Bo                      = src->Bo;
+        dst->ActiveGpuVa             = src->ActiveGpuVa;
+        dst->ActiveCpuPtr            = src->ActiveCpuPtr;
+        dst->ActiveRingSlot          = src->ActiveRingSlot;
+        dst->ArenaRenamed            = src->ArenaRenamed;
+        dst->KeepBoLocked            = src->KeepBoLocked;
+        dst->ShadowUifBo             = src->ShadowUifBo;
+        dst->ShadowUifLayout         = src->ShadowUifLayout;
+        dst->ShadowPlane1UifLayout   = src->ShadowPlane1UifLayout;
+        dst->ShadowPlane1OffsetBytes = src->ShadowPlane1OffsetBytes;
+        dst->ShadowUifValid          = src->ShadowUifValid;
+        dst->ShadowUifDirty          = src->ShadowUifDirty;
+        dst->ShadowUifRefreshedSeq   = src->ShadowUifRefreshedSeq;
+        dst->ShadowLinearMirror      = src->ShadowLinearMirror;
+        dst->ShadowLinearMirrorBytes = src->ShadowLinearMirrorBytes;
+        dst->Plane1OffsetBytes       = src->Plane1OffsetBytes;
+        dst->Plane1PitchBytes        = src->Plane1PitchBytes;
+        dst->TilingMode              = src->TilingMode;
+        dst->SandCol128StrideRows    = src->SandCol128StrideRows;
+        dst->SandUvCol128StrideRows  = src->SandUvCol128StrideRows;
+        dst->SandSliceBindBytes      = src->SandSliceBindBytes;
+        dst->IsHevcDpb               = src->IsHevcDpb;
+        dst->HevcAllocSlot           = src->HevcAllocSlot;
+        dst->LastHevcFence           = src->LastHevcFence;
+        dst->LastHevcFenceCpuVa      = src->LastHevcFenceCpuVa;
+        dst->LastHevcWriteFence      = src->LastHevcWriteFence;
+        memcpy(dst->SliceHevcFence, src->SliceHevcFence, sizeof(dst->SliceHevcFence));
+        memcpy(dst->SliceWriteGen, src->SliceWriteGen, sizeof(dst->SliceWriteGen));
+        dst->ShadowUifCachedSlice    = src->ShadowUifCachedSlice;
+        dst->ShadowUifCachedGen      = src->ShadowUifCachedGen;
+        dst->ShadowUifSingleSlice    = src->ShadowUifSingleSlice;
+        dst->Layout                  = src->Layout;
+        dst->AllocPriv               = src->AllocPriv;
+        dst->LastWriteFence          = src->LastWriteFence;
+        dst->LastReadFence           = src->LastReadFence;
+        dst->LastWrittenPassId       = src->LastWrittenPassId;
+        dst->StencilNonZero          = src->StencilNonZero;
+        dst->CpuCacheDirty           = src->CpuCacheDirty;
+        dst->GpuWroteNeedsCacheInval = src->GpuWroteNeedsCacheInval;
+    };
+
+    VC7_UMD_RESOURCE saved0;
+    memset(&saved0, 0, sizeof(saved0));
+    CopyRotatableFields(&saved0, ResourceFromDxgi(p->pResources[0]));
 
     for (UINT i = 0u; i + 1u < p->Resources; ++i) {
         VC7_UMD_RESOURCE *dst = ResourceFromDxgi(p->pResources[i]);
         VC7_UMD_RESOURCE *src = ResourceFromDxgi(p->pResources[i + 1u]);
-        dst->hKMResource       = src->hKMResource;
-        dst->Bo                = src->Bo;
-        dst->ActiveGpuVa       = src->ActiveGpuVa;
-        dst->ActiveCpuPtr      = src->ActiveCpuPtr;
-        dst->ActiveRingSlot    = src->ActiveRingSlot;
-        dst->ArenaRenamed      = src->ArenaRenamed;
-        dst->KeepBoLocked      = src->KeepBoLocked;
-        dst->ShadowUifBo       = src->ShadowUifBo;
-        dst->ShadowUifLayout   = src->ShadowUifLayout;
-        dst->ShadowUifValid        = src->ShadowUifValid;
-        dst->ShadowUifDirty        = src->ShadowUifDirty;
-        dst->ShadowUifRefreshedSeq = src->ShadowUifRefreshedSeq;
-        dst->ShadowLinearMirror      = src->ShadowLinearMirror;
-        dst->ShadowLinearMirrorBytes = src->ShadowLinearMirrorBytes;
-        dst->AllocPriv         = src->AllocPriv;
-        dst->LastWriteFence    = src->LastWriteFence;
-        dst->LastReadFence     = src->LastReadFence;
-        dst->LastWrittenPassId = src->LastWrittenPassId;
+        CopyRotatableFields(dst, src);
     }
 
     VC7_UMD_RESOURCE *rLast = ResourceFromDxgi(p->pResources[p->Resources - 1u]);
-    rLast->hKMResource       = savedKMRes;
-    rLast->Bo                = savedBo;
-    rLast->ActiveGpuVa       = savedActiveVa;
-    rLast->ActiveCpuPtr      = savedActiveCpu;
-    rLast->ActiveRingSlot    = savedRingSlot;
-    rLast->ArenaRenamed      = savedRenamed;
-    rLast->KeepBoLocked      = savedKeepLocked;
-    rLast->ShadowUifBo       = savedShadowBo;
-    rLast->ShadowUifLayout   = savedShadowLay;
-    rLast->ShadowUifValid        = savedShadowVal;
-    rLast->ShadowUifDirty        = savedShadowDir;
-    rLast->ShadowUifRefreshedSeq = savedShadowSeq;
-    rLast->ShadowLinearMirror      = savedShadowMir;
-    rLast->ShadowLinearMirrorBytes = savedShadowMirB;
-    rLast->AllocPriv         = savedPriv;
-    rLast->LastWriteFence    = savedWriteF;
-    rLast->LastReadFence     = savedReadF;
-    rLast->LastWrittenPassId = savedPassId;
+    CopyRotatableFields(rLast, &saved0);
 
     dev->DirtyFlags |= (VC7_DIRTY_RT | VC7_DIRTY_SRV);
     return S_OK;

@@ -431,6 +431,27 @@ def collect_changelog_section(
             "",
         ])
 
+    elif cur_vc7 == "0.4.1.0" and prev_vc7 != "0.4.1.0":
+        lines.extend([
+            "### Highlights",
+            "",
+            "- **Smooth, Artifact-Free Windows 11 Desktop & Animations (`vc7km` `0.4.1.0`):** Restores fast 1-syscall "
+            "windowed swapchain blits for Start Menu, XAML, and Explorer animations, zero-initializes newly resident "
+            "primary surfaces, synchronizes deferred display-list (`HVS6`) VSync retirement so front buffers are never "
+            "reused early, and eliminates post-fence busy-spin stalls in `dwm.exe`.",
+            "- **Rock-Solid Browser & Multi-Stream HEVC Video Playback:** Fixes a cross-process `SAND128` hardware decode "
+            "detile authorization gap between Chrome's GPU and MediaFoundation utility processes (which previously froze "
+            "the desktop compositor while the hardware cursor still moved) and resolves a mid-render-pass SRV hazard "
+            "refresh race during concurrent multi-stream 4K60 playback.",
+            "- **Graceful Software Fallback for Unsupported Video Profiles:** Cleanly declines `> 4096px` (`8K`), "
+            "odd-dimension, and non-4:2:0 / 12-bit `RExt` HEVC probes without triggering `DXGI_ERROR_DEVICE_REMOVED` "
+            "in web browsers or media players.",
+            "- **BCM2712 C1 & D0 Display Scaler Refinements:** Validates all attached outputs in Mirror Mode (`MPO3`) and "
+            "hardens `HVS6` `BGND0`/`BGND1`, rounded `PI_CMP` color-space coefficients, and full display-list writes on "
+            "newer `BCM2712 D0` boards.",
+            "",
+        ])
+
     bumps = compute_version_bumps(prev_snap, cur_snap)
     if bumps:
         lines.append("### Component Version Updates")

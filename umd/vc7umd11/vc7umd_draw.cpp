@@ -954,12 +954,13 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
      * 0x20000u (DISPLAYABLE_SURFACE) tag on private intra-process textures. */
     const UINT kCrossProcShareMask =
         D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
-    if ((Res->IsOpened || (Res->MiscFlags & kCrossProcShareMask) != 0u) &&
+    if (!Dev->ActivePass.Active &&
+        (Res->IsOpened || (Res->MiscFlags & kCrossProcShareMask) != 0u) &&
         Res->ShadowUifRefreshedSeq != (Dev->NextFenceValue + 1ull)) {
         Res->ShadowUifDirty = TRUE;
     }
 
-    if (!Res->ShadowUifDirty) {
+    if (!Res->ShadowUifDirty || (Dev->ActivePass.Active && Res->ShadowUifValid)) {
         return TRUE;
     }
 
@@ -1271,12 +1272,18 @@ static BOOL RefreshSrvTextureState(VC7_UMD_DEVICE *Dev, VC7_UMD_SRV *Srv)
                 res->ShadowUifValid       = TRUE;
                 res->ShadowUifCachedSlice = 0xFFFFFFFFu;
             }
-            if (res->ShadowUifCachedSlice != sliceIdx || res->ShadowUifCachedGen != curGen) {
+            BOOL forceSharedRefresh = (res->IsOpened &&
+                                       res->ShadowUifRefreshedSeq != (Dev->NextFenceValue + 1ull));
+            if (!Dev->ActivePass.Active &&
+                (forceSharedRefresh ||
+                 res->ShadowUifCachedSlice != sliceIdx ||
+                 res->ShadowUifCachedGen != curGen)) {
                 if (FAILED(Vc7UmdDetileSandToShadowUif(Dev, res, sliceIdx))) {
                     return FALSE;
                 }
-                res->ShadowUifCachedSlice = sliceIdx;
-                res->ShadowUifCachedGen   = curGen;
+                res->ShadowUifCachedSlice  = sliceIdx;
+                res->ShadowUifCachedGen    = curGen;
+                res->ShadowUifRefreshedSeq = Dev->NextFenceValue + 1ull;
             }
             BOOL isPlane1 = (Srv->PlaneIndex == 1u);
             const VC7_IMAGE_LAYOUT *srcLay = isPlane1 ? &res->ShadowPlane1UifLayout : &res->ShadowUifLayout;
@@ -1500,7 +1507,7 @@ static BOOL EnsureActivePassForCurrentTargets(VC7_UMD_DEVICE *Dev)
             rts[i].Format      = rtFmt[i];
             rts[i].SampleCount = r->SampleCount;
             if (r->IsLinear) {
-                UINT32 rp = rtv->RowPitch;
+                UINT32 rp = Vc7UmdIsPlanarYuvFormat(r->DxgiFormat) ? rtv->RowPitch : 0u;
                 if (rp == 0u) {
                     ComputeLinearSubInfoLocal(r, rtMip[i], rtLayer[i], NULL, &rp, NULL);
                 }
@@ -1712,6 +1719,27 @@ static void CheckAndResolveStageSrvHazards(VC7_UMD_DEVICE *Dev, const VC7_UMD_ST
         }
         if (res->IsLinear && srv->Dimension != D3D10DDIRESOURCE_BUFFER &&
             srv->Dimension != D3D11DDIRESOURCE_BUFFEREX) {
+            if (Dev->ActivePass.Active) {
+                const UINT kCrossProcShareMask =
+                    D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
+                BOOL needGpuRefresh = FALSE;
+                if (res->IsHevcDpb && res->TilingMode == VC7_TILING_SAND128) {
+                    UINT32 sliceIdx = (srv->FirstArraySlice < res->ArraySize) ? srv->FirstArraySlice : 0u;
+                    UINT32 curGen   = (sliceIdx < VC7_UMD_MAX_HEVC_DPB_SLICES) ? res->SliceWriteGen[sliceIdx] : 0u;
+                    needGpuRefresh  = (!res->ShadowUifValid ||
+                                       res->ShadowUifCachedSlice != sliceIdx ||
+                                       res->ShadowUifCachedGen != curGen ||
+                                       (res->IsOpened && res->ShadowUifRefreshedSeq != (Dev->NextFenceValue + 1ull)));
+                } else {
+                    needGpuRefresh = (!res->ShadowUifValid ||
+                                      res->ShadowUifDirty ||
+                                      ((res->IsOpened || (res->MiscFlags & kCrossProcShareMask) != 0u) &&
+                                       res->ShadowUifRefreshedSeq != (Dev->NextFenceValue + 1ull)));
+                }
+                if (needGpuRefresh) {
+                    (void)Vc7UmdEndPass(Dev);
+                }
+            }
             (void)RefreshSrvTextureState(Dev, srv);
         }
     }
@@ -3830,7 +3858,7 @@ extern "C" VOID APIENTRY Vc7ClearView(
     rt.LoadExisting = true;
     rt.StoreResult  = true;
     if (res->IsLinear) {
-        UINT32 rp = rtv->RowPitch;
+        UINT32 rp = Vc7UmdIsPlanarYuvFormat(res->DxgiFormat) ? rtv->RowPitch : 0u;
         if (rp == 0u) {
             ComputeLinearSubInfoLocal(res, rtv->MipSlice, rtv->FirstArraySlice, NULL, &rp, NULL);
         }

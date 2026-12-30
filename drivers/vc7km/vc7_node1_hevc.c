@@ -686,11 +686,32 @@ Vc7WaitSafeForContigFree(
 
 _IRQL_requires_max_(DISPATCH_LEVEL)
 static PVC7_ALLOCATION
-Vc7Node1FindAllocLocked(
+Vc7Node1FindAllocAnyLocked(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG AllocSlot
+)
+{
+    const LIST_ENTRY *entry;
+    if (AllocSlot == 0UL) {
+        return NULL;
+    }
+    for (entry = Ext->HevcAllocList.Flink; entry != &Ext->HevcAllocList; entry = entry->Flink) {
+        PVC7_ALLOCATION a = CONTAINING_RECORD(entry, VC7_ALLOCATION, HevcAllocLink);
+        if (a->Magic == VC7_ALLOC_PRIV_MAGIC && a->HasContigSlices && a->HevcSlotId == AllocSlot) {
+            return a;
+        }
+    }
+    return NULL;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static PVC7_ALLOCATION
+Vc7Node1FindAllocAuthorizedLocked(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG AllocSlot,
     _In_opt_ const VC7_PROCESS_CTX *OwnerProcess,
-    _In_opt_ HANDLE OwnerProcessId
+    _In_opt_ HANDLE OwnerProcessId,
+    _In_ BOOLEAN AllowSharedRead
 )
 {
     const LIST_ENTRY *entry;
@@ -708,6 +729,18 @@ Vc7Node1FindAllocLocked(
                 procMatch = TRUE;
             } else if (OwnerProcessId != NULL && a->OwnerProcessId == OwnerProcessId) {
                 procMatch = TRUE;
+            } else if (AllowSharedRead && (a->Flags & VC7_ALLOC_FLAG_SHARED) != 0UL) {
+                for (ULONG r = 0UL; r < RTL_NUMBER_OF(a->SharedReaderRefs); r++) {
+                    if (a->SharedReaderRefs[r] > 0UL) {
+                        if ((OwnerProcess != NULL && a->SharedReaders[r] == OwnerProcess) ||
+                            (OwnerProcess != NULL && OwnerProcess->ProcessId != NULL &&
+                             a->SharedReaderPids[r] == OwnerProcess->ProcessId) ||
+                            (OwnerProcessId != NULL && a->SharedReaderPids[r] == OwnerProcessId)) {
+                            procMatch = TRUE;
+                            break;
+                        }
+                    }
+                }
             }
             if (procMatch) {
                 return a;
@@ -715,6 +748,18 @@ Vc7Node1FindAllocLocked(
         }
     }
     return NULL;
+}
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+static PVC7_ALLOCATION
+Vc7Node1FindAllocLocked(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG AllocSlot,
+    _In_opt_ const VC7_PROCESS_CTX *OwnerProcess,
+    _In_opt_ HANDLE OwnerProcessId
+)
+{
+    return Vc7Node1FindAllocAuthorizedLocked(Ext, AllocSlot, OwnerProcess, OwnerProcessId, FALSE);
 }
 
 _Use_decl_annotations_
@@ -845,11 +890,11 @@ Vc7Node1AllocContigSlices(
 
         KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
         if (slotId == 0UL ||
-            Vc7Node1FindAllocLocked(Ext, slotId, NULL, curPid) != NULL) {
+            Vc7Node1FindAllocAnyLocked(Ext, slotId) != NULL) {
             do {
                 slotId = (ULONG)InterlockedIncrement(&Ext->HevcNextSlotId);
             } while (slotId == 0UL ||
-                     Vc7Node1FindAllocLocked(Ext, slotId, NULL, curPid) != NULL);
+                     Vc7Node1FindAllocAnyLocked(Ext, slotId) != NULL);
         }
 
         Alloc->PitchBytes        = colH;
@@ -888,7 +933,8 @@ Vc7Node1EnsureSliceAllocated(
     _In_ ULONG AllocSlot,
     _In_ ULONG Subslice,
     _In_opt_ PVC7_PROCESS_CTX OwnerProcess,
-    _In_opt_ HANDLE OwnerProcessId
+    _In_opt_ HANDLE OwnerProcessId,
+    _In_ BOOLEAN AllowSharedRead
 )
 {
     KIRQL oldIrql;
@@ -911,9 +957,10 @@ Vc7Node1EnsureSliceAllocated(
     }
 
     KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
-    alloc = Vc7Node1FindAllocLocked(Ext, AllocSlot, OwnerProcess, OwnerProcessId);
+    alloc = Vc7Node1FindAllocAuthorizedLocked(Ext, AllocSlot, OwnerProcess, OwnerProcessId, AllowSharedRead);
     if (alloc != NULL) {
-        if (alloc->OwnerProcess == NULL && OwnerProcess != NULL) {
+        if (alloc->OwnerProcess == NULL && OwnerProcess != NULL &&
+            alloc->OwnerProcessId == OwnerProcessId) {
             alloc->OwnerProcess = OwnerProcess;
         }
         if (Subslice < alloc->ContigSliceCount && alloc->ContigSlices != NULL) {
@@ -959,10 +1006,11 @@ Vc7Node1EnsureSliceAllocated(
 
     validTarget = FALSE;
     KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
-    alloc = Vc7Node1FindAllocLocked(Ext, AllocSlot, OwnerProcess, OwnerProcessId);
+    alloc = Vc7Node1FindAllocAuthorizedLocked(Ext, AllocSlot, OwnerProcess, OwnerProcessId, AllowSharedRead);
     if (alloc != NULL && Subslice < alloc->ContigSliceCount && alloc->ContigSlices != NULL) {
         validTarget = TRUE;
-        if (alloc->OwnerProcess == NULL && OwnerProcess != NULL) {
+        if (alloc->OwnerProcess == NULL && OwnerProcess != NULL &&
+            alloc->OwnerProcessId == OwnerProcessId) {
             alloc->OwnerProcess = OwnerProcess;
         }
         if (!alloc->ContigSlices[Subslice].Allocated) {
@@ -1017,6 +1065,102 @@ Vc7Node1BindAllocProcessBySlot(
     alloc = Vc7Node1FindAllocLocked(Ext, AllocSlot, Process, PsGetCurrentProcessId());
     if (alloc != NULL && alloc->OwnerProcess == NULL) {
         alloc->OwnerProcess = Process;
+    }
+    KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
+}
+
+_Use_decl_annotations_
+VOID
+Vc7Node1RegisterSharedOpen(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONG AllocSlot,
+    PVC7_PROCESS_CTX Process,
+    HANDLE ProcessId
+)
+{
+    KIRQL oldIrql;
+    PVC7_ALLOCATION alloc;
+    HANDLE effPid = (ProcessId != NULL)
+                        ? ProcessId
+                        : ((Process != NULL) ? Process->ProcessId : NULL);
+
+    if (Ext == NULL || AllocSlot == 0UL || (Process == NULL && effPid == NULL)) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
+    alloc = Vc7Node1FindAllocAnyLocked(Ext, AllocSlot);
+    if (alloc != NULL) {
+        if ((Process != NULL && alloc->OwnerProcess == Process) ||
+            (effPid != NULL && alloc->OwnerProcessId == effPid)) {
+            if (alloc->OwnerProcess == NULL && Process != NULL) {
+                alloc->OwnerProcess = Process;
+            }
+        } else if ((alloc->Flags & VC7_ALLOC_FLAG_SHARED) != 0UL) {
+            ULONG freeSlot = RTL_NUMBER_OF(alloc->SharedReaderRefs);
+            BOOLEAN matched = FALSE;
+            for (ULONG r = 0UL; r < RTL_NUMBER_OF(alloc->SharedReaderRefs); r++) {
+                if (alloc->SharedReaderRefs[r] > 0UL) {
+                    if ((Process != NULL && alloc->SharedReaders[r] == Process) ||
+                        (effPid != NULL && alloc->SharedReaderPids[r] == effPid)) {
+                        if (alloc->SharedReaders[r] == NULL && Process != NULL) {
+                            alloc->SharedReaders[r] = Process;
+                        }
+                        if (alloc->SharedReaderPids[r] == NULL && effPid != NULL) {
+                            alloc->SharedReaderPids[r] = effPid;
+                        }
+                        alloc->SharedReaderRefs[r]++;
+                        matched = TRUE;
+                        break;
+                    }
+                } else if (freeSlot == RTL_NUMBER_OF(alloc->SharedReaderRefs)) {
+                    freeSlot = r;
+                }
+            }
+            if (!matched && freeSlot < RTL_NUMBER_OF(alloc->SharedReaderRefs)) {
+                alloc->SharedReaders[freeSlot]    = Process;
+                alloc->SharedReaderPids[freeSlot] = effPid;
+                alloc->SharedReaderRefs[freeSlot] = 1UL;
+            }
+        }
+    }
+    KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
+}
+
+_Use_decl_annotations_
+VOID
+Vc7Node1UnregisterSharedOpen(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONG AllocSlot,
+    const VC7_PROCESS_CTX *Process,
+    HANDLE ProcessId
+)
+{
+    KIRQL oldIrql;
+    PVC7_ALLOCATION alloc;
+    HANDLE effPid = (ProcessId != NULL)
+                        ? ProcessId
+                        : ((Process != NULL) ? Process->ProcessId : NULL);
+
+    if (Ext == NULL || AllocSlot == 0UL || (Process == NULL && effPid == NULL)) {
+        return;
+    }
+
+    KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
+    alloc = Vc7Node1FindAllocAnyLocked(Ext, AllocSlot);
+    if (alloc != NULL && (alloc->Flags & VC7_ALLOC_FLAG_SHARED) != 0UL) {
+        for (ULONG r = 0UL; r < RTL_NUMBER_OF(alloc->SharedReaderRefs); r++) {
+            if (alloc->SharedReaderRefs[r] > 0UL &&
+                ((Process != NULL && alloc->SharedReaders[r] == Process) ||
+                 (effPid != NULL && alloc->SharedReaderPids[r] == effPid))) {
+                alloc->SharedReaderRefs[r]--;
+                if (alloc->SharedReaderRefs[r] == 0UL) {
+                    alloc->SharedReaders[r]    = NULL;
+                    alloc->SharedReaderPids[r] = NULL;
+                }
+                break;
+            }
+        }
     }
     KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
 }
@@ -1209,15 +1353,17 @@ Vc7Node1ValidateDetileBind(
     {
         ULONG srcSlot = Pkt->u.HevcDetileBind.SourceAllocSlot;
         ULONG srcSub  = Pkt->u.HevcDetileBind.SourceSubslice;
+        BOOLEAN readOnlyBind = ((Pkt->u.HevcDetileBind.BindFlags & VC7_HEVC_BIND_FLAG_READONLY) != 0UL);
         HANDLE effPid = (OwnerProcessId != NULL)
                             ? OwnerProcessId
                             : ((KeGetCurrentIrql() < DISPATCH_LEVEL) ? PsGetCurrentProcessId() : NULL);
         BOOLEAN needEnsure = FALSE;
 
         KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
-        alloc = Vc7Node1FindAllocLocked(Ext, srcSlot, OwnerProcess, effPid);
+        alloc = Vc7Node1FindAllocAuthorizedLocked(Ext, srcSlot, OwnerProcess, effPid, readOnlyBind);
         if (alloc != NULL) {
-            if (alloc->OwnerProcess == NULL && OwnerProcess != NULL) {
+            if (alloc->OwnerProcess == NULL && OwnerProcess != NULL &&
+                alloc->OwnerProcessId == effPid) {
                 alloc->OwnerProcess = OwnerProcess;
             }
             if (srcSub < alloc->ContigSliceCount &&
@@ -1236,9 +1382,9 @@ Vc7Node1ValidateDetileBind(
         KeReleaseSpinLock(&Ext->HevcAllocLock, oldIrql);
 
         if (!ok && needEnsure && KeGetCurrentIrql() == PASSIVE_LEVEL &&
-            NT_SUCCESS(Vc7Node1EnsureSliceAllocated(Ext, srcSlot, srcSub, OwnerProcess, effPid))) {
+            NT_SUCCESS(Vc7Node1EnsureSliceAllocated(Ext, srcSlot, srcSub, OwnerProcess, effPid, readOnlyBind))) {
             KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
-            alloc = Vc7Node1FindAllocLocked(Ext, srcSlot, OwnerProcess, effPid);
+            alloc = Vc7Node1FindAllocAuthorizedLocked(Ext, srcSlot, OwnerProcess, effPid, readOnlyBind);
             if (alloc != NULL &&
                 srcSub < alloc->ContigSliceCount &&
                 alloc->ContigSlices != NULL &&
@@ -1302,11 +1448,12 @@ Vc7Node1ExecuteDetileBind(
 
     KeAcquireSpinLock(&Ext->HevcAllocLock, &oldIrql);
     {
-        PVC7_ALLOCATION a = Vc7Node1FindAllocLocked(
+        PVC7_ALLOCATION a = Vc7Node1FindAllocAuthorizedLocked(
             Ext,
             Pkt->u.HevcDetileBind.SourceAllocSlot,
             OwnerProcess,
-            OwnerProcessId
+            OwnerProcessId,
+            readOnly
         );
         if (a != NULL &&
             Pkt->u.HevcDetileBind.SourceSubslice < a->ContigSliceCount &&
@@ -3989,7 +4136,8 @@ Vc7Node1ValidateSubmit(
                                     p->u.HevcDecode.OutputAllocSlot,
                                     p->u.HevcDecode.OutputSubslice,
                                     ownerProc,
-                                    ownerPid
+                                    ownerPid,
+                                    FALSE
                                 );
                                 if (NT_SUCCESS(ensSt) &&
                                     tmpPic->Magic == VC7_HEVC_PIC_DESC_MAGIC &&
@@ -4001,7 +4149,8 @@ Vc7Node1ValidateSubmit(
                                                 tmpPic->DpbRefs[ri].AllocSlot,
                                                 tmpPic->DpbRefs[ri].Subslice,
                                                 ownerProc,
-                                                ownerPid
+                                                ownerPid,
+                                                FALSE
                                             );
                                             if (!NT_SUCCESS(ensSt)) {
                                                 break;

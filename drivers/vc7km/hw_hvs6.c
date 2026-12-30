@@ -113,19 +113,22 @@ Vc7HvsProgramPiCmpSlot(
     ULONG yOff, cOff;
 
     if (LimitedRange) {
-        cy   = (oneS3_13 * 1024LL) / 876LL;
-        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13 * 1024LL) / (10000LL * 896LL);
-        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13 * 1024LL) / (10000LL * kg1e4 * 896LL));
-        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13 * 1024LL) / (10000LL * kg1e4 * 896LL));
-        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13 * 1024LL) / (10000LL * 896LL);
+        LONGLONG denG = 10000LL * kg1e4 * 896LL;
+        LONGLONG denC = 10000LL * 896LL;
+        cy   = (oneS3_13 * 1024LL + 438LL) / 876LL;
+        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13 * 1024LL + (denC / 2LL)) / denC;
+        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13 * 1024LL + (denG / 2LL)) / denG);
+        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13 * 1024LL + (denG / 2LL)) / denG);
+        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13 * 1024LL + (denC / 2LL)) / denC;
         yOff = 0x1F00UL;
         cOff = 0x1800UL;
     } else {
+        LONGLONG denG = 10000LL * kg1e4;
         cy   = oneS3_13;
-        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13) / 10000LL;
-        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13) / (10000LL * kg1e4));
-        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13) / (10000LL * kg1e4));
-        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13) / 10000LL;
+        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13 + 5000LL) / 10000LL;
+        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13 + (denG / 2LL)) / denG);
+        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13 + (denG / 2LL)) / denG);
+        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13 + 5000LL) / 10000LL;
         yOff = 0x0000UL;
         cOff = 0x1800UL;
     }
@@ -186,6 +189,21 @@ Vc7HvsChanOffset(
         return d0Off[RegIndex] + (Channel * SCALER6D0_CH_STRIDE);
     }
     return c1Off[RegIndex] + (Channel * SCALER6_C_CH_STRIDE);
+}
+
+FORCEINLINE VOID
+Vc7HvsWriteChannelBgnd(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG Channel,
+    _In_ ULONG BgndLo
+)
+{
+    ULONG bgndOff = Vc7HvsChanOffset(Ext, Channel, 2);
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, bgndOff, BgndLo);
+    if (Ext->IsSteppingD0) {
+        /* On BCM2712 D0 (SCALER6D 0x54), channel background is widened across BGND0 (+0x08) and BGND1 (+0x0C) */
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, bgndOff + 4UL, 0x00000000UL);
+    }
 }
 
 FORCEINLINE VOID
@@ -623,12 +641,15 @@ Vc7Hvs6ValidateAndEstimatePlane(
 
 _Use_decl_annotations_
 BOOLEAN
-Vc7Hvs6CheckMpoBudget(
+Vc7Hvs6CheckSingleTargetPlanes(
     const VC7_DEVICE_EXTENSION *Ext,
     ULONG TargetId,
     const VC7_HVS_PLANE_DESC *Planes,
     ULONG PlaneCount,
-    PULONG OutFailingIdx
+    PULONG OutFailingIdx,
+    PULONG OutUsedHandles,
+    PULONG OutUsedUpmWords,
+    PULONG OutUsedLbmWords
 )
 {
     ULONG targetW, targetH;
@@ -636,13 +657,17 @@ Vc7Hvs6CheckMpoBudget(
     ULONG chHandles  = 1UL; /* Reserve 1 handle for 256x256 hardware cursor */
     ULONG chUpmWords = 10UL; /* Reserve 10 UPM words (256*4/128 + 2) for cursor */
     ULONG chLbmWords = 0UL;
-    ULONG otherHandles = 0UL, otherUpm = 0UL, otherLbm = 0UL;
-    ULONG maxUpmWords, maxLbmWords;
+    ULONG totalUpm   = (Ext != NULL && Ext->HvsUbmSize > 0UL) ? Ext->HvsUbmSize : HVS_UBM_WORDS_TOTAL;
+    ULONG bankUpmCap = (totalUpm >= 2048UL) ? 512UL : totalUpm;
     ULONG rgbCount = 0UL, yuvCount = 0UL;
 
     if (OutFailingIdx != NULL) {
         *OutFailingIdx = 0UL;
     }
+    *OutUsedHandles  = 0UL;
+    *OutUsedUpmWords = 0UL;
+    *OutUsedLbmWords = 0UL;
+
     if (Ext == NULL || TargetId >= VC7_MAX_DISPLAY_TARGETS ||
         Planes == NULL || PlaneCount == 0UL || PlaneCount > VC7_MPO_MAX_PLANES) {
         return FALSE;
@@ -651,8 +676,14 @@ Vc7Hvs6CheckMpoBudget(
     targetW = Ext->Targets[TargetId].ActiveTiming.HActive;
     targetH = Ext->Targets[TargetId].ActiveTiming.VActive;
     if (targetW == 0UL || targetH == 0UL) {
-        targetW = (Ext->Sources[TargetId].Width > 0UL) ? Ext->Sources[TargetId].Width : 1920UL;
-        targetH = (Ext->Sources[TargetId].Height > 0UL) ? Ext->Sources[TargetId].Height : 1080UL;
+        ULONG sid = TargetId;
+        if ((Ext->Sources[0].AttachedTargetMask & (1UL << TargetId)) != 0UL) {
+            sid = 0UL;
+        } else if ((Ext->Sources[1].AttachedTargetMask & (1UL << TargetId)) != 0UL) {
+            sid = 1UL;
+        }
+        targetW = (Ext->Sources[sid].Width > 0UL) ? Ext->Sources[sid].Width : 1920UL;
+        targetH = (Ext->Sources[sid].Height > 0UL) ? Ext->Sources[sid].Height : 1080UL;
     }
 
     /* Reserve 9 dlist words for hardware cursor plane */
@@ -690,14 +721,34 @@ Vc7Hvs6CheckMpoBudget(
         chLbmWords += lw;
     }
 
-    if (totalDlist > VC7_DLIST_SLOT_WORDS) {
+    if (totalDlist > VC7_DLIST_SLOT_WORDS || chHandles > 8UL || chUpmWords > bankUpmCap) {
         if (OutFailingIdx != NULL) { *OutFailingIdx = PlaneCount - 1UL; }
         return FALSE;
     }
 
-    /* Each channel owns 16 handles split into two 8-handle ping-pong banks */
-    if (chHandles > 8UL) {
-        if (OutFailingIdx != NULL) { *OutFailingIdx = PlaneCount - 1UL; }
+    *OutUsedHandles  = chHandles;
+    *OutUsedUpmWords = chUpmWords;
+    *OutUsedLbmWords = chLbmWords;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN
+Vc7Hvs6CheckMpoBudget(
+    const VC7_DEVICE_EXTENSION *Ext,
+    ULONG TargetId,
+    const VC7_HVS_PLANE_DESC *Planes,
+    ULONG PlaneCount,
+    PULONG OutFailingIdx
+)
+{
+    ULONG chHandles = 0UL, chUpmWords = 0UL, chLbmWords = 0UL;
+    ULONG otherHandles = 0UL, otherUpm = 0UL, otherLbm = 0UL;
+    ULONG maxUpmWords, maxLbmWords;
+
+    if (!Vc7Hvs6CheckSingleTargetPlanes(
+            Ext, TargetId, Planes, PlaneCount, OutFailingIdx,
+            &chHandles, &chUpmWords, &chLbmWords)) {
         return FALSE;
     }
 
@@ -1122,14 +1173,14 @@ Vc7Hvs6HwInit(
     if ((Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 0)) & SCALER6_DISPX_CTRL0_ENB) == 0) {
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 4), SCALER6_DISPX_COB_VAL(19200, 3856));
     } else {
-        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 2), 0x00000000UL);
+        Vc7HvsWriteChannelBgnd(Ext, 1, 0x00000000UL);
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 1),
                        Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 1)) | SCALER6_DISPX_CTRL1_BGENB);
     }
     if ((Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 0)) & SCALER6_DISPX_CTRL0_ENB) == 0) {
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 4), SCALER6_DISPX_COB_VAL(34560, 19216));
     } else {
-        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 2), 0x00000000UL);
+        Vc7HvsWriteChannelBgnd(Ext, 0, 0x00000000UL);
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 1),
                        Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 1)) | SCALER6_DISPX_CTRL1_BGENB);
     }
@@ -1150,6 +1201,7 @@ Vc7Hvs6StopChannel(
         Ext->Targets[Channel].ActiveUpmHandles = 0UL;
         Ext->Targets[Channel].ActiveUpmWords   = 0UL;
         Ext->Targets[Channel].ActiveLbmWords   = 0UL;
+        Ext->Targets[Channel].HwPostedValid    = FALSE;
         (VOID)InterlockedExchange(&Ext->Targets[Channel].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
         RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
@@ -1185,7 +1237,6 @@ Vc7Hvs6InitChannel(
     ULONG ctrl0Off = Vc7HvsChanOffset(Ext, Channel, 0);
     ULONG ctrl1Off = Vc7HvsChanOffset(Ext, Channel, 1);
     ULONG cobOff   = Vc7HvsChanOffset(Ext, Channel, 4);
-    ULONG bgndOff  = Vc7HvsChanOffset(Ext, Channel, 2);
     ULONG ctrl1;
 
     Vc7Hvs6StopChannel(Ext, Channel);
@@ -1208,7 +1259,7 @@ Vc7Hvs6InitChannel(
     Vc7MmioWrite32(Ext, Vc7MmioHvs, ctrl0Off, SCALER6_DISPX_CTRL0_RESET);
     KeStallExecutionProcessor(5);
     Vc7MmioWrite32(Ext, Vc7MmioHvs, ctrl0Off, 0UL);
-    Vc7MmioWrite32(Ext, Vc7MmioHvs, bgndOff, 0x00000000UL);
+    Vc7HvsWriteChannelBgnd(Ext, Channel, 0x00000000UL);
 
     ctrl1 = Vc7MmioRead32(Ext, Vc7MmioHvs, ctrl1Off);
     ctrl1 |= SCALER6_DISPX_CTRL1_BGENB;
@@ -1645,9 +1696,10 @@ Vc7Hvs6UpdateChannelPlanes(
         Vc7AtomicMaxLongHvs(&Ext->HvsMpoPeakPlanes, (LONG)activeContentPlanes);
     }
 
-    /* Dynamic SlotCtxWordMask delta DLIST SRAM update: writes ONLY changed words plus
-     * exact empirically verified hardware-mutated context words (POS3, PPF_CTX, TPZ_CTX). */
-    if (tgt->SlotWordCount[chosenSlot] == (UCHAR)wordCount &&
+    /* Dynamic SlotCtxWordMask delta DLIST SRAM update on C1 (0x53); full slot write on D0 (0x54)
+     * where SCALER6D in-place context word offsets have not been hardware-mutation-scanned. */
+    if (!Ext->IsSteppingD0 &&
+        tgt->SlotWordCount[chosenSlot] == (UCHAR)wordCount &&
         tgt->SlotCtxWordMask[chosenSlot] == slotCtxMask) {
         for (ULONG wi = 0UL; wi < wordCount; wi++) {
             BOOLEAN isCtxWord = ((slotCtxMask & (1ULL << wi)) != 0ULL);
@@ -1669,6 +1721,17 @@ Vc7Hvs6UpdateChannelPlanes(
     __dsb(_ARM64_BARRIER_SY);
     Vc7MmioWrite32NoFence(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, TargetId, 3), slotBase);
     __dmb(_ARM64_BARRIER_OSH);
+
+    /* Record exact PresentId & PrimarySegOffset committed into SCALER6_DISPX_LPTRS so PV VSync ISR
+     * never prematurely retires a deferred flip that is still queued in PendingHvsFlipMask. */
+    tgt->HwPostedPrimarySegOffset = src->CurrentPrimarySegOffset;
+    tgt->HwPostedMpoFlipMode      = src->MpoFlipMode;
+    for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+        tgt->HwPostedPresentId[l] = src->MpoLastPresentId[l];
+        tgt->HwPostedLayerSeen[l] = (src->MpoLayerSeen[l] || src->MpoPlanes[l].Enabled) ? TRUE : FALSE;
+    }
+    __dmb(_ARM64_BARRIER_ISHST);
+    tgt->HwPostedValid = TRUE;
 
     if (locked) {
         KeReleaseSpinLock(&Ext->HvsLock, oldIrql);

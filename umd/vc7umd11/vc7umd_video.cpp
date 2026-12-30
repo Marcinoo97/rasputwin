@@ -1747,7 +1747,9 @@ static HRESULT APIENTRY Vc7CreateVdov(
         return E_INVALIDARG;
     }
     VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)pCreate->hDrvResource.pDrvPrivate;
-    if (!res || res->Magic != VC7_UMD_RESOURCE_MAGIC) {
+    if (!res || res->Magic != VC7_UMD_RESOURCE_MAGIC ||
+        !res->IsHevcDpb || res->HevcAllocSlot == 0u ||
+        pCreate->FirstArraySlice >= res->ArraySize) {
         return E_INVALIDARG;
     }
     memset(vdov, 0, sizeof(*vdov));
