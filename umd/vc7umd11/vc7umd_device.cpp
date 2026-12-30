@@ -699,6 +699,10 @@ extern "C" VOID Vc7UmdUntrackArenaRenamed(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
     if (!Dev || !Res) {
         return;
     }
+    if (Res->ShadowNeedsFlush) {
+        Vc7UmdFlushRenamedBufferShadow(Res);
+        Vc7UmdWcWriteBarrier();
+    }
     if (Res->RenamedPrev) {
         Res->RenamedPrev->RenamedNext = Res->RenamedNext;
     } else {
@@ -769,6 +773,10 @@ extern "C" BOOL Vc7UmdPromoteArenaRenamedToBo(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOU
         Res->Bo.Locked = TRUE;
     }
     Res->KeepBoLocked = TRUE;
+    /* Flush any pending Arena slice first in case earlier commands in CurRingSlot already bound ActiveGpuVa */
+    if (Res->ShadowNeedsFlush) {
+        Vc7UmdFlushRenamedBufferShadow(Res);
+    }
     /* Never read from MmWriteCombined ActiveCpuPtr on _CCA=0 ARM64: copy strictly from cached CbShadow */
     Res->ShadowNeedsFlush = FALSE;
     if (Res->CbShadow && Res->Bo.CpuPtr && Res->SizeBytes > 0ull) {

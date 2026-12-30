@@ -75,9 +75,18 @@ foreach ($src in $cppFiles) {
 Write-Host "=== [2/4] Linking vc7hevcmft.dll (ARM64 static /MT, /INTEGRITYCHECK) ===" -ForegroundColor Cyan
 $dllPath = Join-Path $outDir "vc7hevcmft.dll"
 $pdbPath = Join-Path $outDir "vc7hevcmft.pdb"
+$vc7Inf  = Join-Path $RepoRoot "drivers\vc7km\vc7km.inf"
+$vc7Meta = Get-RasPutWinInfMetadata -InfPath $vc7Inf
+$mftDesc = if ($vc7Meta.Strings.ContainsKey("vc7hevcmft.friendlyname")) {
+    $vc7Meta.Strings["vc7hevcmft.friendlyname"]
+} else {
+    "RasPutWin VideoCore VII HEVC Hardware Decoder MFT"
+}
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $outDir -BinaryFileName "vc7hevcmft.dll" `
+    -InfPath $vc7Inf -FileDescription $mftDesc
 
 $linkArgs = @(
-    "/NOLOGO", "/DLL", "/MACHINE:ARM64", "/DEBUG",
+    "/NOLOGO", "/DLL", "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
     "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/OPT:REF", "/OPT:ICF",
     "/DEF:$defFile",
@@ -87,13 +96,18 @@ $linkArgs = @(
     "/LIBPATH:$kitLib\um\arm64",
     "/LIBPATH:$kitLib\ucrt\arm64",
     "/OUT:$dllPath",
-    "/PDB:$pdbPath"
+    "/PDB:$pdbPath",
+    $verRes
 ) + $objFiles + @(
     "libcmt.lib", "libcpmt.lib", "libvcruntime.lib", "libucrt.lib",
     "mfplat.lib", "mfuuid.lib", "evr.lib", "d3d11.lib", "dxgi.lib",
     "ole32.lib", "kernel32.lib"
 )
-Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7hevcmft.dll"
+try {
+    Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7hevcmft.dll"
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 # =============================================================================
 # 3. Enforce Static DLL Dependency & Export Gates

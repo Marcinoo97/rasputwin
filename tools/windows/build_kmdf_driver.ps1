@@ -118,9 +118,11 @@ foreach ($cf in $cFiles) {
 }
 
 Write-Host "=== [2/3] Linking $DriverName.sys ===" -ForegroundColor Cyan
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $OutDir -BinaryFileName "$DriverName.sys" -InfPath (Join-Path $SrcDir "$DriverName.inf")
 $linkArgs = @(
     "/NOLOGO", "/DRIVER", "/NODEFAULTLIB", "/SUBSYSTEM:NATIVE,10.00",
-    "/MACHINE:ARM64", "/DEBUG", "/INTEGRITYCHECK",
+    "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
+    "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/ENTRY:$EntryPoint",
     "/MERGE:_TEXT=.text;_PAGE=PAGE",
     "/LIBPATH:`"$kitLib\km\arm64`"",
@@ -142,10 +144,15 @@ foreach ($lb in $ExtraLibs) {
 }
 $linkArgs += @(
     "/OUT:`"$OutDir\$DriverName.sys`"",
-    "/PDB:`"$OutDir\$DriverName.pdb`""
+    "/PDB:`"$OutDir\$DriverName.pdb`"",
+    "`"$verRes`""
 ) + $objFiles
-& $linkExe $linkArgs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+try {
+    & $linkExe $linkArgs
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 Copy-Item -Path (Join-Path $SrcDir "$DriverName.inf") -Destination (Join-Path $OutDir "$DriverName.inf") -Force
 Get-ChildItem -Path $SrcDir -File | Where-Object { $_.Extension -notin @(".c", ".cpp", ".h", ".hpp", ".inf", ".obj", ".pdb", ".sys", ".cat") } | ForEach-Object {

@@ -12,7 +12,7 @@ Class       = DiskDrive
 ClassGuid   = {4D36E967-E325-11CE-BFC1-08002BE10318}
 Provider    = %ProviderName%
 CatalogFile = rasputwin_fixeddisk.cat
-DriverVer   = 12/16/2026,1.0.0.0
+DriverVer   = 12/30/2026,1.0.0.1
 PnpLockdown = 1
 
 [DestinationDirs]

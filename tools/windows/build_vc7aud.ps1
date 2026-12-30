@@ -80,9 +80,11 @@ foreach ($cf in $cppFiles) {
 }
 
 Write-Host "=== [2/5] Linking vc7aud.sys (portcls.lib + ntoskrnl.lib) ===" -ForegroundColor Cyan
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $OutDir -BinaryFileName "vc7aud.sys" -InfPath (Join-Path $SrcDir "vc7aud.inf")
 $linkArgs = @(
     "/NOLOGO", "/DRIVER", "/NODEFAULTLIB", "/SUBSYSTEM:NATIVE,10.00",
-    "/MACHINE:ARM64", "/DEBUG", "/INTEGRITYCHECK",
+    "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
+    "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/ENTRY:GsDriverEntry",
     "/MERGE:_TEXT=.text;_PAGE=PAGE",
     "/LIBPATH:`"$kitLib\km\arm64`"",
@@ -90,10 +92,15 @@ $linkArgs = @(
     "/LIBPATH:`"$msvcRoot\lib\arm64`"",
     "portcls.lib", "ntoskrnl.lib", "hal.lib", "BufferOverflowFastFailK.lib", "libcntpr.lib",
     "/OUT:`"$OutDir\vc7aud.sys`"",
-    "/PDB:`"$OutDir\vc7aud.pdb`""
+    "/PDB:`"$OutDir\vc7aud.pdb`"",
+    "`"$verRes`""
 ) + $objFiles
-& $linkExe $linkArgs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+try {
+    & $linkExe $linkArgs
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "=== [3/5] Auditing Imports & Validating Pure-ASCII Universal INFs ===" -ForegroundColor Cyan
 $depOut = & $dumpBin /NOLOGO /DEPENDENTS "$OutDir\vc7aud.sys"

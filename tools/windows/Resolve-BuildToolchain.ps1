@@ -285,3 +285,252 @@ function Write-ArtifactSummary {
         Write-Host "  Artifacts: $summary" -ForegroundColor Gray
     }
 }
+
+function ConvertTo-FourPartVersion {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$VersionString)
+
+    $clean = ($VersionString.Trim() -split '[^0-9.]')[0]
+    $parts = @($clean.Split('.', [System.StringSplitOptions]::RemoveEmptyEntries))
+    if ($parts.Count -eq 0 -or $parts.Count -gt 4) {
+        throw "Invalid version string '$VersionString' (expected 1..4 numeric parts)"
+    }
+    while ($parts.Count -lt 4) {
+        $parts += "0"
+    }
+    $nums = @($parts | ForEach-Object { [int]$_ })
+    $norm = "$($nums[0]).$($nums[1]).$($nums[2]).$($nums[3])"
+    $hex  = ('0x{0:X2}{1:X2}{2:X2}{3:X2}UL' -f ($nums[0] -band 0xFF), ($nums[1] -band 0xFF), ($nums[2] -band 0xFF), ($nums[3] -band 0xFF))
+    return [pscustomobject]@{
+        Version  = $norm
+        Major    = $nums[0]
+        Minor    = $nums[1]
+        Patch    = $nums[2]
+        Build    = $nums[3]
+        BuildHex = $hex
+    }
+}
+
+function Get-RasPutWinInfMetadata {
+    [CmdletBinding()]
+    param([Parameter(Mandatory = $true)][string]$InfPath)
+
+    if (-not (Test-Path -LiteralPath $InfPath)) {
+        throw "INF file not found: $InfPath"
+    }
+    $txt = Get-Content -LiteralPath $InfPath -Raw -Encoding UTF8
+
+    $mVer = [regex]::Match($txt, '(?im)^\s*DriverVer\s*=\s*([^,\r\n]+),\s*([^\s;\r\n]+)')
+    if (-not $mVer.Success) {
+        throw "Could not parse DriverVer in $InfPath"
+    }
+    $verDate = $mVer.Groups[1].Value.Trim()
+    $verInfo = ConvertTo-FourPartVersion -VersionString $mVer.Groups[2].Value.Trim()
+
+    $mCls = [regex]::Match($txt, '(?im)^\s*Class\s*=\s*([^\s;\r\n]+)')
+    $infClass = if ($mCls.Success) { $mCls.Groups[1].Value.Trim() } else { "System" }
+
+    $smap = @{}
+    $mStr = [regex]::Match($txt, '(?is)\[Strings\](.*)$')
+    if ($mStr.Success) {
+        foreach ($m in [regex]::Matches($mStr.Groups[1].Value, '(?m)^\s*([A-Za-z0-9_.]+)\s*=\s*"([^"]*)"')) {
+            $smap[$m.Groups[1].Value.ToLowerInvariant()] = $m.Groups[2].Value.Trim()
+        }
+    }
+
+    $mPrv = [regex]::Match($txt, '(?im)^\s*Provider\s*=\s*([^\r\n;]+)')
+    $provider = "RasPutWin Project"
+    if ($mPrv.Success) {
+        $rawPrv = $mPrv.Groups[1].Value.Trim()
+        if ($rawPrv.StartsWith("%") -and $rawPrv.EndsWith("%") -and $rawPrv.Length -gt 2) {
+            $tok = $rawPrv.Substring(1, $rawPrv.Length - 2).ToLowerInvariant()
+            if ($smap.ContainsKey($tok)) { $provider = $smap[$tok] }
+        } else {
+            $provider = $rawPrv.Trim('"')
+        }
+    }
+
+    $bodyNoMfg = [regex]::Replace($txt, '(?is)\[Manufacturer\].*?(?=\r?\n\[|\z)', '')
+    $mDev = [regex]::Match($bodyNoMfg, '(?m)^\s*%([A-Za-z0-9_.]+)%\s*=\s*[A-Za-z0-9_.]+\s*,')
+    $desc = ""
+    if ($mDev.Success) {
+        $devTok = $mDev.Groups[1].Value.ToLowerInvariant()
+        if ($smap.ContainsKey($devTok)) { $desc = $smap[$devTok] }
+    }
+    if (-not $desc) {
+        $desc = "RasPutWin ARM64 Driver ($([System.IO.Path]::GetFileNameWithoutExtension($InfPath)))"
+    }
+
+    return [pscustomobject]@{
+        InfPath     = $InfPath
+        Date        = $verDate
+        Version     = $verInfo.Version
+        Major       = $verInfo.Major
+        Minor       = $verInfo.Minor
+        Patch       = $verInfo.Patch
+        Build       = $verInfo.Build
+        BuildHex    = $verInfo.BuildHex
+        Class       = $infClass
+        Provider    = $provider
+        Description = $desc
+        Strings     = $smap
+    }
+}
+
+function New-RasPutWinVersionResource {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]$Toolchain,
+        [Parameter(Mandatory = $true)][string]$OutDir,
+        [Parameter(Mandatory = $true)][string]$BinaryFileName,
+        [string]$InfPath = "",
+        [string]$SourceHeaderPath = "",
+        [string]$VersionMacro = "",
+        [string]$Version = "",
+        [string]$FileDescription = "",
+        [string]$CompanyName = "",
+        [string]$ProductName = "RasPutWin - Windows 11 ARM64 for Raspberry Pi 5",
+        [string]$LegalCopyright = "Copyright (c) 2026 RasPutWin Project (SPDX: BSD-2-Clause-Patent)",
+        [switch]$IncludeExeManifest
+    )
+
+    if (-not $Toolchain.RcExe -or -not (Test-Path -LiteralPath $Toolchain.RcExe)) {
+        throw "Windows SDK rc.exe not found in resolved toolchain."
+    }
+
+    $infMeta = $null
+    if ($InfPath) {
+        $infMeta = Get-RasPutWinInfMetadata -InfPath $InfPath
+    }
+
+    $rawVer = $Version
+    if (-not $rawVer -and $infMeta) {
+        $rawVer = $infMeta.Version
+    }
+    if (-not $rawVer -and $SourceHeaderPath -and $VersionMacro) {
+        if (-not (Test-Path -LiteralPath $SourceHeaderPath)) {
+            throw "Source file for version macro '$VersionMacro' not found: $SourceHeaderPath"
+        }
+        $srcTxt = Get-Content -LiteralPath $SourceHeaderPath -Raw -Encoding UTF8
+        $mMac = [regex]::Match($srcTxt, "(?m)^\s*#\s*define\s+$([regex]::Escape($VersionMacro))\s+`"([^`"]+)`"")
+        if (-not $mMac.Success) {
+            throw "Could not find '#define $VersionMacro `"...`"' in $SourceHeaderPath"
+        }
+        $rawVer = $mMac.Groups[1].Value.Trim()
+    }
+    if (-not $rawVer) {
+        throw "No version source provided for $BinaryFileName"
+    }
+
+    $vInfo = ConvertTo-FourPartVersion -VersionString $rawVer
+    $desc  = if ($FileDescription) { $FileDescription } elseif ($infMeta) { $infMeta.Description } else { $BinaryFileName }
+    $comp  = if ($CompanyName) { $CompanyName } elseif ($infMeta) { $infMeta.Provider } else { "RasPutWin Project" }
+
+    $ext = [System.IO.Path]::GetExtension($BinaryFileName).ToLowerInvariant()
+    $fileType = "VFT_UNKNOWN"
+    $fileSubType = "0x0L"
+    switch ($ext) {
+        ".sys" {
+            $fileType = "VFT_DRV"
+            $cls = if ($infMeta) { $infMeta.Class.ToLowerInvariant() } else { "" }
+            switch ($cls) {
+                "display" { $fileSubType = "VFT2_DRV_DISPLAY" }
+                "net"     { $fileSubType = "VFT2_DRV_NETWORK" }
+                "media"   { $fileSubType = "VFT2_DRV_SOUND" }
+                default   { $fileSubType = "VFT2_DRV_SYSTEM" }
+            }
+        }
+        ".dll" { $fileType = "VFT_DLL"; $fileSubType = "0x0L" }
+        ".exe" { $fileType = "VFT_APP"; $fileSubType = "0x0L" }
+    }
+
+    function Escape-RcString([string]$s) {
+        return ($s -replace '\\', '\\' -replace '"', '\"')
+    }
+
+    $stem = [System.IO.Path]::GetFileNameWithoutExtension($BinaryFileName)
+    $rcPath = Join-Path $OutDir "_rpw_ver_$stem.rc"
+    $resPath = Join-Path $OutDir "_rpw_ver_$stem.res"
+    $manifestPath = Join-Path $OutDir "_rpw_ver_$stem.manifest"
+
+    $manifestLine = ""
+    if ($IncludeExeManifest -and $ext -eq ".exe") {
+        $manifestXml = @"
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity version="$($vInfo.Version)" processorArchitecture="arm64" name="RasPutWin.$stem" type="win32"/>
+  <description>$([System.Security.SecurityElement]::Escape($desc))</description>
+  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
+    <security>
+      <requestedPrivileges>
+        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
+      </requestedPrivileges>
+    </security>
+  </trustInfo>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"@
+        [System.IO.File]::WriteAllText($manifestPath, $manifestXml, [System.Text.UTF8Encoding]::new($false))
+        $manifestLine = "1 24 `"$(Escape-RcString $manifestPath)`""
+    }
+
+    $rcContent = @"
+#include <winver.h>
+
+$manifestLine
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION    $($vInfo.Major),$($vInfo.Minor),$($vInfo.Patch),$($vInfo.Build)
+ PRODUCTVERSION $($vInfo.Major),$($vInfo.Minor),$($vInfo.Patch),$($vInfo.Build)
+ FILEFLAGSMASK  VS_FFI_FILEFLAGSMASK
+ FILEFLAGS      0x0L
+ FILEOS         VOS_NT_WINDOWS32
+ FILETYPE       $fileType
+ FILESUBTYPE    $fileSubType
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "$(Escape-RcString $comp)"
+            VALUE "FileDescription",  "$(Escape-RcString $desc)"
+            VALUE "FileVersion",      "$(Escape-RcString $vInfo.Version)"
+            VALUE "InternalName",     "$(Escape-RcString $BinaryFileName)"
+            VALUE "LegalCopyright",   "$(Escape-RcString $LegalCopyright)"
+            VALUE "OriginalFilename", "$(Escape-RcString $BinaryFileName)"
+            VALUE "ProductName",      "$(Escape-RcString $ProductName)"
+            VALUE "ProductVersion",   "$(Escape-RcString $vInfo.Version)"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END
+"@
+
+    [System.IO.File]::WriteAllText($rcPath, $rcContent, [System.Text.UTF8Encoding]::new($false))
+    try {
+        Invoke-QuietTool -FilePath $Toolchain.RcExe -ToolArgs @(
+            "/nologo", "/c65001",
+            "/i", "$($Toolchain.KitInc)\um",
+            "/i", "$($Toolchain.KitInc)\shared",
+            "/fo", $resPath,
+            $rcPath
+        ) -FailureContext "rc.exe $BinaryFileName"
+    } finally {
+        Remove-Item -LiteralPath $rcPath, $manifestPath -Force -ErrorAction SilentlyContinue
+    }
+
+    return $resPath
+}

@@ -2793,6 +2793,7 @@ static HRESULT TfuCopyLinearBytes(
             HeapFree(GetProcessHeap(), 0, DstRes->CbShadow);
             DstRes->CbShadow = NULL;
         }
+        DstRes->CbShadowValidBytes = 0u;
     }
 
     UINT32 flags = 0u;

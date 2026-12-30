@@ -21,17 +21,27 @@ $src = Join-Path $RepoRoot "tools\windows\rasputwin_pe_launcher.c"
 $outDir = Join-Path $RepoRoot "tools\windows\out\arm64"
 New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 $obj = Join-Path $outDir "rasputwin_pe_launcher.obj"
+$pdb = Join-Path $outDir "rasputwin_pe_launcher.pdb"
 $exe = Join-Path $outDir "rasputwin_pe_launcher.exe"
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $outDir -BinaryFileName "rasputwin_pe_launcher.exe" `
+    -SourceHeaderPath $src -VersionMacro "RASPUTWIN_PE_LAUNCHER_VERSION" `
+    -FileDescription "RasPutWin WinPE First-Stage Pi 5 EEPROM Preflight & Setup Launcher" `
+    -IncludeExeManifest
 
-& $clExe /nologo /c /O2 /W4 /WX /MT /DUNICODE /D_UNICODE `
-    "/I$msvcRoot\include" "/I$kitInc\ucrt" "/I$kitInc\um" "/I$kitInc\shared" `
-    "/Fo$obj" $src
-if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with $LASTEXITCODE" }
+try {
+    & $clExe /nologo /c /Zi /O2 /W4 /WX /MT /DUNICODE /D_UNICODE `
+        "/I$msvcRoot\include" "/I$kitInc\ucrt" "/I$kitInc\um" "/I$kitInc\shared" `
+        "/Fo$obj" "/Fd$pdb" $src
+    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed with $LASTEXITCODE" }
 
-& $linkExe /nologo /SUBSYSTEM:WINDOWS /MACHINE:ARM64 `
-    "/LIBPATH:$msvcRoot\lib\arm64" "/LIBPATH:$kitLib\ucrt\arm64" "/LIBPATH:$kitLib\um\arm64" `
-    "/OUT:$exe" $obj kernel32.lib user32.lib advapi32.lib gdi32.lib
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed with $LASTEXITCODE" }
+    & $linkExe /nologo /SUBSYSTEM:WINDOWS /MACHINE:ARM64 /DEBUG `
+        /PDBALTPATH:%_PDB% /BREPRO /RELEASE /DYNAMICBASE /HIGHENTROPYVA /NXCOMPAT `
+        "/LIBPATH:$msvcRoot\lib\arm64" "/LIBPATH:$kitLib\ucrt\arm64" "/LIBPATH:$kitLib\um\arm64" `
+        "/OUT:$exe" "/PDB:$pdb" $verRes $obj kernel32.lib user32.lib advapi32.lib gdi32.lib
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed with $LASTEXITCODE" }
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 if ($Sign) {
     $cert = Get-ChildItem Cert:\LocalMachine\My | Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } | Select-Object -First 1

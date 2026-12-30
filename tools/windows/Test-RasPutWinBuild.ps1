@@ -125,9 +125,12 @@ foreach ($vc7Req in @("vc7km.inf", "vc7km.cat", "vc7km.sys", "vc7umd11.dll", "vc
         throw "bundle_manifest.json is missing entry for '$relReq'"
     }
 }
-$vc7InfText = Get-Content (Join-Path $vc7PkgDir "vc7km.inf") -Raw
-if ($vc7InfText -notmatch 'DriverVer\s*=\s*[^,\r\n]+,\s*0\.4\.1\.0') {
-    throw "Expected vc7km.inf DriverVer 0.4.1.0 in $vc7PkgDir\vc7km.inf"
+$vc7SrcInf = Join-Path $RepoRoot "drivers\vc7km\vc7km.inf"
+. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
+$vc7ExpectedVer = (Get-RasPutWinInfMetadata -InfPath $vc7SrcInf).Version
+$vc7BundleVer   = (Get-RasPutWinInfMetadata -InfPath (Join-Path $vc7PkgDir "vc7km.inf")).Version
+if ($vc7BundleVer -ne $vc7ExpectedVer) {
+    throw "vc7km.inf DriverVer mismatch in ga_bundle: $vc7BundleVer != source $vc7ExpectedVer"
 }
 
 $staleDtbs = @(Get-ChildItem -Path (Join-Path $BundleDir "uefi") -Recurse -Filter "*.dtb" -File -ErrorAction SilentlyContinue | Where-Object { $_.Extension -ieq ".dtb" })
@@ -166,12 +169,13 @@ if (-not (Test-Path $caCerPath)) { throw "Missing bundled CA certificate: $caCer
 $caCert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($caCerPath)
 $caThumb = $caCert.Thumbprint
 
-. (Join-Path $PSScriptRoot "Resolve-BuildToolchain.ps1")
-$tcVerify = Resolve-RasPutWinToolchain
-$peExts   = @(".sys", ".dll", ".exe", ".efi")
-$signExts = @(".sys", ".dll", ".exe", ".cat", ".efi")
-$peCount  = 0
-$sigCount = 0
+$tcVerify  = Resolve-RasPutWinToolchain
+$peExts    = @(".sys", ".dll", ".exe", ".efi")
+$verExts   = @(".sys", ".dll", ".exe")
+$signExts  = @(".sys", ".dll", ".exe", ".cat", ".efi")
+$peCount   = 0
+$verCount  = 0
+$sigCount  = 0
 
 foreach ($f in (Get-ChildItem -Path $BundleDir -Recurse -File)) {
     $ext = $f.Extension.ToLowerInvariant()
@@ -184,6 +188,34 @@ foreach ($f in (Get-ChildItem -Path $BundleDir -Recurse -File)) {
         $mach  = [BitConverter]::ToUInt16($bytes, $peOff + 4)
         if ($mach -ne 0xAA64) {
             throw "Non-ARM64 PE image in bundle: $($f.FullName) (Machine=0x$($mach.ToString('X4')), expected 0xAA64)"
+        }
+        if ($verExts -contains $ext) {
+            $vi = $f.VersionInfo
+            foreach ($reqProp in @("FileVersion", "ProductVersion", "CompanyName", "FileDescription", "InternalName", "OriginalFilename", "ProductName", "LegalCopyright")) {
+                $val = [string]($vi.$reqProp)
+                if ([string]::IsNullOrWhiteSpace($val)) {
+                    throw "Missing VS_VERSION_INFO.$reqProp on $($f.FullName)"
+                }
+            }
+            $normFv = (ConvertTo-FourPartVersion -VersionString $vi.FileVersion).Version
+            if ($normFv -eq "0.0.0.0") {
+                throw "Zero FileVersion (0.0.0.0) on $($f.FullName)"
+            }
+            if ($vi.OriginalFilename -ine $f.Name) {
+                throw "VS_VERSION_INFO.OriginalFilename mismatch on $($f.FullName): '$($vi.OriginalFilename)' != '$($f.Name)'"
+            }
+            $sibInf = Get-ChildItem -LiteralPath $f.DirectoryName -Filter "*.inf" -File -ErrorAction SilentlyContinue | Select-Object -First 1
+            if ($sibInf) {
+                $expectedInfVer = (Get-RasPutWinInfMetadata -InfPath $sibInf.FullName).Version
+                if ($normFv -ne $expectedInfVer) {
+                    throw "Binary FileVersion mismatch on $($f.FullName): PE='$normFv' != $($sibInf.Name) DriverVer='$expectedInfVer'"
+                }
+            }
+            $asciiImg = [System.Text.Encoding]::GetEncoding(28591).GetString($bytes)
+            if ($asciiImg -match '(?i)[A-Z]:\\[^\x00]{1,200}\.pdb') {
+                throw "Unstripped build-host PDB path ('$($Matches[0])') found in $($f.FullName); expected /PDBALTPATH:%_PDB%"
+            }
+            $verCount++
         }
         $peCount++
     }
@@ -211,5 +243,5 @@ if ($zipSizeMB -lt 1.5) {
     throw "Unexpectedly small RasPutWin-Bundle-ARM64.zip ($zipSizeMB MB)"
 }
 
-Write-Host "  [PASS] Verified $($manifest.driver_count) OS drivers, $peCount ARM64 PE images (0xAA64), $sigCount Valid Authenticode signatures (CA=$caThumb), and $ZipPath ($zipSizeMB MB)." -ForegroundColor Green
+Write-Host "  [PASS] Verified $($manifest.driver_count) OS drivers, $peCount ARM64 PE images (0xAA64), $verCount VS_VERSION_INFO/PDB-stripped metadata blocks, $sigCount Valid Authenticode signatures (CA=$caThumb), and $ZipPath ($zipSizeMB MB)." -ForegroundColor Green
 Write-Host "=== ALL RASPUTWIN CI VERIFICATION GATES PASSED ===" -ForegroundColor Green

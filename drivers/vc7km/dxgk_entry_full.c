@@ -331,7 +331,10 @@ Vc7QueryAdapterInfoFull(
         full.HvsLbmBytes       = ext->HvsLbmSize;
         full.HvsUbmBytes       = ext->HvsUbmSize;
         full.OverflowPoolBytes = (ULONG)ext->BinnerOverflowBytes;
-        full.DriverBuildNumber = 0x00040100UL;
+#ifndef VC7_DRIVER_BUILD_HEX
+#error "VC7_DRIVER_BUILD_HEX must be supplied from vc7km.inf DriverVer by build_vc7_gpu.ps1"
+#endif
+        full.DriverBuildNumber = VC7_DRIVER_BUILD_HEX;
         full.SysApertureBytes  = (ULONGLONG)((ext->SysApertureBytes != 0)
                                                  ? ext->SysApertureBytes
                                                  : (SIZE_T)VC7_SYS_APERTURE_BYTES);

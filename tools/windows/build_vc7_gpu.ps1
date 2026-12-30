@@ -37,10 +37,11 @@ $signTool  = $tc.SignTool
 $symStore  = $tc.SymStore
 $espDll    = $tc.EspDll
 
+$infMeta = Get-RasPutWinInfMetadata -InfPath (Join-Path $SrcDir "$DriverName.inf")
 $cFiles = Get-ChildItem -Path $SrcDir -File | Where-Object { $_.Extension -in @(".c", ".cpp") } | Select-Object -ExpandProperty FullName
 if (-not $cFiles) { throw "No .c/.cpp files found in $SrcDir" }
 
-Write-Host "=== [1/4] Compiling $DriverName (ARM64 WDDM, /W4 /WX) ===" -ForegroundColor Cyan
+Write-Host "=== [1/4] Compiling $DriverName $($infMeta.Version) (ARM64 WDDM, /W4 /WX) ===" -ForegroundColor Cyan
 $objFiles = @()
 foreach ($cf in $cFiles) {
     $base = [System.IO.Path]::GetFileNameWithoutExtension($cf)
@@ -52,6 +53,7 @@ foreach ($cf in $cFiles) {
         "/D_ARM64_", "/DARM64", "/D_WIN64", "/D_UNICODE", "/DUNICODE", "/DRASPUTWIN_PURE_WDM",
         "/DNTDDI_VERSION=0x0A000010",
         "/DDXGKDDI_INTERFACE_VERSION=0xC004",
+        "/DVC7_DRIVER_BUILD_HEX=$($infMeta.BuildHex)",
         "/external:anglebrackets",
         "/external:W0",
         "/I`"$SrcDir`"",
@@ -79,9 +81,11 @@ foreach ($cf in $cFiles) {
 }
 
 Write-Host "=== [2/4] Linking $DriverName.sys (displib.lib + ntoskrnl.lib) ===" -ForegroundColor Cyan
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $OutDir -BinaryFileName "$DriverName.sys" -InfPath (Join-Path $SrcDir "$DriverName.inf")
 $linkArgs = @(
     "/NOLOGO", "/DRIVER", "/NODEFAULTLIB", "/SUBSYSTEM:NATIVE,10.00",
-    "/MACHINE:ARM64", "/DEBUG", "/INTEGRITYCHECK",
+    "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
+    "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/ENTRY:GsDriverEntry",
     "/MERGE:_TEXT=.text;_PAGE=PAGE",
     "/LIBPATH:`"$kitLib\km\arm64`"",
@@ -89,10 +93,15 @@ $linkArgs = @(
     "/LIBPATH:`"$msvcRoot\lib\arm64`"",
     "displib.lib", "ntoskrnl.lib", "hal.lib", "wdmsec.lib", "BufferOverflowFastFailK.lib", "libcntpr.lib",
     "/OUT:`"$OutDir\$DriverName.sys`"",
-    "/PDB:`"$OutDir\$DriverName.pdb`""
+    "/PDB:`"$OutDir\$DriverName.pdb`"",
+    "`"$verRes`""
 ) + $objFiles
-& $linkExe $linkArgs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+try {
+    & $linkExe $linkArgs
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 Copy-Item -Path (Join-Path $SrcDir "$DriverName.inf") -Destination (Join-Path $OutDir "$DriverName.inf") -Force
 

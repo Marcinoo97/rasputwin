@@ -67,6 +67,11 @@ $cert = Get-ChildItem Cert:\LocalMachine\My -ErrorAction SilentlyContinue |
     Where-Object { $_.Subject -eq "CN=RasPutWin Kernel Driver Signing CA, O=RasPutWin Project" } |
     Select-Object -First 1
 
+$diagVerMeta = Get-Content -LiteralPath (Join-Path $RepoRoot "tools\windows\rasputwin_diag.c") -Raw -Encoding UTF8
+$diagVerMatch = [regex]::Match($diagVerMeta, '(?m)^\s*#\s*define\s+RASPUTWIN_DIAG_VERSION\s+"([^"]+)"')
+if (-not $diagVerMatch.Success) { throw "Could not parse RASPUTWIN_DIAG_VERSION in rasputwin_diag.c" }
+$diagVerStr = $diagVerMatch.Groups[1].Value.Trim()
+
 foreach ($t in $targets) {
     if (-not (Test-Path $t.Src)) { continue }
     if ($t.Cpp20WinRt -and -not (Test-Path "$kitInc\cppwinrt\winrt\Windows.Foundation.h")) {
@@ -76,6 +81,13 @@ foreach ($t in $targets) {
     $obj = Join-Path $outDir "$($t.Name).obj"
     $pdb = Join-Path $outDir "$($t.Name).pdb"
     $exe = Join-Path $outDir "$($t.Name).exe"
+    $desc = if ($t.Name -eq "rasputwin_diag") {
+        "RasPutWin Live Silicon Hardware, Driver & EL3 fTPM 2.0 Verification CLI"
+    } else {
+        "RasPutWin Hardware & Firmware Verification Suite ($($t.Name))"
+    }
+    $verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $outDir -BinaryFileName "$($t.Name).exe" `
+        -Version $diagVerStr -FileDescription $desc -IncludeExeManifest
 
     Write-Host "=== Compiling $($t.Name).exe (ARM64 /O2 /MT /W4 /WX) ===" -ForegroundColor Cyan
     if ($t.Cpp20WinRt) {
@@ -102,18 +114,26 @@ foreach ($t in $targets) {
             "/external:I$kitInc\ucrt" `
             "/Fo$obj" "/Fd$pdb" $t.Src
     }
-    if ($LASTEXITCODE -ne 0) { throw "cl.exe failed on $($t.Name) ($LASTEXITCODE)" }
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+        throw "cl.exe failed on $($t.Name) ($LASTEXITCODE)"
+    }
 
     $linkArgs = @(
         "/nologo", "/MACHINE:ARM64", "/SUBSYSTEM:CONSOLE", "/DEBUG",
+        "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
         "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
         "/LIBPATH:$msvcRoot\lib\arm64",
         "/LIBPATH:$kitLib\um\arm64",
         "/LIBPATH:$kitLib\ucrt\arm64",
-        "/OUT:$exe", "/PDB:$pdb", $obj
+        "/OUT:$exe", "/PDB:$pdb", $verRes, $obj
     ) + $t.Libs
-    & $linkExe @linkArgs
-    if ($LASTEXITCODE -ne 0) { throw "link.exe failed on $($t.Name) ($LASTEXITCODE)" }
+    try {
+        & $linkExe @linkArgs
+        if ($LASTEXITCODE -ne 0) { throw "link.exe failed on $($t.Name) ($LASTEXITCODE)" }
+    } finally {
+        Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+    }
 
     Remove-Item $obj -Force -ErrorAction SilentlyContinue
 

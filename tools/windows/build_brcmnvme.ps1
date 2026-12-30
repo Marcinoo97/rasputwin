@@ -76,9 +76,11 @@ foreach ($cf in $cFiles) {
 }
 
 Write-Host "=== [2/5] Linking $DriverName.sys (storport.lib ONLY) ===" -ForegroundColor Cyan
+$verRes = New-RasPutWinVersionResource -Toolchain $tc -OutDir $OutDir -BinaryFileName "$DriverName.sys" -InfPath (Join-Path $SrcDir "$DriverName.inf")
 $linkArgs = @(
     "/NOLOGO", "/DRIVER", "/NODEFAULTLIB", "/SUBSYSTEM:NATIVE,10.00",
-    "/MACHINE:ARM64", "/DEBUG", "/INTEGRITYCHECK",
+    "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
+    "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/ENTRY:GsDriverEntry",
     "/MERGE:_TEXT=.text;_PAGE=PAGE",
     "/LIBPATH:`"$kitLib\km\arm64`"",
@@ -86,10 +88,15 @@ $linkArgs = @(
     "/LIBPATH:`"$msvcRoot\lib\arm64`"",
     "storport.lib", "BufferOverflowFastFailK.lib", "libcntpr.lib",
     "/OUT:`"$OutDir\$DriverName.sys`"",
-    "/PDB:`"$OutDir\$DriverName.pdb`""
+    "/PDB:`"$OutDir\$DriverName.pdb`"",
+    "`"$verRes`""
 ) + $objFiles
-& $linkExe $linkArgs
-if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+try {
+    & $linkExe $linkArgs
+    if ($LASTEXITCODE -ne 0) { throw "link.exe failed ($LASTEXITCODE)" }
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host "=== [3/5] Enforcing Pure storport.sys Import Allowlist (dumpbin /dependents) ===" -ForegroundColor Cyan
 $dumpOut = & $dumpbin /NOLOGO /DEPENDENTS "$OutDir\$DriverName.sys"

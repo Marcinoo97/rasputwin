@@ -452,6 +452,19 @@ def collect_changelog_section(
             "",
         ])
 
+    elif cur_vc7 == "0.4.2.0" and prev_vc7 != "0.4.2.0":
+        lines.extend([
+            "### Highlights",
+            "",
+            "- **Authoritative PE Binary Version Metadata & Linker Hardening Across All Drivers (`vc7km` `0.4.2.0`):** "
+            "Dynamically embeds INF-sourced `VS_VERSION_INFO` resources (`FileVersion`, `ProductVersion`, `CompanyName`, "
+            "`FileDescription`, `OriginalFilename`, and `VFT_DRV` class subtypes) plus `/PDBALTPATH:%_PDB%`, `/BREPRO`, "
+            "`/RELEASE`, and ASLR/NX flags across all 21 compiled `.sys` kernel drivers, `vc7umd11.dll`, `vc7hevcmft.dll`, "
+            "and bundled `.exe` utilities — resolving `DRIVER_VERSION=0.0.0.0` in `chrome://gpu`, `edge://gpu`, ANGLE "
+            "shader-cache keys, Device Manager, and `dxdiag`.",
+            "",
+        ])
+
     bumps = compute_version_bumps(prev_snap, cur_snap)
     if bumps:
         lines.append("### Component Version Updates")

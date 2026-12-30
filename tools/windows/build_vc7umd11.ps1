@@ -445,9 +445,14 @@ foreach ($src in $cppFiles) {
 Write-Host "=== [2/4] Linking vc7umd11.dll (ARM64 static /MT, /INTEGRITYCHECK) ===" -ForegroundColor Cyan
 $dllPath = Join-Path $outDir "vc7umd11.dll"
 $pdbPath = Join-Path $outDir "vc7umd11.pdb"
+$vc7Inf  = Join-Path $RepoRoot "drivers\vc7km\vc7km.inf"
+$verRes  = New-RasPutWinVersionResource -Toolchain $tc -OutDir $outDir -BinaryFileName "vc7umd11.dll" `
+    -InfPath $vc7Inf `
+    -FileDescription "Raspberry Pi 5 VideoCore VII Direct3D 11 User-Mode Driver" `
+    -LegalCopyright "Copyright (c) 2026 RasPutWin Project (SPDX: MIT)"
 
 $linkArgs = @(
-    "/NOLOGO", "/DLL", "/MACHINE:ARM64", "/DEBUG",
+    "/NOLOGO", "/DLL", "/MACHINE:ARM64", "/DEBUG", "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
     "/INTEGRITYCHECK", "/DYNAMICBASE", "/HIGHENTROPYVA", "/NXCOMPAT",
     "/OPT:REF", "/OPT:ICF",
     "/DEF:$defFile",
@@ -457,7 +462,8 @@ $linkArgs = @(
     "/LIBPATH:$kitLib\um\arm64",
     "/LIBPATH:$kitLib\ucrt\arm64",
     "/OUT:$dllPath",
-    "/PDB:$pdbPath"
+    "/PDB:$pdbPath",
+    $verRes
 ) + $objFiles + @(
     $vc7Lib,
     "$DepsRoot\out_arm64\libmesa_v3d71_arm64.lib",
@@ -465,7 +471,11 @@ $linkArgs = @(
     "libcmt.lib", "libcpmt.lib", "libvcruntime.lib", "libucrt.lib",
     "kernel32.lib", "bcrypt.lib", "Synchronization.lib"
 )
-Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7umd11.dll"
+try {
+    Invoke-QuietTool -FilePath $linkExe -ToolArgs $linkArgs -FailureContext "link.exe vc7umd11.dll"
+} finally {
+    Remove-Item -LiteralPath $verRes -Force -ErrorAction SilentlyContinue
+}
 
 # =============================================================================
 # 3. Enforce Strict Static Gates (Imports Allowlist, Exports, Zero Disk/RWX)

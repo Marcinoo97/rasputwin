@@ -75,6 +75,7 @@ foreach ($rel in $cppFiles) {
 Write-Host "=== [3/3] Linking $ExePath (ARM64 Win32 GUI) ===" -ForegroundColor Cyan
 $linkArgs = @(
     "/nologo", "/MACHINE:ARM64", "/SUBSYSTEM:WINDOWS", "/DEBUG",
+    "/PDBALTPATH:%_PDB%", "/BREPRO", "/RELEASE",
     "/OPT:REF", "/OPT:ICF", "/DYNAMICBASE", "/NXCOMPAT", "/HIGHENTROPYVA",
     "/LIBPATH:$msvcRoot\lib\arm64",
     "/LIBPATH:$kitLib\ucrt\arm64",
