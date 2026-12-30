@@ -115,7 +115,7 @@ jobs:
             echo ""
             echo "| File | Size (Bytes) | SHA-256 |"
             echo "| :--- | ---: | :--- |"
-            for f in firmware/out/RPI_EFI.fd firmware/out/config.txt firmware/out/bcm2712-rpi-5-b.dtb firmware/out/overlays/nospi10.dtbo; do
+            for f in firmware/out/RPI_EFI.fd firmware/out/config.txt firmware/out/bcm2712-rpi-5-b.dtb firmware/out/bcm2712d0-rpi-5-b.dtb firmware/out/overlays/nospi10.dtbo; do
               sz=$(stat -c%s "$f")
               sha=$(sha256sum "$f" | awk '{print $1}')
               echo "| \`$f\` | \`$sz\` | \`$sha\` |"
@@ -130,6 +130,7 @@ jobs:
             firmware/out/RPI_EFI.fd
             firmware/out/config.txt
             firmware/out/bcm2712-rpi-5-b.dtb
+            firmware/out/bcm2712d0-rpi-5-b.dtb
             firmware/out/overlays/nospi10.dtbo
           if-no-files-found: error
           retention-days: 30

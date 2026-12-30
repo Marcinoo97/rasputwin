@@ -59,6 +59,10 @@ static DXGKDDI_SETVIDPNSOURCEADDRESS                               Vc7SetVidPnSo
 static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY          Vc7SetVidPnSourceAddressMpo1;
 static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY2         Vc7SetVidPnSourceAddressMpo2;
 static DXGKDDI_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3         Vc7SetVidPnSourceAddressMpo3;
+static DXGKDDI_CHECKMULTIPLANEOVERLAYSUPPORT3                      Vc7CheckMultiPlaneOverlaySupport3;
+static DXGKDDI_GETMULTIPLANEOVERLAYCAPS                            Vc7GetMultiPlaneOverlayCaps;
+static DXGKDDI_GETPOSTCOMPOSITIONCAPS                              Vc7GetPostCompositionCaps;
+static DXGKDDI_POSTMULTIPLANEOVERLAYPRESENT                        Vc7PostMultiPlaneOverlayPresent;
 static DXGKDDI_CONTROLINTERRUPT2                                   Vc7ControlInterrupt2;
 static DXGKDDI_CONTROLINTERRUPT3                 Vc7ControlInterrupt3;
 static DXGKDDI_RECOMMENDVIDPNTOPOLOGY            Vc7RecommendVidPnTopology;
@@ -125,7 +129,7 @@ Vc7QueryAdapterInfoFull(
         caps->PointerCaps.MaskedColor                      = 0;
         caps->MaxQueuedFlipOnVSync                         = 1;
         caps->FlipCaps.FlipOnVSyncMmIo                     = 1;
-        caps->FlipCaps.FlipImmediateMmIo                   = 1;
+        caps->FlipCaps.FlipImmediateMmIo                   = 0; /* HVS6 LPTRS is VSync-latched (PF_LINES=8, 2-bank UPM) */
         caps->FlipCaps.FlipIndependent                     = 1;
         caps->PresentationCaps.SupportKernelModeCommandBuffer = 0; /* M2.1: WARP into Segment 1 until M2.3 UMD ships */
         caps->PresentationCaps.SupportSoftwareDeviceBitmaps   = 1;
@@ -142,7 +146,7 @@ Vc7QueryAdapterInfoFull(
         caps->MemoryManagementCaps.VirtualAddressingSupported = 1;
         caps->MemoryManagementCaps.GpuMmuSupported         = 1;
         caps->MemoryManagementCaps.PagingNode              = 0;
-        caps->GpuEngineTopology.NbAsymetricProcessingNodes = 1; /* Node 0 = V3D 7.1.6 */
+        caps->GpuEngineTopology.NbAsymetricProcessingNodes = 2; /* Node 0 = V3D 7.1.6, Node 1 = BRCM2716 HEVC */
         caps->WDDMVersion                                  = DXGKDDI_WDDMv2_7;
         caps->PreemptionCaps.GraphicsPreemptionGranularity = D3DKMDT_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
         caps->PreemptionCaps.ComputePreemptionGranularity  = D3DKMDT_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -150,7 +154,10 @@ Vc7QueryAdapterInfoFull(
         caps->SupportSmoothRotation                        = TRUE;
         caps->SupportPerEngineTDR                          = TRUE;
         caps->SupportDirectFlip                            = TRUE;
-        caps->SupportMultiPlaneOverlay                     = FALSE; /* M3.1 adds HVS6 NV12/P010 MPO3 */
+        caps->SupportMultiPlaneOverlay                     = TRUE; /* HEVC-WP3: HVS6 3-plane MPO3 (RGB/NV12/P010/SAND128) */
+        caps->MaxOverlayPlanes                             = VC7_MPO_MAX_PLANES;
+        caps->SupportMultiPlaneOverlayImmediateFlip        = FALSE;
+        caps->MaxQueuedMultiPlaneOverlayFlipVSync          = 1;
         caps->SupportSurpriseRemoval                       = TRUE;
         caps->InternalGpuVirtualAddressRangeStart          = VC7_KMD_GPU_VA_START;
         caps->InternalGpuVirtualAddressRangeEnd            = VC7_KMD_GPU_VA_END;
@@ -166,7 +173,7 @@ Vc7QueryAdapterInfoFull(
             return STATUS_BUFFER_TOO_SMALL;
         }
         RtlZeroMemory(paCaps, pQueryAdapterInfo->OutputDataSize);
-        paCaps->NumExecutionNodes         = 1;
+        paCaps->NumExecutionNodes         = 2;
         paCaps->PagingNodeIndex           = 0;
         paCaps->DxgkPhysicalAdapterHandle = ext->DxgkDeviceHandle;
         paCaps->Flags.GpuMmuSupported     = 1;
@@ -316,13 +323,15 @@ Vc7QueryAdapterInfoFull(
         full.UserGpuVaLimit    = VC7_USER_GPU_VA_LIMIT;
         full.AbiMinorVersion   = 2UL;
         full.FeatureFlags      = VC7_FEAT_V3D_71_TBDR | VC7_FEAT_V3D_71_CSD |
-                                 VC7_FEAT_V3D_71_TFU  | VC7_FEAT_ABI_V2_SEAMS;
-        full.ActiveNodeCount   = 1UL;
+                                 VC7_FEAT_V3D_71_TFU  | VC7_FEAT_ABI_V2_SEAMS |
+                                 VC7_FEAT_HVS6_MPO_NV12_P010 |
+                                 (ext->Node1Ready ? VC7_FEAT_HEVC_NODE1 : 0UL);
+        full.ActiveNodeCount   = ext->Node1Ready ? 2UL : 1UL;
         full.DcacheLineBytes   = ext->DcacheLineBytes;
         full.HvsLbmBytes       = ext->HvsLbmSize;
         full.HvsUbmBytes       = ext->HvsUbmSize;
         full.OverflowPoolBytes = (ULONG)ext->BinnerOverflowBytes;
-        full.DriverBuildNumber = 0x00030700UL;
+        full.DriverBuildNumber = 0x00040000UL;
         full.SysApertureBytes  = (ULONGLONG)((ext->SysApertureBytes != 0)
                                                  ? ext->SysApertureBytes
                                                  : (SIZE_T)VC7_SYS_APERTURE_BYTES);
@@ -365,12 +374,22 @@ Vc7QueryAdapterInfoFull(
 
     case DXGKQAITYPE_NODEPERFDATA: {
         DXGK_NODE_PERFDATA *np = (DXGK_NODE_PERFDATA *)pQueryAdapterInfo->pOutputData;
+        UINT32 nodeOrd = 0U;
         if (np == NULL || pQueryAdapterInfo->OutputDataSize < sizeof(DXGK_NODE_PERFDATA)) {
             return STATUS_BUFFER_TOO_SMALL;
         }
+        if (pQueryAdapterInfo->pInputData != NULL &&
+            pQueryAdapterInfo->InputDataSize >= sizeof(UINT32)) {
+            nodeOrd = *(const UINT32 *)pQueryAdapterInfo->pInputData;
+        }
         RtlZeroMemory(np, sizeof(*np));
-        np->Frequency    = (ext->V3dClockHz != 0UL) ? (ULONGLONG)ext->V3dClockHz : 500000000ULL;
-        np->MaxFrequency = (ext->V3dMaxClockHz != 0UL) ? (ULONGLONG)ext->V3dMaxClockHz : 960000000ULL;
+        if (nodeOrd == VC7_NODE_HEVC) {
+            np->Frequency    = (ext->HevcClockHz != 0UL) ? (ULONGLONG)ext->HevcClockHz : 500000000ULL;
+            np->MaxFrequency = (ext->HevcMaxClockHz != 0UL) ? (ULONGLONG)ext->HevcMaxClockHz : 500000000ULL;
+        } else {
+            np->Frequency    = (ext->V3dClockHz != 0UL) ? (ULONGLONG)ext->V3dClockHz : 500000000ULL;
+            np->MaxFrequency = (ext->V3dMaxClockHz != 0UL) ? (ULONGLONG)ext->V3dMaxClockHz : 960000000ULL;
+        }
         return STATUS_SUCCESS;
     }
 
@@ -427,20 +446,32 @@ Vc7GetNodeMetadata(
         ext->LastDdiId = 0x101UL;
     }
     Vc7TraceSlot(ext, 24, VC7_TRACE_YELLOW);
-    if (pGetNodeMetadata == NULL || NodeOrdinal != 0) {
+    if (pGetNodeMetadata == NULL || NodeOrdinal >= 2U) {
         Vc7TraceSlot(ext, 24, VC7_TRACE_RED);
         return STATUS_INVALID_PARAMETER;
     }
     RtlZeroMemory(pGetNodeMetadata, sizeof(*pGetNodeMetadata));
-    pGetNodeMetadata->EngineType      = DXGK_ENGINE_TYPE_3D;
-    pGetNodeMetadata->GpuMmuSupported = TRUE;
-    pGetNodeMetadata->IoMmuSupported  = FALSE;
-    pGetNodeMetadata->Flags.ContextSchedulingSupported = 0; /* HwSchMode = 0 */
-    RtlCopyMemory(
-        pGetNodeMetadata->FriendlyName,
-        L"V3D 7.1.6 3D/Compute/TFU",
-        sizeof(L"V3D 7.1.6 3D/Compute/TFU")
-    );
+    if (NodeOrdinal == VC7_NODE_HEVC) {
+        pGetNodeMetadata->EngineType      = DXGK_ENGINE_TYPE_VIDEO_DECODE;
+        pGetNodeMetadata->GpuMmuSupported = TRUE;
+        pGetNodeMetadata->IoMmuSupported  = FALSE;
+        pGetNodeMetadata->Flags.ContextSchedulingSupported = 0; /* HwSchMode = 0 */
+        RtlCopyMemory(
+            pGetNodeMetadata->FriendlyName,
+            L"VideoCore VII HEVC",
+            sizeof(L"VideoCore VII HEVC")
+        );
+    } else {
+        pGetNodeMetadata->EngineType      = DXGK_ENGINE_TYPE_3D;
+        pGetNodeMetadata->GpuMmuSupported = TRUE;
+        pGetNodeMetadata->IoMmuSupported  = FALSE;
+        pGetNodeMetadata->Flags.ContextSchedulingSupported = 0; /* HwSchMode = 0 */
+        RtlCopyMemory(
+            pGetNodeMetadata->FriendlyName,
+            L"V3D 7.1.6 3D/Compute/TFU",
+            sizeof(L"V3D 7.1.6 3D/Compute/TFU")
+        );
+    }
     Vc7TraceSlot(ext, 24, VC7_TRACE_GREEN);
     return STATUS_SUCCESS;
 }
@@ -467,6 +498,7 @@ Vc7CreateProcess(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
     proc->DxgkProcessHandle = pArgs->hDxgkProcess;
+    proc->ProcessId         = PsGetCurrentProcessId();
     proc->IsSystemProcess   = pArgs->Flags.SystemProcess ? TRUE : FALSE;
     {
         KIRQL oldIrql;
@@ -629,6 +661,9 @@ Vc7CreateDevice(
     dev->DxgkDeviceHandle = pCreateDevice->hDevice;
     dev->IsSystemDevice   = pCreateDevice->Flags.SystemDevice ? TRUE : FALSE;
     dev->IsGdiDevice      = pCreateDevice->Flags.GdiDevice ? TRUE : FALSE;
+    if (!dev->IsSystemDevice && dev->Process != NULL && !dev->Process->IsSystemProcess) {
+        dev->Process->ProcessId = PsGetCurrentProcessId();
+    }
     pCreateDevice->hDevice = dev;
     return STATUS_SUCCESS;
 }
@@ -656,12 +691,26 @@ Vc7CreateContext(
     PVC7_DEVICE_CTX dev = (PVC7_DEVICE_CTX)hDevice;
     PVC7_GPU_CONTEXT ctx;
 
-    if (dev == NULL || pCreateContext == NULL || pCreateContext->NodeOrdinal != 0) {
+    if (dev == NULL || pCreateContext == NULL || pCreateContext->NodeOrdinal >= 2U) {
         return STATUS_INVALID_PARAMETER;
+    }
+
+    if (pCreateContext->NodeOrdinal == VC7_NODE_HEVC) {
+        NTSTATUS hevcSt;
+        if (dev->Ext == NULL || !dev->Ext->Node1Ready) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        hevcSt = Vc7Node1OnContextCreate(dev->Ext);
+        if (!NT_SUCCESS(hevcSt)) {
+            return hevcSt;
+        }
     }
 
     ctx = (PVC7_GPU_CONTEXT)ExAllocatePool2(POOL_FLAG_NON_PAGED, sizeof(VC7_GPU_CONTEXT), VC7_POOL_TAG);
     if (ctx == NULL) {
+        if (pCreateContext->NodeOrdinal == VC7_NODE_HEVC && dev->Ext != NULL) {
+            Vc7Node1OnContextDestroy(dev->Ext);
+        }
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
@@ -674,7 +723,16 @@ Vc7CreateContext(
     ctx->IsSystemContext     = pCreateContext->Flags.SystemContext ? TRUE : FALSE;
     ctx->IsGdiContext        = pCreateContext->Flags.GdiContext ? TRUE : FALSE;
     ctx->IsVirtualAddressing = pCreateContext->Flags.VirtualAddressing ? TRUE : FALSE;
-    KeInitializeSpinLock(&ctx->DigestLock);
+    ctx->DigestBusy          = 0L;
+
+    if (pCreateContext->NodeOrdinal == VC7_NODE_HEVC) {
+        SIZE_T picScratchBytes = sizeof(VC7_HEVC_PIC_DESC) +
+                                 ((SIZE_T)(VC7_HEVC_MAX_SLICES - 1UL) * sizeof(VC7_HEVC_SLICE_DESC));
+        ctx->HevcValidatePicScratch = ExAllocatePool2(POOL_FLAG_NON_PAGED, picScratchBytes, VC7_POOL_TAG);
+        if (ctx->HevcValidatePicScratch != NULL) {
+            ctx->HevcValidatePicScratchBytes = picScratchBytes;
+        }
+    }
 
     RtlZeroMemory(&pCreateContext->ContextInfo, sizeof(pCreateContext->ContextInfo));
     pCreateContext->ContextInfo.DmaBufferSize            = 8192;
@@ -697,6 +755,9 @@ Vc7DestroyContext(
     if (ctx != NULL) {
         if (ctx->Device != NULL && ctx->Device->Ext != NULL) {
             PVC7_DEVICE_EXTENSION ext = ctx->Device->Ext;
+            if (ctx->NodeOrdinal == VC7_NODE_HEVC) {
+                Vc7Node1OnContextDestroy(ext);
+            }
             (VOID)InterlockedCompareExchangePointer(&ext->LastValidCtx, NULL, ctx);
             for (ULONG i = 0UL; i < VC7_RECENT_CTX_SLOTS; i++) {
                 if (InterlockedCompareExchangePointer(&ext->RecentCtx[i], NULL, ctx) == ctx) {
@@ -709,6 +770,11 @@ Vc7DestroyContext(
                 ExFreePoolWithTag(ctx->ValidDigests[s].HeapPkts, VC7_POOL_TAG);
                 ctx->ValidDigests[s].HeapPkts = NULL;
             }
+        }
+        if (ctx->HevcValidatePicScratch != NULL) {
+            ExFreePoolWithTag(ctx->HevcValidatePicScratch, VC7_POOL_TAG);
+            ctx->HevcValidatePicScratch      = NULL;
+            ctx->HevcValidatePicScratchBytes = 0;
         }
         ExFreePoolWithTag(ctx, VC7_POOL_TAG);
     }
@@ -883,8 +949,11 @@ Vc7CreateAllocation(
                 allocBytes = 4096;
             }
             if ((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0) {
-                ULONG minPitch = (priv.PitchBytes > 0) ? priv.PitchBytes : (priv.Width * 4UL);
-                if (priv.Width == 0 || priv.Height == 0 || minPitch < (priv.Width * 4UL) ||
+                ULONG minBpp = (priv.DxgiFormat == VC7_DXGI_FMT_NV12)
+                                   ? 1UL
+                                   : ((priv.DxgiFormat == VC7_DXGI_FMT_P010) ? 2UL : 4UL);
+                ULONG minPitch = (priv.PitchBytes > 0) ? priv.PitchBytes : (priv.Width * minBpp);
+                if (priv.Width == 0 || priv.Height == 0 || minPitch < (priv.Width * minBpp) ||
                     ((ULONGLONG)minPitch * (ULONGLONG)priv.Height) > (ULONGLONG)allocBytes ||
                     (ext->LocalVramBytes > 0 && allocBytes > ext->LocalVramBytes)) {
                     for (UINT j = 0; j < i; j++) {
@@ -952,20 +1021,61 @@ Vc7CreateAllocation(
         info->AllocationPriority = D3DDDI_ALLOCATIONPRIORITY_NORMAL;
         info->hAllocation      = alloc;
 
-        if (isPrimary ||
+        if ((priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0UL &&
+            priv.TilingMode == VC7_TILING_SAND128 &&
+            !isPrimary) {
+            /* HEVC-WP4: Lazy per-slice 38-bit contiguous SAND128 DPB backing behind a 4-KB
+             * Segment 2 handle wrapper (0 B boot carveout, 0 duplicate Segment 2 DRAM) */
+            NTSTATUS hevcSt = Vc7Node1AllocContigSlices(ext, alloc, &priv);
+            if (!NT_SUCCESS(hevcSt)) {
+                ExFreePoolWithTag(alloc, VC7_POOL_TAG);
+                for (UINT j = 0; j < i; j++) {
+                    if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
+                        PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                        Vc7Node1FreeContigSlices(ext, prevAlloc);
+                        ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
+                        pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
+                    }
+                }
+                return hevcSt;
+            }
+            if (info->pPrivateDriverData != NULL && info->PrivateDriverDataSize >= sizeof(VC7_ALLOC_PRIV)) {
+                RtlCopyMemory(info->pPrivateDriverData, &priv, sizeof(VC7_ALLOC_PRIV));
+            }
+            alloc->SegmentId                         = 2;
+            info->Size                               = 4096;
+            info->SupportedReadSegmentSet            = 0x2;
+            info->SupportedWriteSegmentSet           = 0x2;
+            info->EvictionSegmentSet                 = 0;
+            info->PreferredSegment.SegmentId0        = 2;
+            info->FlagsWddm2.CpuVisible              = 1;
+            info->FlagsWddm2.Cached                  = 0;
+            info->FlagsWddm2.AccessedPhysically      = 0;
+        } else if (isPrimary ||
             ((priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0 &&
              priv.Tier == Vc7TierWriteCombined &&
              ext->LocalVramVirt != NULL)) {
             /* Segment 1 (0x1): Physically contiguous 40-bit AXI Write-Combined carveout
-             * (permanently mapped at Ext->LocalVramVirt -> O(1) zero-TLBI DPC command fetch!) */
+             * (permanently mapped at Ext->LocalVramVirt -> O(1) zero-TLBI DPC command fetch!).
+             * Non-primary video surfaces prefer Segment 1 (HVS6 MPO3) and fall back cleanly to
+             * Segment 2 (CheckMultiPlaneOverlaySupport3 -> Supported=FALSE -> WP2 VP) when full. */
+            BOOLEAN isMpoCand = ((priv.Flags & VC7_ALLOC_FLAG_VIDEO_MPO) != 0UL);
+            BOOLEAN isSharedSurf = ((priv.Flags & VC7_ALLOC_FLAG_SHARED) != 0UL);
+            BOOLEAN allowSeg2Fallback = (!isPrimary && isMpoCand && !isSharedSurf);
             alloc->SegmentId                         = 1;
-            info->SupportedReadSegmentSet            = 0x1;
-            info->SupportedWriteSegmentSet           = 0x1;
+            info->SupportedReadSegmentSet            = allowSeg2Fallback ? 0x3U : 0x1U;
+            info->SupportedWriteSegmentSet           = allowSeg2Fallback ? 0x3U : 0x1U;
             info->EvictionSegmentSet                 = 0;
             info->PreferredSegment.SegmentId0        = 1;
-            info->FlagsWddm2.CpuVisible              = 1;
-            info->FlagsWddm2.Cached                  = 0;
-            info->FlagsWddm2.ExplicitResidencyNotification = isPrimary ? 1U : 0U;
+            /* WDDM VidMm VerifySupportedSegmentSetAndAdjustFlags forbids CpuVisible=1 on
+             * Shareable allocations whose SupportedSegmentSet includes non-aperture Segment 1. */
+            info->FlagsWddm2.CpuVisible                    = isSharedSurf ? 0U : 1U;
+            info->FlagsWddm2.Cached                        = 0;
+            info->FlagsWddm2.ExplicitResidencyNotification = 1U;
+            if (isPrimary || isMpoCand) {
+                ULONG slot = (ULONG)InterlockedIncrement(&ext->RecentMpoAllocCursor) & (VC7_RECENT_CTX_SLOTS - 1UL);
+                (VOID)InterlockedExchangePointer(&ext->RecentMpoAlloc[slot], alloc);
+            }
         } else {
             /* Segment 2 (0x2): Aperture-upgraded Implicit System Memory Segment (4 KB GpuMmu pages) */
             alloc->SegmentId                         = 2;
@@ -991,12 +1101,18 @@ Vc7DestroyAllocation(
     IN_CONST_PDXGKARG_DESTROYALLOCATION pDestroyAllocation
 )
 {
-    UNREFERENCED_PARAMETER(hAdapter);
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
     if (pDestroyAllocation != NULL && pDestroyAllocation->pAllocationList != NULL) {
         for (UINT i = 0; i < pDestroyAllocation->NumAllocations; i++) {
             HANDLE hAlloc = pDestroyAllocation->pAllocationList[i];
             _Analysis_assume_(hAlloc != NULL || hAlloc == NULL);
             if (hAlloc != NULL) {
+                if (ext != NULL) {
+                    for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                        (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, hAlloc);
+                    }
+                    Vc7Node1FreeContigSlices(ext, (PVC7_ALLOCATION)hAlloc);
+                }
                 ExFreePoolWithTag(hAlloc, VC7_POOL_TAG);
             }
         }
@@ -1066,7 +1182,7 @@ Vc7OpenAllocation(
     IN_CONST_PDXGKARG_OPENALLOCATION pOpenAllocation
 )
 {
-    UNREFERENCED_PARAMETER(hDevice);
+    PVC7_DEVICE_CTX dev = (PVC7_DEVICE_CTX)hDevice;
     if (pOpenAllocation == NULL || pOpenAllocation->pOpenAllocation == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
@@ -1125,6 +1241,18 @@ Vc7OpenAllocation(
                 openObj->Plane1PitchBytes      = priv.Plane1PitchBytes;
                 openObj->ColorSpace            = priv.ColorSpace;
                 openObj->ModifierCookie        = priv.ModifierCookie;
+                openObj->SegmentId             = (((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL) ||
+                                                  ((priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0UL &&
+                                                   priv.TilingMode != VC7_TILING_SAND128 &&
+                                                   priv.Tier == Vc7TierWriteCombined))
+                                                     ? 1UL : 2UL;
+                if (dev != NULL && dev->Ext != NULL &&
+                    (priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0UL &&
+                    priv.TilingMode == VC7_TILING_SAND128 &&
+                    priv.ModifierCookie != 0ULL) {
+                    Vc7Node1BindAllocProcessBySlot(dev->Ext, (ULONG)priv.ModifierCookie, dev->Process);
+                    openObj->HevcSlotId = (ULONG)priv.ModifierCookie;
+                }
             }
         }
         oi->hDeviceSpecificAllocation = openObj;
@@ -1201,6 +1329,7 @@ Vc7BuildPagingBuffer(
                     alloc->IsResidentInSeg1 = FALSE;
                     return STATUS_INVALID_PARAMETER;
                 }
+                alloc->SegmentId        = 1UL;
                 alloc->SegmentOffset    = segOff;
                 alloc->IsResidentInSeg1 = TRUE;
                 if ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
@@ -1237,6 +1366,10 @@ Vc7BuildPagingBuffer(
                     }
                 }
             } else {
+                if (pBuildPagingBuffer->NotifyResidency.Resident &&
+                    pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentId == 2) {
+                    alloc->SegmentId = 2UL;
+                }
                 alloc->IsResidentInSeg1 = FALSE;
             }
         }
@@ -1401,7 +1534,14 @@ Vc7SubmitCommandVirtual(
     IN_CONST_PDXGKARG_SUBMITCOMMANDVIRTUAL pSubmitCommand
 )
 {
-    return Vc7Node0SubmitVirtual((PVC7_DEVICE_EXTENSION)hAdapter, pSubmitCommand);
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pSubmitCommand == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pSubmitCommand->NodeOrdinal == VC7_NODE_HEVC) {
+        return Vc7Node1SubmitVirtual(ext, pSubmitCommand);
+    }
+    return Vc7Node0SubmitVirtual(ext, pSubmitCommand);
 }
 
 _Use_decl_annotations_
@@ -1411,7 +1551,17 @@ Vc7ValidateSubmitCommand(
     INOUT_PDXGKARG_VALIDATESUBMITCOMMAND pArgs
 )
 {
-    return Vc7Node0ValidateSubmit((PVC7_DEVICE_EXTENSION)hAdapter, pArgs);
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pArgs == NULL) {
+        return STATUS_INVALID_USER_BUFFER;
+    }
+    if (pArgs->ContextCount > 0U && pArgs->Context[0] != NULL) {
+        PVC7_GPU_CONTEXT ctx = (PVC7_GPU_CONTEXT)pArgs->Context[0];
+        if (ctx->NodeOrdinal == VC7_NODE_HEVC) {
+            return Vc7Node1ValidateSubmit(ext, pArgs);
+        }
+    }
+    return Vc7Node0ValidateSubmit(ext, pArgs);
 }
 
 _Use_decl_annotations_
@@ -1421,7 +1571,14 @@ Vc7PreemptCommand(
     IN_CONST_PDXGKARG_PREEMPTCOMMAND pPreemptCommand
 )
 {
-    return Vc7Node0Preempt((PVC7_DEVICE_EXTENSION)hAdapter, pPreemptCommand);
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pPreemptCommand == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    if (pPreemptCommand->NodeOrdinal == VC7_NODE_HEVC) {
+        return Vc7Node1Preempt(ext, pPreemptCommand);
+    }
+    return Vc7Node0Preempt(ext, pPreemptCommand);
 }
 
 _Use_decl_annotations_
@@ -1447,7 +1604,9 @@ Vc7QueryCurrentFence(
     if (ext == NULL || pCurrentFence == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    pCurrentFence->CurrentFence = ext->Node0LastCompletedFence;
+    pCurrentFence->CurrentFence = (pCurrentFence->NodeOrdinal == VC7_NODE_HEVC)
+                                      ? ext->Node1LastCompletedFence
+                                      : ext->Node0LastCompletedFence;
     return STATUS_SUCCESS;
 }
 
@@ -1552,6 +1711,9 @@ Vc7SubmitCommandLegacy(
     virt.NodeOrdinal       = pSubmitCommand->NodeOrdinal;
     virt.EngineOrdinal     = pSubmitCommand->EngineOrdinal;
     virt.SubmissionFenceId = pSubmitCommand->SubmissionFenceId;
+    if (pSubmitCommand->NodeOrdinal == VC7_NODE_HEVC) {
+        return Vc7Node1SubmitVirtual(ext, &virt);
+    }
     return Vc7Node0SubmitVirtual(ext, &virt);
 }
 
@@ -1587,10 +1749,11 @@ Vc7QueryDependentEngineGroup(
 )
 {
     UNREFERENCED_PARAMETER(hAdapter);
-    if (pArgs == NULL || pArgs->NodeOrdinal != 0 || pArgs->EngineOrdinal != 0) {
+    if (pArgs == NULL || pArgs->NodeOrdinal >= 2U || pArgs->EngineOrdinal != 0U) {
         return STATUS_INVALID_PARAMETER;
     }
-    pArgs->DependentNodeOrdinalMask = 1ULL;
+    /* Node 0 (V3D) and Node 1 (BRCM2716 HEVC) are 100% independent hardware reset domains */
+    pArgs->DependentNodeOrdinalMask = (1ULL << pArgs->NodeOrdinal);
     return STATUS_SUCCESS;
 }
 
@@ -1602,11 +1765,15 @@ Vc7QueryEngineStatus(
 )
 {
     PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
-    if (ext == NULL || pArgs == NULL) {
+    if (ext == NULL || pArgs == NULL || pArgs->NodeOrdinal >= 2U) {
         return STATUS_INVALID_PARAMETER;
     }
-    pArgs->EngineStatus.Value      = 0;
-    pArgs->EngineStatus.Responsive = (InterlockedCompareExchange(&ext->Node0EngineHung, 0, 0) == 0) ? 1U : 0U;
+    pArgs->EngineStatus.Value = 0;
+    if (pArgs->NodeOrdinal == VC7_NODE_HEVC) {
+        pArgs->EngineStatus.Responsive = (InterlockedCompareExchange(&ext->Node1EngineHung, 0, 0) == 0) ? 1U : 0U;
+    } else {
+        pArgs->EngineStatus.Responsive = (InterlockedCompareExchange(&ext->Node0EngineHung, 0, 0) == 0) ? 1U : 0U;
+    }
     return STATUS_SUCCESS;
 }
 
@@ -1618,8 +1785,11 @@ Vc7ResetEngine(
 )
 {
     PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
-    if (ext == NULL || pResetEngine == NULL) {
+    if (ext == NULL || pResetEngine == NULL || pResetEngine->NodeOrdinal >= 2U) {
         return STATUS_INVALID_PARAMETER;
+    }
+    if (pResetEngine->NodeOrdinal == VC7_NODE_HEVC) {
+        return Vc7Node1ResetEngine(ext, &pResetEngine->LastAbortedFenceId);
     }
     return Vc7Node0ResetEngine(ext, &pResetEngine->LastAbortedFenceId);
 }
@@ -1630,7 +1800,12 @@ Vc7ResetFromTimeout(
     IN_CONST_HANDLE hAdapter
 )
 {
-    return Vc7Node0ResetEngine((PVC7_DEVICE_EXTENSION)hAdapter, NULL);
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    NTSTATUS st = Vc7Node0ResetEngine(ext, NULL);
+    if (ext != NULL && ext->Node1Ready) {
+        (VOID)Vc7Node1ResetEngine(ext, NULL);
+    }
+    return st;
 }
 
 _Use_decl_annotations_
@@ -1640,8 +1815,13 @@ Vc7RestartFromTimeout(
 )
 {
     PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
-    if (ext != NULL && ext->Started && ext->TfuReady && ext->Node0Ready) {
-        Vc7Node0EnableHwIrqs(ext);
+    if (ext != NULL && ext->Started) {
+        if (ext->TfuReady && ext->Node0Ready) {
+            Vc7Node0EnableHwIrqs(ext);
+        }
+        if (ext->Node1Ready && ext->HevcContextCount > 0L) {
+            Vc7Node1EnableHwIrqs(ext);
+        }
     }
     return STATUS_SUCCESS;
 }
@@ -1665,7 +1845,7 @@ Vc7CalibrateGpuClock(
         return STATUS_INVALID_PARAMETER;
     }
     qpc = KeQueryPerformanceCounter(&freq);
-    pClockCalibration->GpuFrequency    = (ext != NULL && ext->V3dClockHz != 0) ? ext->V3dClockHz : 800000000ULL;
+    pClockCalibration->GpuFrequency    = (freq.QuadPart > 0) ? (ULONGLONG)freq.QuadPart : 54000000ULL;
     pClockCalibration->GpuClockCounter = (ULONGLONG)qpc.QuadPart;
     pClockCalibration->CpuClockCounter = (ULONGLONG)qpc.QuadPart;
     pClockCalibration->Flags.Value     = 0;
@@ -1852,6 +2032,11 @@ Vc7SetVidPnSourceAddress(
                 ext->Sources[sid].PrimarySurface.Layout     = alloc->Layout;
             }
         }
+        ext->Sources[sid].MpoFlipMode = FALSE;
+        ext->Sources[sid].MpoActive   = FALSE;
+        for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+            ext->Sources[sid].MpoPlanes[l].Enabled = FALSE;
+        }
         ext->Sources[sid].PrimarySurface.PhysAddr = physAddr;
         __dmb(_ARM64_BARRIER_ISHST);
         if ((ext->Targets[0].PoweredOn && (ext->Sources[sid].AttachedTargetMask & 1UL) != 0UL) ||
@@ -1866,6 +2051,11 @@ Vc7SetVidPnSourceAddress(
         KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
         if (hasSegOffset) {
             ext->Sources[sid].CurrentPrimarySegOffset = segOffset;
+        }
+        ext->Sources[sid].MpoFlipMode = FALSE;
+        ext->Sources[sid].MpoActive   = FALSE;
+        for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+            ext->Sources[sid].MpoPlanes[l].Enabled = FALSE;
         }
         ext->Sources[sid].PrimarySurface.PhysAddr = physAddr;
         if (pSetAddr->hAllocation != NULL) {
@@ -1953,6 +2143,430 @@ Vc7SetVidPnSourceAddressMpo2(
     return Vc7SetVidPnSourceAddress(hAdapter, &legacy);
 }
 
+static ULONG
+Vc7InferDxgiFormatFromAlloc(
+    _In_ const VC7_ALLOCATION *Alloc
+)
+{
+    if (Alloc->DxgiFormat != 0UL) {
+        return Alloc->DxgiFormat;
+    }
+    switch (Alloc->Format) {
+    case D3DDDIFMT_A8B8G8R8:
+    case D3DDDIFMT_X8B8G8R8:
+        return VC7_DXGI_FMT_R8G8B8A8_UNORM;
+    case D3DDDIFMT_X8R8G8B8:
+        return VC7_DXGI_FMT_B8G8R8X8_UNORM;
+    case D3DDDIFMT_A8R8G8B8:
+    default:
+        return VC7_DXGI_FMT_B8G8R8A8_UNORM;
+    }
+}
+
+static BOOLEAN
+Vc7BuildPlaneDescFromAlloc(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ const VC7_ALLOCATION *Alloc,
+    _In_ ULONG SegmentId,
+    _In_ ULONGLONG SegOffset,
+    _In_ ULONG LayerIndex,
+    _In_ ULONGLONG PresentId,
+    _In_ const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *Attrs,
+    _In_ BOOLEAN StrictCheck,
+    _Out_ PVC7_HVS_PLANE_DESC OutDesc
+)
+{
+    ULONG dxgiFmt;
+    BOOLEAN isYuv;
+    BOOLEAN csOk = FALSE;
+    ULONG cscSlot;
+    ULONGLONG physY;
+    ULONGLONG physUV = 0ULL;
+    ULONG pitchY, pitchUV = 0UL;
+    ULONGLONG reqBytes;
+
+    RtlZeroMemory(OutDesc, sizeof(*OutDesc));
+    if (Ext == NULL || Alloc == NULL || Attrs == NULL ||
+        Alloc->Magic != VC7_ALLOC_PRIV_MAGIC ||
+        Alloc->Width == 0UL || Alloc->Height == 0UL) {
+        return FALSE;
+    }
+
+    /* HVS6 requires physically contiguous 40-bit AXI memory (Segment 1) */
+    if (SegmentId != 1UL || Ext->LocalVramPhys.QuadPart == 0LL ||
+        Ext->LocalVramBytes == 0 || SegOffset >= (ULONGLONG)Ext->LocalVramBytes) {
+        return FALSE;
+    }
+
+    /* HVS6 supports identity + HFlip/VFlip (no hardware 90/270 rotation) */
+    if (StrictCheck &&
+        Attrs->Rotation != D3DDDI_ROTATION_IDENTITY &&
+        (ULONG)Attrs->Rotation != 0UL) {
+        return FALSE;
+    }
+
+    dxgiFmt = Vc7InferDxgiFormatFromAlloc(Alloc);
+    isYuv   = (dxgiFmt == VC7_DXGI_FMT_NV12 || dxgiFmt == VC7_DXGI_FMT_P010) ? TRUE : FALSE;
+
+    if (!isYuv &&
+        dxgiFmt != VC7_DXGI_FMT_B8G8R8A8_UNORM &&
+        dxgiFmt != VC7_DXGI_FMT_B8G8R8X8_UNORM &&
+        dxgiFmt != VC7_DXGI_FMT_B8G8R8A8_UNORM_SRGB &&
+        dxgiFmt != VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB &&
+        dxgiFmt != VC7_DXGI_FMT_R8G8B8A8_UNORM &&
+        dxgiFmt != VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB) {
+        return FALSE;
+    }
+
+    if (Alloc->TilingMode != VC7_TILING_RASTER &&
+        !(isYuv && Alloc->TilingMode == VC7_TILING_SAND128)) {
+        return FALSE;
+    }
+
+    cscSlot = Vc7Hvs6ColorSpaceToCscSlot(Attrs->ColorSpaceType, isYuv, &csOk);
+    if (StrictCheck && !csOk) {
+        return FALSE;
+    }
+
+    physY = (ULONGLONG)Ext->LocalVramPhys.QuadPart + SegOffset;
+
+    if (!isYuv) {
+        pitchY   = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : (Alloc->Width * 4UL);
+        if (pitchY < (Alloc->Width * 4UL)) {
+            return FALSE;
+        }
+        reqBytes = ((ULONGLONG)(Alloc->Height - 1UL) * (ULONGLONG)pitchY) + ((ULONGLONG)Alloc->Width * 4ULL);
+        if (reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+            return FALSE;
+        }
+    } else if (Alloc->TilingMode == VC7_TILING_SAND128) {
+        ULONG uvOff = Alloc->Plane1OffsetBytes;
+        ULONG colH  = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : Alloc->Height;
+        ULONG uvColH = (Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : (colH >> 1);
+        ULONG cols  = (dxgiFmt == VC7_DXGI_FMT_P010)
+                          ? ((Alloc->Width + 95UL) / 96UL)
+                          : ((Alloc->Width + 127UL) / 128UL);
+        if (uvOff == 0UL) {
+            uvOff = cols * colH * 128UL;
+        }
+        reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)cols * (ULONGLONG)uvColH * 128ULL);
+        if (colH == 0UL || uvColH == 0UL || reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+            return FALSE;
+        }
+        pitchY  = colH;
+        pitchUV = uvColH;
+        physUV  = physY + (ULONGLONG)uvOff;
+    } else {
+        /* Linear NV12 or Linear P010 */
+        ULONG bpp    = (dxgiFmt == VC7_DXGI_FMT_P010) ? 2UL : 1UL;
+        ULONG uvOff  = Alloc->Plane1OffsetBytes;
+        pitchY       = (Alloc->PitchBytes > 0UL) ? Alloc->PitchBytes : (Alloc->Width * bpp);
+        pitchUV      = (Alloc->Plane1PitchBytes > 0UL) ? Alloc->Plane1PitchBytes : pitchY;
+        if (pitchY < (Alloc->Width * bpp) || pitchUV < (Alloc->Width * bpp)) {
+            return FALSE;
+        }
+        if (uvOff == 0UL) {
+            uvOff = pitchY * Alloc->Height;
+        }
+        reqBytes = (ULONGLONG)uvOff + ((ULONGLONG)pitchUV * (ULONGLONG)((Alloc->Height + 1UL) >> 1));
+        if (reqBytes > ((ULONGLONG)Ext->LocalVramBytes - SegOffset)) {
+            return FALSE;
+        }
+        physUV = physY + (ULONGLONG)uvOff;
+    }
+
+    OutDesc->Enabled    = TRUE;
+    OutDesc->LayerIndex = LayerIndex;
+    OutDesc->PresentId  = PresentId;
+    OutDesc->PhysAddrY  = physY;
+    OutDesc->PhysAddrUV = physUV;
+    OutDesc->PitchY     = pitchY;
+    OutDesc->PitchUV    = pitchUV;
+    OutDesc->SurfWidth  = Alloc->Width;
+    OutDesc->SurfHeight = Alloc->Height;
+    OutDesc->DxgiFormat = dxgiFmt;
+    OutDesc->TilingMode = Alloc->TilingMode;
+    OutDesc->IsP030     = (dxgiFmt == VC7_DXGI_FMT_P010 && Alloc->TilingMode == VC7_TILING_SAND128) ? TRUE : FALSE;
+    OutDesc->SrcRect    = Attrs->SrcRect;
+    OutDesc->DstRect    = Attrs->DstRect;
+    OutDesc->ClipRect   = Attrs->ClipRect;
+    if (!StrictCheck) {
+        if (OutDesc->SrcRect.right <= OutDesc->SrcRect.left ||
+            OutDesc->SrcRect.bottom <= OutDesc->SrcRect.top) {
+            OutDesc->SrcRect.left   = 0;
+            OutDesc->SrcRect.top    = 0;
+            OutDesc->SrcRect.right  = (LONG)Alloc->Width;
+            OutDesc->SrcRect.bottom = (LONG)Alloc->Height;
+        }
+        if (OutDesc->DstRect.right <= OutDesc->DstRect.left ||
+            OutDesc->DstRect.bottom <= OutDesc->DstRect.top) {
+            OutDesc->DstRect = OutDesc->SrcRect;
+        }
+    }
+    {
+        BOOLEAN hasAlphaChan = (!isYuv &&
+                                dxgiFmt != VC7_DXGI_FMT_B8G8R8X8_UNORM &&
+                                dxgiFmt != VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB)
+                                   ? TRUE
+                                   : FALSE;
+        OutDesc->AlphaBlend = (Attrs->Blend.AlphaBlend != 0U && hasAlphaChan) ? TRUE : FALSE;
+    }
+    OutDesc->HFlip      = (Attrs->Flags.HorizontalFlip != 0U) ? TRUE : FALSE;
+    OutDesc->VFlip      = (Attrs->Flags.VerticalFlip != 0U) ? TRUE : FALSE;
+    OutDesc->CscSlot    = cscSlot;
+    return TRUE;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7GetMultiPlaneOverlayCaps(
+    IN_CONST_HANDLE hAdapter,
+    IN_OUT_PDXGKARG_GETMULTIPLANEOVERLAYCAPS pCaps
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pCaps == NULL || pCaps->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    pCaps->MaxPlanes                  = VC7_MPO_MAX_PLANES;
+    pCaps->MaxRGBPlanes               = VC7_MPO_MAX_RGB_PLANES;
+    pCaps->MaxYUVPlanes               = VC7_MPO_MAX_YUV_PLANES;
+    pCaps->OverlayCaps.Value          = 0U;
+    pCaps->OverlayCaps.VerticalFlip   = 1U;
+    pCaps->OverlayCaps.HorizontalFlip = 1U;
+    pCaps->OverlayCaps.StretchRGB     = 1U;
+    pCaps->OverlayCaps.StretchYUV     = 1U;
+    pCaps->OverlayCaps.BilinearFilter = 1U;
+    pCaps->OverlayCaps.HighFilter     = 1U;
+    pCaps->OverlayCaps.Shared         = 1U;
+    pCaps->OverlayCaps.Immediate      = 0U; /* HVS6 LPTRS latches at VSync; pace flips 1:1 with VSync */
+    pCaps->MaxStretchFactor           = 4.0f;
+    pCaps->MaxShrinkFactor            = 0.125f;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7GetPostCompositionCaps(
+    IN_CONST_HANDLE hAdapter,
+    IN_OUT_PDXGKARG_GETPOSTCOMPOSITIONCAPS pCaps
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    if (ext == NULL || pCaps == NULL || pCaps->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+        return STATUS_INVALID_PARAMETER;
+    }
+    pCaps->MaxStretchFactor = 1.0f;
+    pCaps->MaxShrinkFactor  = 1.0f;
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7PostMultiPlaneOverlayPresent(
+    IN_CONST_HANDLE hAdapter,
+    IN_CONST_PDXGKARG_POSTMULTIPLANEOVERLAYPRESENT pPostPresent
+)
+{
+    UNREFERENCED_PARAMETER(hAdapter);
+    UNREFERENCED_PARAMETER(pPostPresent);
+    return STATUS_SUCCESS;
+}
+
+_Use_decl_annotations_
+static NTSTATUS
+Vc7CheckMultiPlaneOverlaySupport3(
+    IN_CONST_HANDLE hAdapter,
+    IN_OUT_PDXGKARG_CHECKMULTIPLANEOVERLAYSUPPORT3 pCheck
+)
+{
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    VC7_HVS_PLANE_DESC perSource[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
+    ULONG perSourceCount[VC7_MAX_DISPLAY_TARGETS] = { 0UL, 0UL };
+    ULONG perSourceLayerMask[VC7_MAX_DISPLAY_TARGETS] = { 0UL, 0UL };
+    ULONG perSourceMapIdx[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
+
+    if (ext == NULL || pCheck == NULL) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    (VOID)InterlockedIncrement(&ext->MpoCheckCalls);
+    pCheck->Supported        = FALSE;
+    pCheck->ReturnInfo.Value = 0U;
+
+    if (pCheck->PlaneCount == 0U || pCheck->ppPlanes == NULL) {
+        (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+        return STATUS_SUCCESS;
+    }
+
+    /* Post-composition scaling/rotation is not performed by HVS6 */
+    if (pCheck->PostCompositionCount > 0U && pCheck->ppPostComposition != NULL) {
+        for (UINT pc = 0U; pc < pCheck->PostCompositionCount; pc++) {
+            const DXGK_MULTIPLANE_OVERLAY_POST_COMPOSITION_WITH_SOURCE *p = pCheck->ppPostComposition[pc];
+            if (p != NULL &&
+                (p->PostComposition.Rotation != D3DDDI_ROTATION_IDENTITY ||
+                 p->PostComposition.Flags.Value != 0U ||
+                 (p->PostComposition.SrcRect.right - p->PostComposition.SrcRect.left) !=
+                     (p->PostComposition.DstRect.right - p->PostComposition.DstRect.left) ||
+                 (p->PostComposition.SrcRect.bottom - p->PostComposition.SrcRect.top) !=
+                     (p->PostComposition.DstRect.bottom - p->PostComposition.DstRect.top))) {
+                (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+                return STATUS_SUCCESS;
+            }
+        }
+    }
+
+    RtlZeroMemory(perSource, sizeof(perSource));
+    RtlZeroMemory(perSourceMapIdx, sizeof(perSourceMapIdx));
+
+    for (UINT i = 0U; i < pCheck->PlaneCount; i++) {
+        const DXGK_MULTIPLANE_OVERLAY_PLANE_WITH_SOURCE2 *pl = pCheck->ppPlanes[i];
+        const VC7_ALLOCATION *alloc;
+        ULONG sid;
+        ULONG layer;
+
+        if (pl == NULL || pl->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS ||
+            pl->LayerIndex >= VC7_MPO_MAX_PLANES ||
+            (pl->hAllocation == NULL &&
+             !(pCheck->PlaneCount >= 2U && pl->LayerIndex == 0U && ext->Sources[pl->VidPnSourceId].Active))) {
+            pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+            (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+            return STATUS_SUCCESS;
+        }
+
+        sid   = pl->VidPnSourceId;
+        layer = pl->LayerIndex;
+
+        /* Reject duplicate LayerIndex on same source or rotated active VidPN source */
+        if ((perSourceLayerMask[sid] & (1UL << layer)) != 0UL ||
+            ext->Sources[sid].Rotation != D3DKMDT_VPPR_IDENTITY) {
+            pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+            (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+            return STATUS_SUCCESS;
+        }
+        perSourceLayerMask[sid] |= (1UL << layer);
+
+        {
+            VC7_ALLOCATION synthPrimary;
+            BOOLEAN inSeg1;
+            ULONGLONG checkOff;
+
+            if (pl->hAllocation != NULL) {
+                alloc    = (const VC7_ALLOCATION *)pl->hAllocation;
+                inSeg1   = (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&
+                           (alloc->IsResidentInSeg1 ||
+                            ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL &&
+                             alloc->SegmentId == 1UL));
+                checkOff = alloc->IsResidentInSeg1 ? alloc->SegmentOffset : 0ULL;
+            } else {
+                /* DWM probes LayerIndex=0 with hResource=0 when testing desktop punch-through */
+                RtlZeroMemory(&synthPrimary, sizeof(synthPrimary));
+                synthPrimary.Magic            = VC7_ALLOC_PRIV_MAGIC;
+                synthPrimary.Flags            = VC7_ALLOC_FLAG_PRIMARY;
+                synthPrimary.SegmentId        = 1UL;
+                synthPrimary.IsResidentInSeg1 = TRUE;
+                synthPrimary.SegmentOffset    = (ULONGLONG)ext->Sources[sid].CurrentPrimarySegOffset.QuadPart;
+                if (synthPrimary.SegmentOffset >= (ULONGLONG)ext->LocalVramBytes) {
+                    synthPrimary.SegmentOffset = 0ULL;
+                }
+                synthPrimary.Width      = (ext->Sources[sid].Width > 0UL) ? ext->Sources[sid].Width : 1920UL;
+                synthPrimary.Height     = (ext->Sources[sid].Height > 0UL) ? ext->Sources[sid].Height : 1080UL;
+                synthPrimary.PitchBytes = (ext->Sources[sid].Pitch >= synthPrimary.Width * 4UL)
+                                              ? ext->Sources[sid].Pitch
+                                              : (synthPrimary.Width * 4UL);
+                synthPrimary.SizeBytes  = (SIZE_T)synthPrimary.PitchBytes * (SIZE_T)synthPrimary.Height;
+                synthPrimary.Format     = D3DDDIFMT_A8R8G8B8;
+                synthPrimary.DxgiFormat = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+                synthPrimary.TilingMode = VC7_TILING_RASTER;
+                alloc                   = &synthPrimary;
+                inSeg1                  = TRUE;
+                checkOff                = synthPrimary.SegmentOffset;
+            }
+
+            if (!inSeg1) {
+                /* Non-contiguous Segment 2 or evicted surface: cleanly fall back to WP2 VideoProcessorBlt */
+                pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+                (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+                return STATUS_SUCCESS;
+            }
+
+            if (!Vc7BuildPlaneDescFromAlloc(
+                    ext, alloc, 1UL, checkOff, layer, 0ULL,
+                    &pl->PlaneAttributes, TRUE, &perSource[sid][perSourceCount[sid]])) {
+                pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+                (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+                return STATUS_SUCCESS;
+            }
+        }
+        perSourceMapIdx[sid][perSourceCount[sid]] = i;
+        perSourceCount[sid]++;
+    }
+
+    /* Validate combined per-channel and dual-channel HVS6 UPM + LBM + 64-word dlist budgets */
+    {
+        ULONG combinedHandles = 0UL;
+        ULONG combinedUpm     = 0UL;
+        ULONG combinedLbm     = 0UL;
+        ULONG maxUpm = (ext->TestUpmBudgetOverride > 0UL)
+                           ? ext->TestUpmBudgetOverride
+                           : ((ext->HvsUbmSize > 0UL) ? ext->HvsUbmSize : HVS_UBM_WORDS_TOTAL);
+        ULONG maxLbm = (ext->TestLbmBudgetOverride > 0UL)
+                           ? ext->TestLbmBudgetOverride
+                           : ((ext->HvsLbmSize > 0UL) ? ext->HvsLbmSize : 2048UL);
+
+        for (ULONG sid = 0UL; sid < VC7_MAX_DISPLAY_TARGETS; sid++) {
+            ULONG tid = ((ext->Sources[sid].AttachedTargetMask & 1UL) != 0UL)
+                            ? 0UL
+                            : (((ext->Sources[sid].AttachedTargetMask & 2UL) != 0UL) ? 1UL : sid);
+            if (perSourceCount[sid] > 0UL) {
+                ULONG failLocal = 0UL;
+                ULONG targetW = (ext->Targets[tid].ActiveTiming.HActive > 0UL)
+                                    ? ext->Targets[tid].ActiveTiming.HActive
+                                    : ((ext->Sources[sid].Width > 0UL) ? ext->Sources[sid].Width : 1920UL);
+                ULONG targetH = (ext->Targets[tid].ActiveTiming.VActive > 0UL)
+                                    ? ext->Targets[tid].ActiveTiming.VActive
+                                    : ((ext->Sources[sid].Height > 0UL) ? ext->Sources[sid].Height : 1080UL);
+                if (!Vc7Hvs6CheckMpoBudget(ext, tid, perSource[sid], perSourceCount[sid], &failLocal)) {
+                    pCheck->ReturnInfo.FailingPlane = perSourceMapIdx[sid][failLocal] & 0xFU;
+                    (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+                    return STATUS_SUCCESS;
+                }
+                combinedHandles += 1UL;  /* Cursor reserve */
+                combinedUpm     += 10UL; /* Cursor reserve */
+                for (ULONG k = 0UL; k < perSourceCount[sid]; k++) {
+                    ULONG dw = 0UL, uh = 0UL, uw = 0UL, lw = 0UL;
+                    (VOID)Vc7Hvs6ValidateAndEstimatePlane(&perSource[sid][k], targetW, targetH, &dw, &uh, &uw, &lw);
+                    combinedHandles += uh;
+                    combinedUpm     += uw;
+                    combinedLbm     += lw;
+                }
+            } else if (ext->Targets[tid].PoweredOn) {
+                combinedHandles += ext->Targets[tid].ActiveUpmHandles;
+                combinedUpm     += ext->Targets[tid].ActiveUpmWords;
+                combinedLbm     += ext->Targets[tid].ActiveLbmWords;
+            }
+        }
+
+        if (combinedHandles > HVS_UPM_HANDLES_MAX ||
+            combinedUpm > maxUpm ||
+            combinedLbm > maxLbm) {
+            pCheck->ReturnInfo.FailingPlane = (pCheck->PlaneCount - 1U) & 0xFU;
+            (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
+            return STATUS_SUCCESS;
+        }
+    }
+
+    pCheck->Supported = TRUE;
+    return STATUS_SUCCESS;
+}
+
+/*
+ * 100% DIRQL-safe (zero paged code/pool, <= 15 us ISR / <= 50 us DPC) HVS6 MPO3 flip.
+ * Updates only the LayerIndex slots present in ppPlanes (preserving untouched active layers
+ * on independent plane flips), validates Segment 1 physical bounds, and defers dlist SRAM
+ * programming to HighImportance HvsFlipDpc.
+ */
 _Use_decl_annotations_
 static NTSTATUS
 Vc7SetVidPnSourceAddressMpo3(
@@ -1960,38 +2574,197 @@ Vc7SetVidPnSourceAddressMpo3(
     IN_OUT_PDXGKARG_SETVIDPNSOURCEADDRESSWITHMULTIPLANEOVERLAY3 pSetMpo3
 )
 {
-    DXGKARG_SETVIDPNSOURCEADDRESS legacy;
-    BOOLEAN picked = FALSE;
+    PVC7_DEVICE_EXTENSION ext = (PVC7_DEVICE_EXTENSION)hAdapter;
+    PVC7_SOURCE_STATE src;
+    ULONG sid;
+    VC7_HVS_PLANE_DESC staged[VC7_MPO_MAX_PLANES];
+    BOOLEAN touched[VC7_MPO_MAX_PLANES] = { FALSE, FALSE, FALSE };
+    ULONGLONG stagedPresentId[VC7_MPO_MAX_PLANES] = { 0ULL, 0ULL, 0ULL };
+    BOOLEAN hasLayer0SegOff = FALSE;
+    PHYSICAL_ADDRESS layer0SegOff = { 0 };
+    ULONGLONG layer0Phys = 0ULL;
+    ULONG activeCount = 0UL;
 
-    if (hAdapter == NULL || pSetMpo3 == NULL || pSetMpo3->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
+    if (ext == NULL || pSetMpo3 == NULL || pSetMpo3->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    pSetMpo3->OutputFlags.Value = 0;
-    RtlZeroMemory(&legacy, sizeof(legacy));
-    legacy.VidPnSourceId = pSetMpo3->VidPnSourceId;
+    pSetMpo3->OutputFlags.Value = 0U;
+    sid = pSetMpo3->VidPnSourceId;
+    src = &ext->Sources[sid];
 
-    if (pSetMpo3->ppPlanes != NULL) {
-        for (UINT i = 0; i < pSetMpo3->PlaneCount; i++) {
-            DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = pSetMpo3->ppPlanes[i];
-            if (plane != NULL) {
-                plane->OutputFlags.Value = 0;
-                if (!picked &&
-                    plane->InputFlags.Enabled &&
-                    plane->ContextCount > 0 &&
-                    plane->ppContextData != NULL &&
-                    plane->ppContextData[0] != NULL) {
-                    legacy.Flags.FlipImmediate = plane->InputFlags.FlipImmediate ? 1U : 0U;
-                    legacy.PrimarySegment      = (UINT)plane->ppContextData[0]->SegmentId;
-                    legacy.PrimaryAddress      = plane->ppContextData[0]->SegmentAddress;
-                    legacy.hAllocation         = plane->ppContextData[0]->hAllocation;
-                    picked                     = TRUE;
+    if (pSetMpo3->PlaneCount == 0U || pSetMpo3->ppPlanes == NULL) {
+        return STATUS_SUCCESS;
+    }
+
+    for (UINT i = 0U; i < pSetMpo3->PlaneCount; i++) {
+        DXGK_MULTIPLANE_OVERLAY_PLANE3 *plane = pSetMpo3->ppPlanes[i];
+        ULONG layer;
+
+        if (plane == NULL) {
+            return STATUS_INVALID_PARAMETER;
+        }
+        plane->OutputFlags.Value = 0U;
+        layer = plane->LayerIndex;
+        if (layer >= VC7_MPO_MAX_PLANES) {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        touched[layer]         = TRUE;
+        stagedPresentId[layer] = plane->PresentId;
+
+        if (!plane->InputFlags.Enabled) {
+            RtlZeroMemory(&staged[layer], sizeof(staged[layer]));
+            staged[layer].Enabled    = FALSE;
+            staged[layer].LayerIndex = layer;
+            staged[layer].PresentId  = plane->PresentId;
+            if (layer == 0UL) {
+                hasLayer0SegOff       = TRUE;
+                layer0SegOff.QuadPart = 0LL;
+                layer0Phys            = 0ULL;
+            }
+            continue;
+        }
+
+        if (plane->ContextCount == 0U ||
+            plane->ppContextData == NULL ||
+            plane->ppContextData[0] == NULL ||
+            plane->ppContextData[0]->hAllocation == NULL) {
+            if (layer == 0UL && src->Active && ext->LocalVramPhys.QuadPart != 0LL) {
+                VC7_ALLOCATION synthPrimary;
+                ULONGLONG curOff = (ULONGLONG)src->CurrentPrimarySegOffset.QuadPart;
+                if (curOff >= (ULONGLONG)ext->LocalVramBytes) {
+                    curOff = 0ULL;
+                }
+                RtlZeroMemory(&synthPrimary, sizeof(synthPrimary));
+                synthPrimary.Magic            = VC7_ALLOC_PRIV_MAGIC;
+                synthPrimary.Flags            = VC7_ALLOC_FLAG_PRIMARY;
+                synthPrimary.SegmentId        = 1UL;
+                synthPrimary.IsResidentInSeg1 = TRUE;
+                synthPrimary.SegmentOffset    = curOff;
+                synthPrimary.Width            = (src->Width > 0UL) ? src->Width : 1920UL;
+                synthPrimary.Height           = (src->Height > 0UL) ? src->Height : 1080UL;
+                synthPrimary.PitchBytes       = (src->Pitch >= synthPrimary.Width * 4UL)
+                                                    ? src->Pitch
+                                                    : (synthPrimary.Width * 4UL);
+                synthPrimary.SizeBytes        = (SIZE_T)synthPrimary.PitchBytes * (SIZE_T)synthPrimary.Height;
+                synthPrimary.Format           = D3DDDIFMT_A8R8G8B8;
+                synthPrimary.DxgiFormat       = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+                synthPrimary.TilingMode       = VC7_TILING_RASTER;
+                if (!Vc7BuildPlaneDescFromAlloc(
+                        ext, &synthPrimary, 1UL, curOff,
+                        layer, plane->PresentId, &plane->PlaneAttributes,
+                        FALSE, &staged[layer])) {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                hasLayer0SegOff       = TRUE;
+                layer0SegOff.QuadPart = (LONGLONG)curOff;
+                layer0Phys            = staged[0].PhysAddrY;
+                continue;
+            }
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        {
+            const DXGK_PRIMARYCONTEXTDATA *cd = plane->ppContextData[0];
+            const VC7_ALLOCATION *alloc = (const VC7_ALLOCATION *)cd->hAllocation;
+            BOOLEAN cachedAlloc = FALSE;
+            ULONG effSegId;
+            ULONGLONG effSegOff;
+
+            if (alloc == NULL || alloc->Magic != VC7_ALLOC_PRIV_MAGIC) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            /* On GpuMmu adapters, DXGK_PRIMARYCONTEXTDATA is a union of {SegmentId, SegmentAddress}
+             * and {MmuId, VirtualAddress}: GpuMmu-mapped Segment 1 MPO surfaces arrive with MmuId==0.
+             * Resolve physical Segment 1 residency and byte offset from DXGK_OPERATION_NOTIFY_RESIDENCY. */
+            effSegId  = (alloc->IsResidentInSeg1 || cd->SegmentId == 1U) ? 1UL : (ULONG)cd->SegmentId;
+            effSegOff = alloc->IsResidentInSeg1
+                            ? alloc->SegmentOffset
+                            : (ULONGLONG)cd->SegmentAddress.QuadPart;
+
+            for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
+                if (ext->RecentMpoAlloc[s] == (PVOID)alloc) {
+                    cachedAlloc = TRUE;
+                    break;
+                }
+            }
+            if (!cachedAlloc) {
+                ULONG slot = (ULONG)InterlockedIncrement(&ext->RecentMpoAllocCursor) & (VC7_RECENT_CTX_SLOTS - 1UL);
+                (VOID)InterlockedExchangePointer(&ext->RecentMpoAlloc[slot], (PVOID)alloc);
+            }
+            if (!Vc7BuildPlaneDescFromAlloc(
+                    ext, alloc, effSegId, effSegOff,
+                    layer, plane->PresentId, &plane->PlaneAttributes,
+                    FALSE, &staged[layer])) {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (layer == 0UL) {
+                hasLayer0SegOff          = TRUE;
+                layer0SegOff.QuadPart    = (LONGLONG)effSegOff;
+                layer0Phys               = staged[layer].PhysAddrY;
+            }
+        }
+    }
+
+    /* Commit staged layer deltas atomically; HvsLock taken only if <= DISPATCH_LEVEL and not in DxgkDpc */
+    {
+        BOOLEAN lockNow = (KeGetCurrentIrql() <= DISPATCH_LEVEL &&
+                           InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                           !(ext->FullWddmMode && ext->Started && !ext->Removing))
+                              ? TRUE
+                              : FALSE;
+        KIRQL oldIrql = PASSIVE_LEVEL;
+        if (lockNow) {
+            KeAcquireSpinLock(&ext->HvsLock, &oldIrql);
+        }
+
+        for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+            if (touched[l]) {
+                src->MpoPlanes[l]        = staged[l];
+                src->MpoLastPresentId[l] = stagedPresentId[l];
+                src->MpoLayerSeen[l]     = TRUE;
+            }
+            if (src->MpoPlanes[l].Enabled) {
+                activeCount++;
+            }
+        }
+        src->MpoFlipMode         = TRUE;
+        src->MpoActive           = TRUE;
+        src->MpoActivePlaneCount = activeCount;
+        if (hasLayer0SegOff) {
+            src->CurrentPrimarySegOffset = layer0SegOff;
+            src->PrimarySurface.PhysAddr = layer0Phys;
+            if (staged[0].Enabled) {
+                src->PrimarySurface.Width      = staged[0].SurfWidth;
+                src->PrimarySurface.Height     = staged[0].SurfHeight;
+                src->PrimarySurface.PitchBytes = staged[0].PitchY;
+            }
+        }
+        __dmb(_ARM64_BARRIER_ISHST);
+
+        if (lockNow) {
+            KeReleaseSpinLock(&ext->HvsLock, oldIrql);
+            for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+                if ((src->AttachedTargetMask & (1UL << t)) != 0UL && ext->Targets[t].PoweredOn) {
+                    Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !src->Visible);
+                }
+            }
+        } else {
+            if ((ext->Targets[0].PoweredOn && (src->AttachedTargetMask & 1UL) != 0UL) ||
+                (ext->Targets[1].PoweredOn && (src->AttachedTargetMask & 2UL) != 0UL)) {
+                (VOID)InterlockedOr(&ext->PendingHvsFlipMask, (LONG)(1UL << sid));
+                if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                    ext->Started && !ext->Removing) {
+                    (VOID)KeInsertQueueDpc(&ext->HvsFlipDpc, NULL, NULL);
                 }
             }
         }
     }
 
-    return Vc7SetVidPnSourceAddress(hAdapter, &legacy);
+    (VOID)InterlockedIncrement(&ext->MpoFlips);
+    (VOID)InterlockedIncrement(&ext->PrimaryFlips);
+    return STATUS_SUCCESS;
 }
 
 _Use_decl_annotations_
@@ -2010,7 +2783,9 @@ Vc7ControlInterrupt2(
 
     Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
     if (InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
-        InterruptControl.InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC) {
+        InterruptControl.InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC ||
+        InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptControl.InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
         enable = (InterruptControl.CrtcVsyncState == DXGK_VSYNC_ENABLE) ? TRUE : FALSE;
         ext->OsVsyncSourceEnabled[0] = enable;
         ext->OsVsyncSourceEnabled[1] = enable;
@@ -2049,7 +2824,9 @@ Vc7ControlInterrupt3(
 
     Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
     if (InterruptControl->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
-        InterruptControl->InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC) {
+        InterruptControl->InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC ||
+        InterruptControl->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptControl->InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
         BOOLEAN deferSync;
         enable = (InterruptControl->CrtcVsyncState == DXGK_VSYNC_ENABLE) ? TRUE : FALSE;
         deferSync = (KeGetCurrentIrql() >= DISPATCH_LEVEL ||
@@ -2208,6 +2985,10 @@ Vc7InitializeFullWddm(
     initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay  = Vc7SetVidPnSourceAddressMpo1;
     initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay2 = Vc7SetVidPnSourceAddressMpo2;
     initData.DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3 = Vc7SetVidPnSourceAddressMpo3;
+    initData.DxgkDdiCheckMultiPlaneOverlaySupport3              = Vc7CheckMultiPlaneOverlaySupport3;
+    initData.DxgkDdiGetMultiPlaneOverlayCaps                    = Vc7GetMultiPlaneOverlayCaps;
+    initData.DxgkDdiGetPostCompositionCaps                      = Vc7GetPostCompositionCaps;
+    initData.DxgkDdiPostMultiPlaneOverlayPresent                = Vc7PostMultiPlaneOverlayPresent;
     initData.DxgkDdiControlInterrupt                       = Vc7ControlInterrupt;
     initData.DxgkDdiControlInterrupt2                      = Vc7ControlInterrupt2;
     initData.DxgkDdiControlInterrupt3                      = Vc7ControlInterrupt3;

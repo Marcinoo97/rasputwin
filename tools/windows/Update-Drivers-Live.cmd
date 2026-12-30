@@ -42,8 +42,9 @@ if defined FW_DIR (
         if exist "%FW_DIR%\RPI_EFI.fd" copy /Y "%FW_DIR%\RPI_EFI.fd" "S:\RPI_EFI.fd" >nul
         if exist "%FW_DIR%\config.txt" copy /Y "%FW_DIR%\config.txt" "S:\config.txt" >nul
         if exist "%FW_DIR%\bcm2712-rpi-5-b.dtb" copy /Y "%FW_DIR%\bcm2712-rpi-5-b.dtb" "S:\bcm2712-rpi-5-b.dtb" >nul
+        if exist "%FW_DIR%\bcm2712d0-rpi-5-b.dtb" copy /Y "%FW_DIR%\bcm2712d0-rpi-5-b.dtb" "S:\bcm2712d0-rpi-5-b.dtb" >nul
         mountvol S: /D >nul 2>&1
-        echo Synced RPI_EFI.fd onto ESP.
+        echo Synced RPI_EFI.fd and DTBs onto ESP.
     )
 )
 

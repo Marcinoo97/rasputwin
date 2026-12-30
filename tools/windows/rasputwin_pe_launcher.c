@@ -240,16 +240,21 @@ static void SyncTargetEspVolumes(void) {
         /* Ensure setuphost.exe / bfsvc.exe has completely closed the BCD store */
         WaitForExclusiveBcdReady(bcdPath, 5000);
 
-        WCHAR dstEfiFd[128], dstCfg[128], dstDtb[128], dstOvDir[128], dstNospi[128];
+        WCHAR dstEfiFd[128], dstCfg[128], dstDtb[128], dstDtbD0[128], dstOvDir[128], dstNospi[128];
         swprintf_s(dstEfiFd, _countof(dstEfiFd), L"%lsRPI_EFI.fd", dosRoot);
         swprintf_s(dstCfg, _countof(dstCfg), L"%lsconfig.txt", dosRoot);
         swprintf_s(dstDtb, _countof(dstDtb), L"%lsbcm2712-rpi-5-b.dtb", dosRoot);
+        swprintf_s(dstDtbD0, _countof(dstDtbD0), L"%lsbcm2712d0-rpi-5-b.dtb", dosRoot);
         swprintf_s(dstOvDir, _countof(dstOvDir), L"%lsoverlays", dosRoot);
         swprintf_s(dstNospi, _countof(dstNospi), L"%lsoverlays\\nospi10.dtbo", dosRoot);
 
         BOOL ok1 = CopyFileW(L"X:\\RasPutWin\\Firmware\\RPI_EFI.fd", dstEfiFd, FALSE);
         BOOL ok2 = CopyFileW(L"X:\\RasPutWin\\Firmware\\config.txt", dstCfg, FALSE);
         BOOL ok3 = CopyFileW(L"X:\\RasPutWin\\Firmware\\bcm2712-rpi-5-b.dtb", dstDtb, FALSE);
+        BOOL ok4 = TRUE;
+        if (PathExists(L"X:\\RasPutWin\\Firmware\\bcm2712d0-rpi-5-b.dtb")) {
+            ok4 = CopyFileW(L"X:\\RasPutWin\\Firmware\\bcm2712d0-rpi-5-b.dtb", dstDtbD0, FALSE);
+        }
         CreateDirectoryW(dstOvDir, NULL);
         if (PathExists(L"X:\\RasPutWin\\Firmware\\overlays\\nospi10.dtbo")) {
             CopyFileW(L"X:\\RasPutWin\\Firmware\\overlays\\nospi10.dtbo", dstNospi, FALSE);
@@ -278,8 +283,8 @@ static void SyncTargetEspVolumes(void) {
         if (hTag != INVALID_HANDLE_VALUE) {
             char logLine[256];
             int n = _snprintf_s(logLine, sizeof(logLine), _TRUNCATE,
-                                "vol=%lu efi=%d cfg=%d dtb=%d rc_ts=%lu rc_ni=%lu\r\n",
-                                v, (int)ok1, (int)ok2, (int)ok3, rc1, rc2);
+                                "vol=%lu efi=%d cfg=%d dtb=%d dtb_d0=%d rc_ts=%lu rc_ni=%lu\r\n",
+                                v, (int)ok1, (int)ok2, (int)ok3, (int)ok4, rc1, rc2);
             if (n > 0) {
                 DWORD written = 0;
                 WriteFile(hTag, logLine, (DWORD)n, &written, NULL);

@@ -72,13 +72,27 @@ static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 Target
     if (freq > 0LL) {
         LARGE_INTEGER t0, tNow;
         if (QueryPerformanceCounter(&t0)) {
-            LONGLONG maxTicks = (freq * 12000LL) / 1000000LL;
-            if (maxTicks < 1LL) {
-                maxTicks = 1LL;
-            }
+            LONGLONG spinTicks   = (freq * 200LL)    / 1000000LL; /* 200 us fast spin */
+            LONGLONG maxTicks    = (freq * 250000LL) / 1000000LL; /* 250 ms total before kernel wait */
+            LONGLONG settleTicks = (freq * 80LL)     / 1000000LL; /* 80 us post-fence CPU 3 DMA_COMPLETED settle */
+            HANDLE hHiTimer      = NULL;
+            BOOL timerTried      = FALSE;
+            if (spinTicks < 1LL) spinTicks = 1LL;
+            if (maxTicks < spinTicks) maxTicks = spinTicks;
+            if (settleTicks < 1LL) settleTicks = 1LL;
             do {
                 for (UINT32 spin = 0; spin < 64u; ++spin) {
                     if (*FenceVa >= TargetValue) {
+                        if (hHiTimer) {
+                            CloseHandle(hHiTimer);
+                        }
+                        LARGE_INTEGER tDone, tCur;
+                        if (QueryPerformanceCounter(&tDone)) {
+                            while (QueryPerformanceCounter(&tCur) &&
+                                   (tCur.QuadPart - tDone.QuadPart) < settleTicks) {
+                                YieldProcessor();
+                            }
+                        }
                         return TRUE;
                     }
                     YieldProcessor();
@@ -86,7 +100,29 @@ static inline BOOL Vc7UmdSpinPollFenceVa(volatile UINT64 *FenceVa, UINT64 Target
                 if (!QueryPerformanceCounter(&tNow)) {
                     break;
                 }
+                if ((tNow.QuadPart - t0.QuadPart) >= spinTicks) {
+                    if (!timerTried) {
+                        timerTried = TRUE;
+                        hHiTimer = CreateWaitableTimerExW(
+                            NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+                    }
+                    if (hHiTimer) {
+                        LARGE_INTEGER due;
+                        due.QuadPart = -3500LL; /* 0.35 ms high-resolution sleep (avoids 15.6 ms Sleep(1) oversleep) */
+                        if (SetWaitableTimer(hHiTimer, &due, 0, NULL, NULL, FALSE)) {
+                            (void)WaitForSingleObject(hHiTimer, 5u);
+                        }
+                    } else {
+                        Sleep(1);
+                    }
+                    if (!QueryPerformanceCounter(&tNow)) {
+                        break;
+                    }
+                }
             } while ((tNow.QuadPart - t0.QuadPart) < maxTicks);
+            if (hHiTimer) {
+                CloseHandle(hHiTimer);
+            }
         }
     }
     return (*FenceVa >= TargetValue) ? TRUE : FALSE;
@@ -270,8 +306,16 @@ extern "C" HRESULT Vc7UmdBoCreate(
         lock2.hAllocation = OutBo->hAllocation;
         hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lock2);
         if (FAILED(hr) || !lock2.pData) {
+            for (UINT32 retry = 0u; retry < 4u && (FAILED(hr) || !lock2.pData); ++retry) {
+                Sleep(2u + retry * 2u);
+                memset(&lock2, 0, sizeof(lock2));
+                lock2.hAllocation = OutBo->hAllocation;
+                hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lock2);
+            }
+        }
+        if (FAILED(hr) || !lock2.pData) {
             Vc7UmdBoDestroy(Dev, OutBo);
-            return FAILED(hr) ? hr : E_FAIL;
+            return E_OUTOFMEMORY;
         }
         OutBo->CpuPtr = lock2.pData;
         OutBo->Locked = TRUE;
@@ -828,9 +872,57 @@ static VOID APIENTRY Vc7StubSetSamplers(
     (void)h; (void)s; (void)n; (void)p;
 }
 
-static VOID APIENTRY Vc7StubDrawIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT off)
+static BOOL ReadIndirectArgsWords(
+    D3D10DDI_HDEVICE hDevice,
+    D3D10DDI_HRESOURCE hBuffer,
+    UINT AlignedByteOffset,
+    UINT NumWords,
+    _Out_writes_(NumWords) UINT *OutWords)
 {
-    (void)h; (void)r; (void)off;
+    VC7_UMD_DEVICE *dev   = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
+    VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hBuffer.pDrvPrivate;
+    if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC ||
+        !res || res->Magic != VC7_UMD_RESOURCE_MAGIC || !OutWords) {
+        return FALSE;
+    }
+    UINT64 byteNeed = (UINT64)NumWords * sizeof(UINT);
+    if ((AlignedByteOffset & 3u) != 0u ||
+        (UINT64)AlignedByteOffset + byteNeed > res->SizeBytes) {
+        return FALSE;
+    }
+    if (res->ArenaRenamed && res->CbShadow != NULL && !res->ShadowNeedsFlush) {
+        memcpy(OutWords, res->CbShadow + AlignedByteOffset, (size_t)byteNeed);
+        return TRUE;
+    }
+    D3D10DDI_MAPPED_SUBRESOURCE mapped;
+    memset(&mapped, 0, sizeof(mapped));
+    Vc7ResourceMap(hDevice, hBuffer, 0u, D3D10_DDI_MAP_READ, 0u, &mapped);
+    if (!mapped.pData) {
+        return FALSE;
+    }
+    memcpy(OutWords, (const UINT8 *)mapped.pData + AlignedByteOffset, (size_t)byteNeed);
+    Vc7ResourceUnmap(hDevice, hBuffer, 0u);
+    return TRUE;
+}
+
+static VOID APIENTRY Vc7DrawInstancedIndirect(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBufferForArgs, UINT AlignedByteOffsetForArgs)
+{
+    UINT args[4] = { 0u, 0u, 0u, 0u };
+    if (ReadIndirectArgsWords(hDevice, hBufferForArgs, AlignedByteOffsetForArgs, 4u, args) &&
+        args[0] > 0u && args[1] > 0u) {
+        Vc7DrawInstanced(hDevice, args[0], args[1], args[2], args[3]);
+    }
+}
+
+static VOID APIENTRY Vc7DrawIndexedInstancedIndirect(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBufferForArgs, UINT AlignedByteOffsetForArgs)
+{
+    UINT args[5] = { 0u, 0u, 0u, 0u, 0u };
+    if (ReadIndirectArgsWords(hDevice, hBufferForArgs, AlignedByteOffsetForArgs, 5u, args) &&
+        args[0] > 0u && args[1] > 0u) {
+        Vc7DrawIndexedInstanced(hDevice, args[0], args[1], args[2], (INT)args[3], args[4]);
+    }
 }
 
 static VOID APIENTRY Vc7StubSoSetTargets(
@@ -868,7 +960,8 @@ static VOID APIENTRY Vc7StubCreateTess11_1(
     D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rts,
     _In_ CONST D3D11_1DDIARG_TESSELLATION_IO_SIGNATURES *sig)
 {
-    (void)h; (void)c; (void)s; (void)rts; (void)sig;
+    (void)c; (void)s; (void)rts; (void)sig;
+    Vc7UmdSetError((VC7_UMD_DEVICE *)h.pDrvPrivate, E_NOTIMPL);
 }
 
 static SIZE_T APIENTRY Vc7StubCalcTessSize11(
@@ -883,7 +976,8 @@ static VOID APIENTRY Vc7StubCreateTess11(
     D3D10DDI_HSHADER s, D3D10DDI_HRTSHADER rts,
     _In_ CONST D3D11DDIARG_TESSELLATION_IO_SIGNATURES *sig)
 {
-    (void)h; (void)c; (void)s; (void)rts; (void)sig;
+    (void)c; (void)s; (void)rts; (void)sig;
+    Vc7UmdSetError((VC7_UMD_DEVICE *)h.pDrvPrivate, E_NOTIMPL);
 }
 
 static VOID APIENTRY Vc7StubSetTextFilterSize(D3D10DDI_HDEVICE h, UINT w, UINT ht)
@@ -891,9 +985,14 @@ static VOID APIENTRY Vc7StubSetTextFilterSize(D3D10DDI_HDEVICE h, UINT w, UINT h
     (void)h; (void)w; (void)ht;
 }
 
-static VOID APIENTRY Vc7StubDispatchIndirect(D3D10DDI_HDEVICE h, D3D10DDI_HRESOURCE r, UINT off)
+static VOID APIENTRY Vc7DispatchIndirect(
+    D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hBufferForArgs, UINT AlignedByteOffsetForArgs)
 {
-    (void)h; (void)r; (void)off;
+    UINT args[3] = { 0u, 0u, 0u };
+    if (ReadIndirectArgsWords(hDevice, hBufferForArgs, AlignedByteOffsetForArgs, 3u, args) &&
+        args[0] > 0u && args[1] > 0u && args[2] > 0u) {
+        Vc7Dispatch(hDevice, args[0], args[1], args[2]);
+    }
 }
 
 static VOID APIENTRY Vc7StubCopyStructureCount(
@@ -1248,8 +1347,8 @@ static void PopulateWddm22DeviceFuncs(D3DWDDM2_2DDI_DEVICEFUNCS *f)
     f->pfnResourceConvert                          = Vc7ResourceCopy;
     f->pfnResourceConvertRegion                    = Vc7ResourceCopyRegion11_1;
 
-    f->pfnDrawIndexedInstancedIndirect             = Vc7StubDrawIndirect;
-    f->pfnDrawInstancedIndirect                    = Vc7StubDrawIndirect;
+    f->pfnDrawIndexedInstancedIndirect             = Vc7DrawIndexedInstancedIndirect;
+    f->pfnDrawInstancedIndirect                    = Vc7DrawInstancedIndirect;
     f->pfnCommandListExecute                       = Vc7StubCommandListOp;
     f->pfnHsSetShaderResources                     = Vc7StubSetShaderResources;
     f->pfnHsSetShader                              = Vc7StubSetShader;
@@ -1288,7 +1387,7 @@ static void PopulateWddm22DeviceFuncs(D3DWDDM2_2DDI_DEVICEFUNCS *f)
     f->pfnClearUnorderedAccessViewFloat            = Vc7ClearUnorderedAccessViewFloat;
     f->pfnCsSetUnorderedAccessViews                = Vc7CsSetUnorderedAccessViews;
     f->pfnDispatch                                 = Vc7Dispatch;
-    f->pfnDispatchIndirect                         = Vc7StubDispatchIndirect;
+    f->pfnDispatchIndirect                         = Vc7DispatchIndirect;
     f->pfnSetResourceMinLOD                        = Vc7SetResourceMinLod;
     f->pfnCopyStructureCount                       = Vc7StubCopyStructureCount;
     f->pfnRecycleCommandList                       = Vc7StubCommandListOp;
@@ -1442,8 +1541,8 @@ static void PopulateD3d11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f)
     f->pfnSetTextFilterSize                        = Vc7StubSetTextFilterSize;
     f->pfnResourceConvert                          = Vc7ResourceCopy;
     f->pfnResourceConvertRegion                    = Vc7ResourceCopyRegion11_1;
-    f->pfnDrawIndexedInstancedIndirect             = Vc7StubDrawIndirect;
-    f->pfnDrawInstancedIndirect                    = Vc7StubDrawIndirect;
+    f->pfnDrawIndexedInstancedIndirect             = Vc7DrawIndexedInstancedIndirect;
+    f->pfnDrawInstancedIndirect                    = Vc7DrawInstancedIndirect;
     f->pfnCommandListExecute                       = Vc7StubCommandListOp;
     f->pfnHsSetShaderResources                     = Vc7StubSetShaderResources;
     f->pfnHsSetShader                              = Vc7StubSetShader;
@@ -1482,7 +1581,7 @@ static void PopulateD3d11_1DeviceFuncs(D3D11_1DDI_DEVICEFUNCS *f)
     f->pfnClearUnorderedAccessViewFloat            = Vc7ClearUnorderedAccessViewFloat;
     f->pfnCsSetUnorderedAccessViews                = Vc7CsSetUnorderedAccessViews;
     f->pfnDispatch                                 = Vc7Dispatch;
-    f->pfnDispatchIndirect                         = Vc7StubDispatchIndirect;
+    f->pfnDispatchIndirect                         = Vc7DispatchIndirect;
     f->pfnSetResourceMinLOD                        = Vc7SetResourceMinLod;
     f->pfnCopyStructureCount                       = Vc7StubCopyStructureCount;
     f->pfnRecycleCommandList                       = Vc7StubCommandListOp;
@@ -1602,8 +1701,8 @@ static void PopulateD3d11DeviceFuncs(D3D11DDI_DEVICEFUNCS *f)
     f->pfnSetTextFilterSize                        = Vc7StubSetTextFilterSize;
     f->pfnResourceConvert                          = Vc7ResourceCopy;
     f->pfnResourceConvertRegion                    = Vc7ResourceCopyRegion10;
-    f->pfnDrawIndexedInstancedIndirect             = Vc7StubDrawIndirect;
-    f->pfnDrawInstancedIndirect                    = Vc7StubDrawIndirect;
+    f->pfnDrawIndexedInstancedIndirect             = Vc7DrawIndexedInstancedIndirect;
+    f->pfnDrawInstancedIndirect                    = Vc7DrawInstancedIndirect;
     f->pfnCommandListExecute                       = Vc7StubCommandListOp;
     f->pfnHsSetShaderResources                     = Vc7StubSetShaderResources;
     f->pfnHsSetShader                              = Vc7StubSetShader;
@@ -1642,7 +1741,7 @@ static void PopulateD3d11DeviceFuncs(D3D11DDI_DEVICEFUNCS *f)
     f->pfnClearUnorderedAccessViewFloat            = Vc7ClearUnorderedAccessViewFloat;
     f->pfnCsSetUnorderedAccessViews                = Vc7CsSetUnorderedAccessViews;
     f->pfnDispatch                                 = Vc7Dispatch;
-    f->pfnDispatchIndirect                         = Vc7StubDispatchIndirect;
+    f->pfnDispatchIndirect                         = Vc7DispatchIndirect;
     f->pfnSetResourceMinLOD                        = Vc7SetResourceMinLod;
     f->pfnCopyStructureCount                       = Vc7StubCopyStructureCount;
     f->pfnRecycleCommandList                       = Vc7StubCommandListOp;
@@ -1779,6 +1878,9 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
 
     if (dev->RingInitialized) {
         (void)Vc7UmdFlushCommandStream(dev, TRUE);
+        if (dev->NextFenceValue > 0ull) {
+            Sleep(1);
+        }
         dev->RingInitialized = FALSE;
     }
 
@@ -1795,6 +1897,7 @@ static VOID CleanupDeviceResources(VC7_UMD_DEVICE *dev)
         slab = next;
     }
 
+    Vc7UmdBoDestroy(dev, &dev->HevcDetileWinBo);
     Vc7UmdBoDestroy(dev, &dev->DummyBo);
     Vc7UmdBoDestroy(dev, &dev->QueryPoolBo);
     Vc7UmdBoDestroy(dev, &dev->QtsBo);
@@ -1949,6 +2052,12 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
     }
 
     Vc7UmdPopulateDxgiBaseFuncs(pCreateData);
+
+    /* Expose D3D11.1 / WDDM 2.0 / 2.1 / 2.4 Video Device sub-object tables (SubDeviceIDs 2, 3, 5, 6, 7) */
+    if (pCreateData->Interface >= D3D11_1_DDI_INTERFACE_VERSION &&
+        pCreateData->ppfnRetrieveSubObject != NULL) {
+        *pCreateData->ppfnRetrieveSubObject = Vc7RetrieveSubObject;
+    }
 
     /* Initialize WDDM 2.0 paging queue, Node 0 virtual context, monitored fence & 4-slot WC ring */
     if (!dev->KTCallbacks.pfnCreatePagingQueueCb ||

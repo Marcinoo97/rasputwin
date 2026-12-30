@@ -1379,9 +1379,10 @@ extern "C" VOID APIENTRY Vc7QueryGetData(
     BOOL ready = (q->TargetFenceValue == 0ull) ||
                  (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
     if (!ready) {
+        UINT32 polls = ++q->PollCount;
         BOOL unsubmitted = (q->TargetFenceValue > dev->NextFenceValue);
         if (((Flags & D3D10_DDI_GET_DATA_DO_NOT_FLUSH) == 0u) ||
-            (unsubmitted && ++q->PollCount >= 8u)) {
+            (unsubmitted && polls >= 8u)) {
             (void)Vc7UmdEndPass(dev);
             Vc7UmdFlushAllPendingClears(dev);
             if (dev->RingInitialized && dev->Ring[dev->CurRingSlot].PacketCount > 0u) {
@@ -1396,6 +1397,20 @@ extern "C" VOID APIENTRY Vc7QueryGetData(
         }
         ready = (q->TargetFenceValue == 0ull) ||
                 (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
+        if (!ready && polls >= 16u) {
+            HANDLE hHiTimer = CreateWaitableTimerExW(
+                NULL, NULL, 0x00000002u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+            if (hHiTimer) {
+                LARGE_INTEGER due;
+                due.QuadPart = -3500LL; /* 0.35 ms yield for tight GetData(DONOTFLUSH) poll loops */
+                if (SetWaitableTimer(hHiTimer, &due, 0, NULL, NULL, FALSE)) {
+                    (void)WaitForSingleObject(hHiTimer, 5u);
+                }
+                CloseHandle(hHiTimer);
+            }
+            ready = (q->TargetFenceValue == 0ull) ||
+                    (dev->pFenceCpuVa && *(volatile UINT64 *)dev->pFenceCpuVa >= q->TargetFenceValue);
+        }
         if (!ready) {
             Vc7UmdSetError(dev, DXGI_DDI_ERR_WASSTILLDRAWING);
             return;

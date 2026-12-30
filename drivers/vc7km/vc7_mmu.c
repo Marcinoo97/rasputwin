@@ -49,6 +49,13 @@ Vc7MmuFullInitialize(
         return STATUS_INSUFFICIENT_RESOURCES;
     }
 
+    Ext->CacheMaintMdl = ExAllocatePool2(
+        POOL_FLAG_NON_PAGED,
+        sizeof(MDL) + (sizeof(PFN_NUMBER) * 1024UL),
+        VC7_POOL_TAG
+    );
+    Ext->CacheMaintMdlBusy = 0L;
+
     /* Allocate Segment 1 physically contiguous 40-bit AXI Write-Combined scanout carveout
      * (prefer 256 MB >= 4 GB so dual-monitor 4K + 720p triple-buffered Flip swapchains always fit) */
     {
@@ -73,6 +80,10 @@ Vc7MmuFullInitialize(
     }
 
     if (Ext->LocalVramVirt == NULL) {
+        if (Ext->CacheMaintMdl != NULL) {
+            ExFreePoolWithTag(Ext->CacheMaintMdl, VC7_POOL_TAG);
+            Ext->CacheMaintMdl = NULL;
+        }
         ExFreePoolWithTag(Ext->PtMapTable, VC7_POOL_TAG);
         Ext->PtMapTable = NULL;
         return STATUS_INSUFFICIENT_RESOURCES;
@@ -225,6 +236,12 @@ Vc7MmuFullShutdown(
         Ext->LocalVramPhys.QuadPart = 0;
         Ext->LocalVramBytes         = 0;
     }
+
+    if (Ext->CacheMaintMdl != NULL) {
+        ExFreePoolWithTag(Ext->CacheMaintMdl, VC7_POOL_TAG);
+        Ext->CacheMaintMdl = NULL;
+    }
+    Ext->CacheMaintMdlBusy = 0L;
 
     if (Ext->PtMapTable != NULL) {
         for (ULONG i = 0; i < VC7_PT_MAP_CAPACITY; i++) {
@@ -833,6 +850,49 @@ Vc7MmuFlushTlb(
     (VOID)InterlockedIncrement(&Ext->MmuGlobalGen);
 }
 
+_Requires_lock_held_(Ext->MmuLock)
+static BOOLEAN
+Vc7MmuApplyActiveDetileLocked(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONGLONG RootPdPhys,
+    _Inout_updates_(VC7_USER_PDE_COUNT * VC7_L0_PTE_COUNT) PULONG PtVirt
+)
+{
+    ULONG pteFlags;
+    ULONG startPage;
+    ULONG pageCount;
+    const ULONG maxPages = VC7_USER_PDE_COUNT * VC7_L0_PTE_COUNT;
+
+    if (!Ext->ActiveDetileBindValid || Ext->ActiveDetileRootPd != RootPdPhys || PtVirt == NULL) {
+        return FALSE;
+    }
+
+    pteFlags  = V3D_PTE_VALID | (Ext->ActiveDetileReadOnly ? 0UL : V3D_PTE_WRITEABLE);
+    startPage = (ULONG)(Ext->ActiveDetileTargetVa >> V3D_MMU_PAGE_SHIFT);
+    pageCount = (ULONG)(Ext->ActiveDetileByteLen >> V3D_MMU_PAGE_SHIFT);
+    if (pageCount == 0UL || startPage >= maxPages || pageCount > (maxPages - startPage)) {
+        return FALSE;
+    }
+
+    {
+        ULONG endPage = startPage + pageCount;
+        for (ULONG idx = startPage; idx < endPage && idx < maxPages; idx++) {
+            ULONGLONG relOff = (ULONGLONG)Ext->ActiveDetileSrcOff +
+                               ((ULONGLONG)(idx - startPage) << V3D_MMU_PAGE_SHIFT);
+            ULONGLONG pa = Vc7MapSliceRelOffToPhys(
+                Ext->ActiveDetileSlicePhys,
+                Ext->ActiveDetileChromaPhys,
+                Ext->ActiveDetileColMvPhys,
+                Ext->ActiveDetileChromaOff,
+                Ext->ActiveDetileColMvOff,
+                relOff
+            );
+            PtVirt[idx] = (ULONG)(pa >> V3D_MMU_PAGE_SHIFT) | pteFlags;
+        }
+    }
+    return TRUE;
+}
+
 _Use_decl_annotations_
 BOOLEAN
 Vc7MmuSyncProcessToHw(
@@ -904,8 +964,10 @@ Vc7MmuSyncProcessToHw(
              (pdWriteGen != 0UL &&
               chosen->SyncedPdWriteGen == pdWriteGen &&
               chosen->SyncedUnscopedGen == unscopedGen))) {
+            BOOLEAN detileApplied = Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, chosen->PtVirt);
             chosen->SyncedGlobalGen = curGen;
-            if (Ext->ActiveRootPdPhys == RootPdPhys &&
+            if (!detileApplied &&
+                Ext->ActiveRootPdPhys == RootPdPhys &&
                 Ext->ActiveHwPtPhys.QuadPart == chosen->PtPhys.QuadPart &&
                 Ext->ActivePdWriteGen == pdWriteGen &&
                 Ext->ActiveUnscopedGen == unscopedGen) {
@@ -918,6 +980,7 @@ Vc7MmuSyncProcessToHw(
             Ext->ActiveMmuGen      = curGen;
             Ext->ActivePdWriteGen  = pdWriteGen;
             Ext->ActiveUnscopedGen = unscopedGen;
+            __dsb(_ARM64_BARRIER_SY);
             KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
 
             if (InterlockedCompareExchange(&Ext->V3dMmioActive, 0, 0) != 0) {
@@ -965,6 +1028,7 @@ Vc7MmuSyncProcessToHw(
             }
         }
 
+        (VOID)Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, chosen->PtVirt);
         chosen->OwnerRootPdPhys   = RootPdPhys;
         chosen->SyncedGlobalGen   = curGen;
         chosen->SyncedPdWriteGen  = pdWriteGen;
@@ -1024,6 +1088,7 @@ Vc7MmuSyncProcessToHw(
         }
     }
 
+    (VOID)Vc7MmuApplyActiveDetileLocked(Ext, RootPdPhys, Ext->MmuPtVirt);
     Ext->ActiveHwPtPhys   = Ext->MmuPtPhys;
     Ext->ActiveRootPdPhys = RootPdPhys;
     Ext->ActiveMmuGen     = curGen;
@@ -1303,6 +1368,67 @@ Vc7MmuValidateUserRange(
     return ok;
 }
 
+_Use_decl_annotations_
+BOOLEAN
+Vc7MmuValidateUserRangeCached(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONGLONG RootPdPhys,
+    ULONGLONG GpuVa,
+    ULONGLONG LengthBytes,
+    BOOLEAN RequireWrite,
+    PVC7_PKT_VALID_CACHE Cache
+)
+{
+    ULONGLONG endVa;
+    ULONGLONG pageBase;
+    ULONGLONG pageEnd;
+
+    if (Ext == NULL || RootPdPhys == 0ULL || LengthBytes == 0ULL ||
+        GpuVa < VC7_USER_GPU_VA_MIN || GpuVa >= VC7_USER_GPU_VA_LIMIT ||
+        LengthBytes > (VC7_USER_GPU_VA_LIMIT - GpuVa)) {
+        return FALSE;
+    }
+
+    endVa = GpuVa + LengthBytes;
+    if (Cache != NULL) {
+        for (ULONG s = 0UL; s < VC7_VALID_SPAN_SLOTS; s++) {
+            const VC7_VALID_VA_SPAN *sp = &Cache->Spans[s];
+            if (sp->EndVa > sp->BaseVa &&
+                GpuVa >= sp->BaseVa &&
+                endVa <= sp->EndVa &&
+                (!RequireWrite || sp->Writeable)) {
+                return TRUE;
+            }
+        }
+    }
+
+    if (!Vc7MmuValidateUserRange(Ext, RootPdPhys, GpuVa, LengthBytes, RequireWrite)) {
+        return FALSE;
+    }
+
+    if (Cache != NULL) {
+        ULONG slot;
+        pageBase = GpuVa & ~0xFFFULL;
+        pageEnd  = ((endVa - 1ULL) & ~0xFFFULL) + (ULONGLONG)V3D_MMU_PAGE_SIZE;
+        /* Upgrade existing matching span to writeable if re-validated with RequireWrite */
+        for (ULONG s = 0UL; s < VC7_VALID_SPAN_SLOTS; s++) {
+            if (Cache->Spans[s].BaseVa == pageBase && Cache->Spans[s].EndVa == pageEnd) {
+                if (RequireWrite) {
+                    Cache->Spans[s].Writeable = TRUE;
+                }
+                return TRUE;
+            }
+        }
+        slot = Cache->NextSpanSlot % VC7_VALID_SPAN_SLOTS;
+        Cache->NextSpanSlot          = slot + 1UL;
+        Cache->Spans[slot].BaseVa    = pageBase;
+        Cache->Spans[slot].EndVa     = pageEnd;
+        Cache->Spans[slot].Writeable = RequireWrite;
+    }
+
+    return TRUE;
+}
+
 /* =========================================================================
  * ARM64 _CCA=0 Explicit Cache Maintenance (DC CIVAC / DC IVAC)
  * ========================================================================= */
@@ -1424,44 +1550,85 @@ Vc7MmuMapGpuBatch(
     *OutIsWc       = FALSE;
     *OutMdlMapped  = FALSE;
 
-    if (MaxBytes == 0) {
+    if (MaxBytes == 0 || Ext == NULL || RootPdPhys == 0 || GpuVa >= VC7_USER_GPU_VA_LIMIT) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    if (!Vc7MmuLookupGpuVa(Ext, RootPdPhys, GpuVa, &pa0, &w0) || (RequireWrite && !w0)) {
+    /* Resolve up to 32 contiguous GPU VA pages under a single MmuLock acquisition */
+    {
+        KIRQL oldIrql;
+        ULONG reqMask = RequireWrite ? (V3D_PTE_VALID | V3D_PTE_WRITEABLE) : V3D_PTE_VALID;
+        const ULONGLONG *rootPd;
+        ULONG curPdeIdx = 0xFFFFFFFFUL;
+        const ULONG *leaf = NULL;
+
+        KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+        rootPd = (const ULONGLONG *)Vc7MmuResolvePtCpuVaLocked(Ext, RootPdPhys);
+        if (rootPd != NULL) {
+            ULONG pde0 = (ULONG)((GpuVa >> 22) & (VC7_L1_PDE_COUNT - 1UL));
+            ULONG pte0 = (ULONG)((GpuVa >> 12) & (VC7_L0_PTE_COUNT - 1UL));
+            ULONGLONG pdeVal0 = rootPd[pde0];
+            if ((pdeVal0 & 1ULL) != 0ULL) {
+                leaf = (const ULONG *)Vc7MmuResolvePtCpuVaLocked(Ext, pdeVal0 & ~0xFFFULL);
+                curPdeIdx = pde0;
+            }
+            if (leaf != NULL && (leaf[pte0] & reqMask) == reqMask) {
+                pa0 = (((ULONGLONG)(leaf[pte0] & 0x0FFFFFFFUL)) << V3D_MMU_PAGE_SHIFT) | (GpuVa & 0xFFFULL);
+                w0  = TRUE;
+                if (!Vc7PhysIsInLocalVram(Ext, pa0)) {
+                    pagePhys[0] = pa0 & ~0xFFFULL;
+                    pageCount   = 1UL;
+                    accumBytes  = (SIZE_T)min(MaxBytes, (ULONGLONG)(V3D_MMU_PAGE_SIZE - firstOff));
+
+                    while (pageCount < VC7_MDL_BATCH_PAGES && (ULONGLONG)accumBytes < MaxBytes) {
+                        ULONGLONG nextVa = (GpuVa & ~0xFFFULL) + ((ULONGLONG)pageCount * V3D_MMU_PAGE_SIZE);
+                        ULONG pdeIdx, pteIdx, hwPte;
+                        ULONGLONG paN;
+
+                        if (nextVa >= VC7_USER_GPU_VA_LIMIT) {
+                            break;
+                        }
+                        pdeIdx = (ULONG)((nextVa >> 22) & (VC7_L1_PDE_COUNT - 1UL));
+                        pteIdx = (ULONG)((nextVa >> 12) & (VC7_L0_PTE_COUNT - 1UL));
+                        if (pdeIdx != curPdeIdx) {
+                            ULONGLONG pdeVal = rootPd[pdeIdx];
+                            leaf = ((pdeVal & 1ULL) != 0ULL)
+                                       ? (const ULONG *)Vc7MmuResolvePtCpuVaLocked(Ext, pdeVal & ~0xFFFULL)
+                                       : NULL;
+                            curPdeIdx = pdeIdx;
+                        }
+                        if (leaf == NULL) {
+                            break;
+                        }
+                        hwPte = leaf[pteIdx];
+                        if ((hwPte & reqMask) != reqMask) {
+                            break;
+                        }
+                        paN = ((ULONGLONG)(hwPte & 0x0FFFFFFFUL)) << V3D_MMU_PAGE_SHIFT;
+                        if (Vc7PhysIsInLocalVram(Ext, paN)) {
+                            break;
+                        }
+                        pagePhys[pageCount] = paN;
+                        pageCount++;
+                        accumBytes += (SIZE_T)min(MaxBytes - (ULONGLONG)accumBytes, (ULONGLONG)V3D_MMU_PAGE_SIZE);
+                    }
+                }
+            }
+        }
+        KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+    }
+
+    if (!w0) {
         return STATUS_ACCESS_VIOLATION;
     }
 
-    if (Vc7PhysIsInLocalVram(Ext, pa0)) {
+    if (pageCount == 0UL) {
         ULONGLONG vramBase = (ULONGLONG)Ext->LocalVramPhys.QuadPart;
         SIZE_T chunk = (SIZE_T)min(MaxBytes, (ULONGLONG)(V3D_MMU_PAGE_SIZE - firstOff));
         *OutIsWc       = TRUE;
         *OutBatchBytes = chunk;
         *OutAccessVa   = CacheMaintOnly ? NULL : ((PUCHAR)Ext->LocalVramVirt + (SIZE_T)(pa0 - vramBase));
         return STATUS_SUCCESS;
-    }
-
-    RtlZeroMemory(MdlStorage, VC7_MDL_STORAGE_BYTES);
-
-    pagePhys[0] = pa0 & ~0xFFFULL;
-    pageCount   = 1;
-    accumBytes  = (SIZE_T)min(MaxBytes, (ULONGLONG)(V3D_MMU_PAGE_SIZE - firstOff));
-
-    while (pageCount < VC7_MDL_BATCH_PAGES && (ULONGLONG)accumBytes < MaxBytes) {
-        ULONGLONG nextVa = (GpuVa & ~0xFFFULL) + ((ULONGLONG)pageCount * V3D_MMU_PAGE_SIZE);
-        ULONGLONG paN = 0;
-        BOOLEAN wN = FALSE;
-        SIZE_T step;
-
-        if (!Vc7MmuLookupGpuVa(Ext, RootPdPhys, nextVa, &paN, &wN) ||
-            (RequireWrite && !wN) ||
-            Vc7PhysIsInLocalVram(Ext, paN)) {
-            break;
-        }
-        pagePhys[pageCount] = paN & ~0xFFFULL;
-        pageCount++;
-        step = (SIZE_T)min(MaxBytes - (ULONGLONG)accumBytes, (ULONGLONG)V3D_MMU_PAGE_SIZE);
-        accumBytes += step;
     }
 
     mdl = (PMDL)MdlStorage;
@@ -1532,6 +1699,20 @@ Vc7MmuMapGpuBatch(
     return STATUS_SUCCESS;
 }
 
+#define VC7_CACHE_MAINT_LARGE_PAGES 1024UL
+
+FORCEINLINE VOID
+Vc7YieldWhileDxgkDpcActive(
+    _In_ const VC7_DEVICE_EXTENSION *Ext
+)
+{
+    for (ULONG sp = 0UL;
+         sp < 512UL && InterlockedCompareExchange((volatile LONG *)&Ext->InDxgkDpc, 0L, 0L) != 0L;
+         sp++) {
+        __yield();
+    }
+}
+
 _Use_decl_annotations_
 VOID
 Vc7MmuCacheMaintainGpuRange(
@@ -1546,7 +1727,131 @@ Vc7MmuCacheMaintainGpuRange(
     ULONGLONG rem = LengthBytes;
     DECLSPEC_ALIGN(MEMORY_ALLOCATION_ALIGNMENT) UCHAR mdlStorage[VC7_MDL_STORAGE_BYTES];
 
-    if (Ext == NULL || RootPdPhys == 0 || LengthBytes == 0) {
+    if (Ext == NULL || RootPdPhys == 0 || LengthBytes == 0 ||
+        GpuVa >= VC7_USER_GPU_VA_LIMIT) {
+        return;
+    }
+    if (rem > (VC7_USER_GPU_VA_LIMIT - GpuVa)) {
+        rem = VC7_USER_GPU_VA_LIMIT - GpuVa;
+    }
+
+    /* Fast 4-MB (1024-page) single-MmuLock batch path: cuts SystemPte TLBI shootdowns 32x
+     * and pauses DSU snoops / MmUnmapLockedPages TLBIs during CPU 3's ~12 us Vc7DpcRoutine. */
+    if (Ext->CacheMaintMdl != NULL &&
+        rem > (ULONGLONG)(VC7_MDL_BATCH_PAGES * V3D_MMU_PAGE_SIZE) &&
+        InterlockedCompareExchange(&Ext->CacheMaintMdlBusy, 1L, 0L) == 0L) {
+        PMDL bigMdl      = (PMDL)Ext->CacheMaintMdl;
+        PPFN_NUMBER pfns = MmGetMdlPfnArray(bigMdl);
+
+        while (rem > 0ULL) {
+            ULONG firstOff   = (ULONG)(cur & 0xFFFULL);
+            ULONG pageCount  = 0UL;
+            SIZE_T accumBytes = 0;
+            BOOLEAN skipOne  = FALSE;
+            KIRQL oldIrql;
+
+            RtlZeroMemory(bigMdl, sizeof(MDL));
+            KeAcquireSpinLock(&Ext->MmuLock, &oldIrql);
+            {
+                const ULONGLONG *rootPd = (const ULONGLONG *)Vc7MmuResolvePtCpuVaLocked(Ext, RootPdPhys);
+                ULONG curPdeIdx  = 0xFFFFFFFFUL;
+                const ULONG *leaf = NULL;
+
+                while (rootPd != NULL &&
+                       pageCount < VC7_CACHE_MAINT_LARGE_PAGES &&
+                       (ULONGLONG)accumBytes < rem) {
+                    ULONGLONG va = (pageCount == 0UL)
+                                       ? (cur & ~0xFFFULL)
+                                       : ((cur & ~0xFFFULL) + ((ULONGLONG)pageCount * V3D_MMU_PAGE_SIZE));
+                    ULONG pdeIdx, pteIdx, hwPte;
+                    ULONGLONG pa;
+
+                    if (va >= VC7_USER_GPU_VA_LIMIT) {
+                        break;
+                    }
+                    pdeIdx = (ULONG)((va >> 22) & (VC7_L1_PDE_COUNT - 1UL));
+                    pteIdx = (ULONG)((va >> 12) & (VC7_L0_PTE_COUNT - 1UL));
+                    if (pdeIdx != curPdeIdx) {
+                        ULONGLONG pdeVal = rootPd[pdeIdx];
+                        if ((pdeVal & 1ULL) == 0ULL) {
+                            leaf = NULL;
+                        } else {
+                            leaf = (const ULONG *)Vc7MmuResolvePtCpuVaLocked(Ext, pdeVal & ~0xFFFULL);
+                        }
+                        curPdeIdx = pdeIdx;
+                    }
+                    if (leaf == NULL) {
+                        break;
+                    }
+                    hwPte = leaf[pteIdx];
+                    if ((hwPte & V3D_PTE_VALID) == 0UL) {
+                        break;
+                    }
+                    pa = ((ULONGLONG)(hwPte & 0x0FFFFFFFUL)) << V3D_MMU_PAGE_SHIFT;
+                    if (Vc7PhysIsInLocalVram(Ext, pa)) {
+                        if (pageCount == 0UL) {
+                            skipOne = TRUE;
+                        }
+                        break;
+                    }
+                    pfns[pageCount] = (PFN_NUMBER)(pa >> PAGE_SHIFT);
+                    {
+                        SIZE_T step = (pageCount == 0UL)
+                                          ? (SIZE_T)min(rem, (ULONGLONG)(V3D_MMU_PAGE_SIZE - firstOff))
+                                          : (SIZE_T)min(rem - (ULONGLONG)accumBytes, (ULONGLONG)V3D_MMU_PAGE_SIZE);
+                        accumBytes += step;
+                    }
+                    pageCount++;
+                }
+            }
+            KeReleaseSpinLock(&Ext->MmuLock, oldIrql);
+
+            if (pageCount == 0UL || accumBytes == 0) {
+                SIZE_T skip = (SIZE_T)min(rem, (ULONGLONG)(V3D_MMU_PAGE_SIZE - firstOff));
+                UNREFERENCED_PARAMETER(skipOne);
+                cur += skip;
+                rem -= skip;
+                continue;
+            }
+
+            MmInitializeMdl(bigMdl, NULL, (SIZE_T)pageCount * PAGE_SIZE);
+            bigMdl->MdlFlags = MDL_PAGES_LOCKED;
+
+            Vc7YieldWhileDxgkDpcActive(Ext);
+            {
+                PVOID baseVa = MmMapLockedPagesSpecifyCache(
+                    bigMdl,
+                    KernelMode,
+                    MmCached,
+                    NULL,
+                    FALSE,
+                    (ULONG)(HighPagePriority | MdlMappingNoExecute)
+                );
+                if (baseVa != NULL) {
+                    PUCHAR pVa    = (PUCHAR)baseVa + firstOff;
+                    SIZE_T left   = accumBytes;
+                    const SIZE_T kSlice = 131072ULL; /* 128 KB between DxgkDpc yield checks */
+                    while (left > 0) {
+                        SIZE_T chunk = (left > kSlice) ? kSlice : left;
+                        Vc7YieldWhileDxgkDpcActive(Ext);
+                        if (InvalidateOnly) {
+                            Vc7CacheInvalidateRange(Ext, pVa, chunk);
+                        } else {
+                            Vc7CacheCleanInvalidateRange(Ext, pVa, chunk);
+                        }
+                        pVa  += chunk;
+                        left -= chunk;
+                    }
+                    Vc7YieldWhileDxgkDpcActive(Ext);
+                    MmUnmapLockedPages(baseVa, bigMdl);
+                }
+            }
+
+            cur += accumBytes;
+            rem -= accumBytes;
+        }
+
+        (VOID)InterlockedExchange(&Ext->CacheMaintMdlBusy, 0L);
         return;
     }
 
@@ -1781,42 +2086,26 @@ Vc7MmuCopyGpuToGpuSw(
     ULONGLONG sCur = SrcGpuVa;
     ULONGLONG dCur = DstGpuVa;
     ULONGLONG rem  = ByteCount;
-    UCHAR stackBuf[256];
-    PUCHAR poolBuf = NULL;
-    PUCHAR buf;
-    SIZE_T bufCap;
+    UCHAR stackBuf[1024];
     NTSTATUS status = STATUS_SUCCESS;
 
     if (Ext == NULL || RootPdPhys == 0) {
         return STATUS_INVALID_PARAMETER;
     }
 
-    poolBuf = (PUCHAR)ExAllocatePool2(POOL_FLAG_NON_PAGED, V3D_MMU_PAGE_SIZE, VC7_POOL_TAG);
-    if (poolBuf != NULL) {
-        buf    = poolBuf;
-        bufCap = V3D_MMU_PAGE_SIZE;
-    } else {
-        buf    = stackBuf;
-        bufCap = sizeof(stackBuf);
-    }
-
     while (rem > 0) {
-        SIZE_T chunk = (SIZE_T)min(rem, (ULONGLONG)bufCap);
-        status = Vc7MmuCopyFromGpuVa(Ext, RootPdPhys, sCur, buf, chunk);
+        SIZE_T chunk = (SIZE_T)min(rem, (ULONGLONG)sizeof(stackBuf));
+        status = Vc7MmuCopyFromGpuVa(Ext, RootPdPhys, sCur, stackBuf, chunk);
         if (!NT_SUCCESS(status)) {
             break;
         }
-        status = Vc7MmuCopyToGpuVa(Ext, RootPdPhys, dCur, buf, chunk);
+        status = Vc7MmuCopyToGpuVa(Ext, RootPdPhys, dCur, stackBuf, chunk);
         if (!NT_SUCCESS(status)) {
             break;
         }
         sCur += chunk;
         dCur += chunk;
         rem  -= chunk;
-    }
-
-    if (poolBuf != NULL) {
-        ExFreePoolWithTag(poolBuf, VC7_POOL_TAG);
     }
 
     if (NT_SUCCESS(status)) {

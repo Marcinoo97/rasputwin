@@ -1,11 +1,17 @@
 /*
- * RasPutWin - BCM2712 HVS6 (SCALER6 C1 / D0) Display Compositor (hw_hvs6.c)
+ * RasPutWin - BCM2712 HVS6 (SCALER6 C1 / D0) Display Compositor & MPO3 (hw_hvs6.c)
  *
  * Implements:
- *   - SCALER6 hardware initialization (CFC1 / PI_CMP CSC tables, arbiter priority)
- *   - Per-channel 16-slot display list ring (eliminating POS3 context corruption)
- *   - Per-plane UPM (UBM) prefetch allocation & 40-bit AXI physical pointers
- *   - Multi-plane Primary + Hardware Cursor composition (Plane 0 + Plane 1)
+ *   - SCALER6 hardware initialization (25-bit C1 CFC1 & D0 PI_CMP BT.601/709/2020
+ *     Limited & Full CSC tables, resident PPF filter kernels at dlist[0x000..0x033],
+ *     arbiter priority)
+ *   - Per-channel 16-slot display list ring (64 words/slot) with dynamic per-slot
+ *     SlotCtxWordMask delta updates (eliminating POS3 / PPF / TPZ context corruption)
+ *   - Deterministic DIRQL-safe dynamic 32-handle UPM + LBM SRAM allocator across
+ *     both HDMI0 and HDMI1 channels (Ch0 upward, Ch1 downward, ping-pong handle banks)
+ *   - Multi-format HVS6 MPO3 plane builder supporting RGBA8888/BGRA8888, NV12 linear,
+ *     NV12 SAND128, P030 SAND128 (10-bit 3-in-32b), and native P010 linear with
+ *     PPF/TPZ scaling, HFlip/VFlip, per-pixel premultiplied alpha, and CSC slot selection
  *   - Lock-free HIGH_LEVEL BSOD SystemDisplay handover
  *
  * Copyright (c) 2026, RasPutWin Project.
@@ -14,31 +20,86 @@
 
 #include "vc7km.h"
 
-#define CFC1_N_NL_CSC_CTRL(x)       (0xA000UL + ((x) * 0x3000UL))
+#define CFC1_N_NL_CSC_CTRL(x)        (0xA000UL + ((x) * 0x3000UL))
 #define CFC1_N_MA_CSC_COEFF(x, r, c) (0xA008UL + ((x) * 0x3000UL) + (((r) * 5UL + (c)) * 4UL))
+#define CFC1_COEFF_MASK_25BIT        0x01FFFFFFUL
 
-#define PI_CMP_CSC_RED0(x)          (0x0200UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_RED1(x)          (0x0204UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_RED_CLAMP(x)     (0x0208UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_CFG(x)           (0x020CUL + ((x) * 0x40UL))
-#define PI_CMP_CSC_GREEN0(x)        (0x0210UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_GREEN1(x)        (0x0214UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_GREEN_CLAMP(x)   (0x0218UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_BLUE0(x)         (0x0220UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_BLUE1(x)         (0x0224UL + ((x) * 0x40UL))
-#define PI_CMP_CSC_BLUE_CLAMP(x)    (0x0228UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_RED0(x)           (0x0200UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_RED1(x)           (0x0204UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_RED_CLAMP(x)      (0x0208UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_CFG(x)            (0x020CUL + ((x) * 0x40UL))
+#define PI_CMP_CSC_GREEN0(x)         (0x0210UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_GREEN1(x)         (0x0214UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_GREEN_CLAMP(x)    (0x0218UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_BLUE0(x)          (0x0220UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_BLUE1(x)          (0x0224UL + ((x) * 0x40UL))
+#define PI_CMP_CSC_BLUE_CLAMP(x)     (0x0228UL + ((x) * 0x40UL))
+
+/* Empirically verified 25-bit signed C1 (0x53) CFC1 YCbCr->RGB matrices (BCM2712_VIDEO_HW_SPEC.md 1.5) */
+static const ULONG g_Vc7Cfc1Tables[6][3][5] = {
+    /* Slot 0: BT.601 Limited */
+    {
+        { 0x004A8542UL, 0x00000000UL, 0x0066254AUL, 0x00000000UL, 0x01908A0DUL },
+        { 0x004A8542UL, 0x01E6ED5DUL, 0x01CBF856UL, 0x00000000UL, 0x0043C9A3UL },
+        { 0x004A8542UL, 0x00811A54UL, 0x00000000UL, 0x00000000UL, 0x01759502UL }
+    },
+    /* Slot 1: BT.709 Limited */
+    {
+        { 0x004A8542UL, 0x00000000UL, 0x0072BC44UL, 0x00000000UL, 0x0183F312UL },
+        { 0x004A8542UL, 0x01F25A22UL, 0x01DDE4D0UL, 0x00000000UL, 0x00267064UL },
+        { 0x004A8542UL, 0x00873197UL, 0x00000000UL, 0x00000000UL, 0x016F7DC0UL }
+    },
+    /* Slot 2: BT.2020 Limited */
+    {
+        { 0x004A8542UL, 0x00000000UL, 0x006B4A17UL, 0x00000000UL, 0x018B653FUL },
+        { 0x004A8542UL, 0x01F402D9UL, 0x01DDE4D0UL, 0x00000000UL, 0x0024C7AEUL },
+        { 0x004A8542UL, 0x008912CCUL, 0x00000000UL, 0x00000000UL, 0x016D9C8BUL }
+    },
+    /* Slot 3: BT.601 Full */
+    {
+        { 0x00400000UL, 0x00000000UL, 0x0059BA5EUL, 0x00000000UL, 0x01A645A1UL },
+        { 0x00400000UL, 0x01E9F9ACUL, 0x01D24B97UL, 0x00000000UL, 0x0043BABBUL },
+        { 0x00400000UL, 0x00716872UL, 0x00000000UL, 0x00000000UL, 0x018E978DUL }
+    },
+    /* Slot 4: BT.709 Full */
+    {
+        { 0x00400000UL, 0x00000000UL, 0x0064C985UL, 0x00000000UL, 0x019B367AUL },
+        { 0x00400000UL, 0x01F402E1UL, 0x01E20A40UL, 0x00000000UL, 0x0029F2DEUL },
+        { 0x00400000UL, 0x0076C226UL, 0x00000000UL, 0x00000000UL, 0x01893DD9UL }
+    },
+    /* Slot 5: BT.2020 Full */
+    {
+        { 0x00400000UL, 0x00000000UL, 0x005E3F14UL, 0x00000000UL, 0x01A1C0EBUL },
+        { 0x00400000UL, 0x01F577F6UL, 0x01DB580FUL, 0x00000000UL, 0x002F2FFAUL },
+        { 0x00400000UL, 0x007868DBUL, 0x00000000UL, 0x00000000UL, 0x01879724UL }
+    }
+};
+
+/* Resident PPF filter kernel tables in HVS6 Dlist SRAM [0x000..0x033] (BCM2712_VIDEO_HW_SPEC.md 1.5) */
+static const ULONG g_Vc7KernelSymCubic[11] = {
+    0x07EBFC00UL, 0x07E3EDF8UL, 0x004805FDUL, 0x01DCA432UL,
+    0x0355769BUL, 0x0001C6E3UL, 0x0355769BUL, 0x01DCA432UL,
+    0x004805FDUL, 0x07E3EDF8UL, 0x07EBFC00UL
+};
+
+static const ULONG g_Vc7KernelMitchell[11] = {
+    0x07F3FE00UL, 0x07DFEFF9UL, 0x003803FAUL, 0x01948424UL,
+    0x03215689UL, 0x0001C8DCUL, 0x037190ABUL, 0x0224CA42UL,
+    0x00901C01UL, 0x07EBEFF7UL, 0x07E7F9FFUL
+};
+
+static const ULONG g_Vc7KernelNearest[7] = {
+    0x00040000UL, 0x00040201UL, 0x03FDFEFFUL, 0x0001FEFFUL,
+    0x03FDFEFFUL, 0x00040201UL, 0x00040000UL
+};
 
 /*
- * Clean-room ITU-R Rec. BT.601 / BT.709 / BT.2020 YCbCr-to-RGB S9.22 / S8.23
- * fixed-point generator for HVS6 C1 CFC1 slots [0..2 = Limited, 3..5 = Full]:
- *   BT.601  : Kr = 0.2990, Kb = 0.1140 (Kg = 0.5870)
- *   BT.709  : Kr = 0.2126, Kb = 0.0722 (Kg = 0.7152)
- *   BT.2020 : Kr = 0.2627, Kb = 0.0593 (Kg = 0.6780)
- * Note: vc7km scans out RGBA8888 planes with HVS CSC disabled; CFC1 is
- * initialized from standard ITU-R transfer equations for deterministic POR state.
+ * Program D0 (0x54) PI_CMP CSC slot using clean-room ITU-R BT.601/709/2020
+ * S3.13 fixed-point coefficients and 12-bit input offsets (Limited: Y=-256/0x1F00,
+ * Cb/Cr=-2048/0x1800; Full: Y=0, Cb/Cr=-2048/0x1800).
  */
 static VOID
-Vc7HvsProgramItuCscSlot(
+Vc7HvsProgramPiCmpSlot(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG SlotIndex,
     _In_ LONGLONG Kr1e4,
@@ -46,49 +107,69 @@ Vc7HvsProgramItuCscSlot(
     _In_ BOOLEAN LimitedRange
 )
 {
-    const LONGLONG oneS9_22 = 1LL << 22;
+    const LONGLONG oneS3_13 = 1LL << 13; /* 8192 */
     const LONGLONG kg1e4    = 10000LL - Kr1e4 - Kb1e4;
-    LONGLONG cy, crR, cbG, crG, cbB, yBiasS8_23;
-    LONGLONG rows[3][5];
-    ULONG r, c;
+    LONGLONG cy, crR, cbG, crG, cbB;
+    ULONG yOff, cOff;
 
     if (LimitedRange) {
-        cy  = (oneS9_22 * 255LL) / 219LL;
-        crR = (2LL * (10000LL - Kr1e4) * oneS9_22 * 255LL) / (10000LL * 224LL);
-        cbG = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS9_22 * 255LL) / (10000LL * kg1e4 * 224LL));
-        crG = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS9_22 * 255LL) / (10000LL * kg1e4 * 224LL));
-        cbB = (2LL * (10000LL - Kb1e4) * oneS9_22 * 255LL) / (10000LL * 224LL);
-        yBiasS8_23 = -((cy * 32LL) / 255LL);
-
-        rows[0][0] = cy; rows[0][1] = 0;   rows[0][2] = crR; rows[0][3] = 0;
-        rows[0][4] = yBiasS8_23 - ((crR * 256LL) / 255LL);
-        rows[1][0] = cy; rows[1][1] = cbG; rows[1][2] = crG; rows[1][3] = 0;
-        rows[1][4] = yBiasS8_23 - (((cbG + crG) * 256LL) / 255LL);
-        rows[2][0] = cy; rows[2][1] = cbB; rows[2][2] = 0;   rows[2][3] = 0;
-        rows[2][4] = yBiasS8_23 - ((cbB * 256LL) / 255LL);
+        cy   = (oneS3_13 * 1024LL) / 876LL;
+        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13 * 1024LL) / (10000LL * 896LL);
+        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13 * 1024LL) / (10000LL * kg1e4 * 896LL));
+        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13 * 1024LL) / (10000LL * kg1e4 * 896LL));
+        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13 * 1024LL) / (10000LL * 896LL);
+        yOff = 0x1F00UL;
+        cOff = 0x1800UL;
     } else {
-        cy  = oneS9_22;
-        crR = (2LL * (10000LL - Kr1e4) * oneS9_22) / 10000LL;
-        cbG = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS9_22) / (10000LL * kg1e4));
-        crG = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS9_22) / (10000LL * kg1e4));
-        cbB = (2LL * (10000LL - Kb1e4) * oneS9_22) / 10000LL;
-
-        rows[0][0] = cy; rows[0][1] = 0;   rows[0][2] = crR; rows[0][3] = 0; rows[0][4] = -crR;
-        rows[1][0] = cy; rows[1][1] = cbG; rows[1][2] = crG; rows[1][3] = 0; rows[1][4] = -(cbG + crG);
-        rows[2][0] = cy; rows[2][1] = cbB; rows[2][2] = 0;   rows[2][3] = 0; rows[2][4] = -cbB;
+        cy   = oneS3_13;
+        crR  = (2LL * (10000LL - Kr1e4) * oneS3_13) / 10000LL;
+        cbG  = -((2LL * Kb1e4 * (10000LL - Kb1e4) * oneS3_13) / (10000LL * kg1e4));
+        crG  = -((2LL * Kr1e4 * (10000LL - Kr1e4) * oneS3_13) / (10000LL * kg1e4));
+        cbB  = (2LL * (10000LL - Kb1e4) * oneS3_13) / 10000LL;
+        yOff = 0x0000UL;
+        cOff = 0x1800UL;
     }
 
-    for (r = 0; r < 3UL; r++) {
-        for (c = 0; c < 5UL; c++) {
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED0(SlotIndex),
+                   (yOff << 16) | ((ULONG)cy & 0xFFFFUL));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED1(SlotIndex),
+                   ((ULONG)crR & 0xFFFFUL));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED_CLAMP(SlotIndex), 0xFFF00000UL);
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_CFG(SlotIndex), 0x00000001UL);
+
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN0(SlotIndex),
+                   (cOff << 16) | ((ULONG)cy & 0xFFFFUL));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN1(SlotIndex),
+                   (((ULONG)cbG & 0xFFFFUL) << 16) | ((ULONG)crG & 0xFFFFUL));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN_CLAMP(SlotIndex), 0xFFF00000UL);
+
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE0(SlotIndex),
+                   (cOff << 16) | ((ULONG)cy & 0xFFFFUL));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE1(SlotIndex),
+                   (((ULONG)cbB & 0xFFFFUL) << 16));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE_CLAMP(SlotIndex), 0xFFF00000UL);
+}
+
+static VOID
+Vc7HvsProgramCfc1Slot(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG SlotIndex
+)
+{
+    if (SlotIndex >= 6UL) {
+        return;
+    }
+    for (ULONG r = 0; r < 3UL; r++) {
+        for (ULONG c = 0; c < 5UL; c++) {
             Vc7MmioWrite32(
                 Ext,
                 Vc7MmioHvs,
                 CFC1_N_MA_CSC_COEFF(SlotIndex, r, c),
-                (ULONG)((ULONGLONG)rows[r][c] & 0xFFFFFFFFULL)
+                g_Vc7Cfc1Tables[SlotIndex][r][c] & CFC1_COEFF_MASK_25BIT
             );
         }
     }
-    Vc7MmioWrite32(Ext, Vc7MmioHvs, CFC1_N_NL_CSC_CTRL(SlotIndex), (1UL << 15));
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, CFC1_N_NL_CSC_CTRL(SlotIndex), 0x00008000UL);
 }
 
 FORCEINLINE ULONG
@@ -127,79 +208,789 @@ Vc7HvsWriteDlistWordNoFence(
     Vc7MmioWrite32NoFence(Ext, Vc7MmioHvs, SCALER6_DLIST_OFFSET + (WordIndex * 4UL), Value);
 }
 
-static ULONG
-Vc7HvsBuildPlaneWords(
-    _In_ const VC7_DEVICE_EXTENSION *Ext,
-    _Out_writes_(9) PULONG OutWords,
-    _In_ LONG DestX,
-    _In_ LONG DestY,
-    _In_ ULONG Width,
-    _In_ ULONG Height,
-    _In_ ULONG PitchBytes,
-    _In_ ULONGLONG PhysAddr,
-    _In_ ULONG UpmBaseWord,
-    _In_ ULONG UpmHandle,
-    _In_ BOOLEAN UsePerPixelAlpha
+FORCEINLINE BOOLEAN
+Vc7HvsIsYuvDxgiFormat(
+    _In_ ULONG DxgiFormat
 )
 {
-    ULONG ctl0;
-    ULONG ctl2;
-    ULONG ptr0;
+    return (DxgiFormat == VC7_DXGI_FMT_NV12 || DxgiFormat == VC7_DXGI_FMT_P010) ? TRUE : FALSE;
+}
 
-    if (Width == 0 || Height == 0) {
-        RtlZeroMemory(OutWords, 9 * sizeof(ULONG));
-        return 0;
+FORCEINLINE BOOLEAN
+Vc7HvsIsRgbDxgiFormat(
+    _In_ ULONG DxgiFormat
+)
+{
+    switch (DxgiFormat) {
+    case VC7_DXGI_FMT_B8G8R8A8_UNORM:
+    case VC7_DXGI_FMT_B8G8R8X8_UNORM:
+    case VC7_DXGI_FMT_B8G8R8A8_UNORM_SRGB:
+    case VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB:
+    case VC7_DXGI_FMT_R8G8B8A8_UNORM:
+    case VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB:
+        return TRUE;
+    default:
+        return FALSE;
     }
+}
 
-    /* Word 0: CTL0 (VALID | NEXT | LINEAR | UNITY | ORDERRGBA=ARGB | RGBA8888) */
-    ctl0 = SCALER6_CTL0_VALID |
-           SCALER6_CTL0_NEXT(9) |
-           SCALER6_CTL0_ADDR_LINEAR |
-           SCALER6_CTL0_UNITY |
-           SCALER6_CTL0_ORDERRGBA(HVS_PIXEL_ORDER_ARGB) |
-           SCALER6_CTL0_PIXEL_FORMAT(HVS_PIXEL_FORMAT_RGBA8888);
+_Use_decl_annotations_
+ULONG
+Vc7Hvs6ColorSpaceToCscSlot(
+    D3DDDI_COLOR_SPACE_TYPE ColorSpace,
+    BOOLEAN IsYuv,
+    PBOOLEAN OutSupported
+)
+{
+    BOOLEAN ok = TRUE;
+    ULONG slot = 1UL; /* Default: BT.709 Limited */
 
-    /* Word 1: POS0 */
-    /* Word 2: CTL2 */
-    if (Ext->IsSteppingD0) {
-        if (!UsePerPixelAlpha) {
-            ctl0 |= SCALER6_CTL0_ALPHA_MASK_FIXED;
+    if (!IsYuv) {
+        switch ((ULONG)ColorSpace) {
+        case 0UL:  /* D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 */
+        case 1UL:  /* D3DDDI_COLOR_SPACE_RGB_FULL_G10_NONE_P709 */
+        case 2UL:  /* D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 */
+        case 3UL:  /* D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P2020 */
+        case 12UL: /* D3DDDI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 */
+        case 14UL: /* D3DDDI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020 */
+        case 17UL: /* D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020 */
+        case 20UL: /* D3DDDI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P709 */
+        case 21UL: /* D3DDDI_COLOR_SPACE_RGB_STUDIO_G24_NONE_P2020 */
+            ok   = TRUE;
+            slot = 0UL;
+            break;
+        default:
+            ok   = FALSE;
+            slot = 0UL;
+            break;
         }
-        ctl2 = (UsePerPixelAlpha ? SCALER6_CTL2_ALPHA_PREMULT : 0UL) |
-               SCALER6_CTL2_ALPHA(0xFFF);
     } else {
-        if (UsePerPixelAlpha) {
-            ctl2 = SCALER6_CTL2_ALPHA_MODE_PIPE |
-                   SCALER6_CTL2_ALPHA_PREMULT |
-                   SCALER6_CTL2_ALPHA(0xFFF);
-        } else {
-            ctl2 = SCALER6_CTL2_ALPHA_MODE_FIXED |
-                   SCALER6_CTL2_ALPHA(0xFFF);
+        switch ((ULONG)ColorSpace) {
+        case 6UL:  /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 */
+            slot = 0UL;
+            break;
+        case 8UL:  /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709 */
+        case 22UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P709 */
+            slot = 1UL;
+            break;
+        case 10UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020 */
+        case 13UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020 */
+        case 15UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_TOPLEFT_P2020 */
+        case 16UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020 */
+        case 18UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_GHLG_TOPLEFT_P2020 */
+        case 23UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P2020 */
+        case 24UL: /* D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020 */
+            slot = 2UL;
+            break;
+        case 5UL:  /* D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601 */
+        case 7UL:  /* D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601 */
+            slot = 3UL;
+            break;
+        case 9UL:  /* D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 */
+            slot = 4UL;
+            break;
+        case 11UL: /* D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020 */
+        case 19UL: /* D3DDDI_COLOR_SPACE_YCBCR_FULL_GHLG_TOPLEFT_P2020 */
+            slot = 5UL;
+            break;
+        default:
+            ok   = FALSE;
+            slot = 1UL;
+            break;
         }
     }
 
-    /* Word 5: PTR0 */
-    ptr0 = SCALER6_PTR0_UPM_BASE(UpmBaseWord) |
-           SCALER6_PTR0_UPM_HANDLE(UpmHandle) |
-           SCALER6_PTR0_UPM_BUFF_2LINES |
-           SCALER6_PTR0_UPPER_ADDR(PhysAddr);
+    if (OutSupported != NULL) {
+        *OutSupported = ok;
+    }
+    return slot;
+}
 
-    OutWords[0] = ctl0;
-    OutWords[1] = SCALER6_POS0_START_Y(DestY) | SCALER6_POS0_START_X(DestX);
-    OutWords[2] = ctl2;
-    OutWords[3] = SCALER6_POS2_SRC_LINES(Height - 1) | SCALER6_POS2_SRC_WIDTH(Width - 1);
-    OutWords[4] = 0xC0C0C0C0UL;
-    OutWords[5] = ptr0;
-    OutWords[6] = (ULONG)(PhysAddr & 0xFFFFFFFFULL);
-    OutWords[7] = SCALER6_PTR2_PITCH(PitchBytes);
-    /* Zero-pad word 8 inside the 9-word plane slot; caller terminates the final plane with SCALER6_CTL0_END */
-    OutWords[8] = 0UL;
+typedef struct _VC7_CLIPPED_PLANE_GEOM {
+    BOOLEAN Visible;
+    ULONG   SrcX;
+    ULONG   SrcY;
+    ULONG   SrcW;
+    ULONG   SrcH;
+    ULONG   DstX;
+    ULONG   DstY;
+    ULONG   DstW;
+    ULONG   DstH;
+    BOOLEAN IsYuv;
+    BOOLEAN IsUnity;
+    BOOLEAN YUseTpz;
+    BOOLEAN CUseTpz;
+    ULONG   Scl0Mode;
+    ULONG   Scl1Mode;
+} VC7_CLIPPED_PLANE_GEOM;
 
-    return 9;
+/* Pure integer, DIRQL-safe plane rectangle clipping and scaler mode solver */
+static BOOLEAN
+Vc7HvsResolvePlaneGeometry(
+    _In_ const VC7_HVS_PLANE_DESC *Plane,
+    _In_ ULONG TargetW,
+    _In_ ULONG TargetH,
+    _Out_ VC7_CLIPPED_PLANE_GEOM *Out
+)
+{
+    LONG dstL, dstT, dstR, dstB;
+    LONG visL, visT, visR, visB;
+    LONG srcL, srcT, srcR, srcB;
+    LONG dstOrigW, dstOrigH, srcOrigW, srcOrigH;
+    ULONG sx, sy, sw, sh, dw, dh;
+    BOOLEAN isYuv;
+
+    RtlZeroMemory(Out, sizeof(*Out));
+    if (Plane == NULL || !Plane->Enabled || TargetW == 0UL || TargetH == 0UL) {
+        return TRUE;
+    }
+
+    isYuv = Vc7HvsIsYuvDxgiFormat(Plane->DxgiFormat);
+    if (!isYuv && !Vc7HvsIsRgbDxgiFormat(Plane->DxgiFormat)) {
+        return FALSE;
+    }
+    if (Plane->TilingMode != VC7_TILING_RASTER &&
+        !(isYuv && Plane->TilingMode == VC7_TILING_SAND128)) {
+        return FALSE;
+    }
+    if (Plane->SurfWidth == 0UL || Plane->SurfHeight == 0UL || Plane->PitchY == 0UL) {
+        return FALSE;
+    }
+    if (isYuv && Plane->PitchUV == 0UL) {
+        return FALSE;
+    }
+
+    srcL = Plane->SrcRect.left;
+    srcT = Plane->SrcRect.top;
+    srcR = Plane->SrcRect.right;
+    srcB = Plane->SrcRect.bottom;
+    dstL = Plane->DstRect.left;
+    dstT = Plane->DstRect.top;
+    dstR = Plane->DstRect.right;
+    dstB = Plane->DstRect.bottom;
+
+    if (srcL < 0 || srcT < 0 || srcR <= srcL || srcB <= srcT ||
+        (ULONG)srcR > Plane->SurfWidth || (ULONG)srcB > Plane->SurfHeight ||
+        dstR <= dstL || dstB <= dstT) {
+        return FALSE;
+    }
+
+    visL = dstL;
+    visT = dstT;
+    visR = dstR;
+    visB = dstB;
+
+    if (Plane->ClipRect.right > Plane->ClipRect.left &&
+        Plane->ClipRect.bottom > Plane->ClipRect.top) {
+        if (visL < Plane->ClipRect.left)   { visL = Plane->ClipRect.left; }
+        if (visT < Plane->ClipRect.top)    { visT = Plane->ClipRect.top; }
+        if (visR > Plane->ClipRect.right)  { visR = Plane->ClipRect.right; }
+        if (visB > Plane->ClipRect.bottom) { visB = Plane->ClipRect.bottom; }
+    }
+
+    if (visL < 0)               { visL = 0; }
+    if (visT < 0)               { visT = 0; }
+    if (visR > (LONG)TargetW)   { visR = (LONG)TargetW; }
+    if (visB > (LONG)TargetH)   { visB = (LONG)TargetH; }
+
+    if (visR <= visL || visB <= visT) {
+        /* Fully clipped offscreen: valid but emits 0 dlist words */
+        Out->Visible = FALSE;
+        return TRUE;
+    }
+
+    dstOrigW = dstR - dstL;
+    dstOrigH = dstB - dstT;
+    srcOrigW = srcR - srcL;
+    srcOrigH = srcB - srcT;
+
+    if (visL != dstL || visR != dstR) {
+        LONGLONG newL = (LONGLONG)srcL + ((((LONGLONG)visL - (LONGLONG)dstL) * (LONGLONG)srcOrigW) / (LONGLONG)dstOrigW);
+        LONGLONG newR = (LONGLONG)srcL + ((((LONGLONG)visR - (LONGLONG)dstL) * (LONGLONG)srcOrigW + (LONGLONG)dstOrigW - 1LL) / (LONGLONG)dstOrigW);
+        if (newL < srcL) { newL = srcL; }
+        if (newR > srcR) { newR = srcR; }
+        if (newR <= newL) { newR = newL + 1LL; }
+        srcL = (LONG)newL;
+        srcR = (LONG)newR;
+    }
+    if (visT != dstT || visB != dstB) {
+        LONGLONG newT = (LONGLONG)srcT + ((((LONGLONG)visT - (LONGLONG)dstT) * (LONGLONG)srcOrigH) / (LONGLONG)dstOrigH);
+        LONGLONG newB = (LONGLONG)srcT + ((((LONGLONG)visB - (LONGLONG)dstT) * (LONGLONG)srcOrigH + (LONGLONG)dstOrigH - 1LL) / (LONGLONG)dstOrigH);
+        if (newT < srcT) { newT = srcT; }
+        if (newB > srcB) { newB = srcB; }
+        if (newB <= newT) { newB = newT + 1LL; }
+        srcT = (LONG)newT;
+        srcB = (LONG)newB;
+    }
+
+    sx = (ULONG)srcL;
+    sy = (ULONG)srcT;
+    sw = (ULONG)(srcR - srcL);
+    sh = (ULONG)(srcB - srcT);
+    dw = (ULONG)(visR - visL);
+    dh = (ULONG)(visB - visT);
+
+    if (isYuv) {
+        sx &= ~1UL;
+        sy &= ~1UL;
+        sw &= ~1UL;
+        sh &= ~1UL;
+        if (sw < 2UL || sh < 2UL || (sx + sw) > Plane->SurfWidth || (sy + sh) > Plane->SurfHeight) {
+            return FALSE;
+        }
+        if (Plane->TilingMode == VC7_TILING_SAND128 && Plane->IsP030 && (sx % 96UL) != 0UL) {
+            return FALSE;
+        }
+    }
+
+    /* Validate scale ratio bounds [0.125x .. 4.0x] purely in integer math (HVS6 TPZ handles <= 8x shrink) */
+    if ((ULONGLONG)dw > ((ULONGLONG)sw * 4ULL) ||
+        (ULONGLONG)dh > ((ULONGLONG)sh * 4ULL) ||
+        (ULONGLONG)sw > ((ULONGLONG)dw * 8ULL) ||
+        (ULONGLONG)sh > ((ULONGLONG)dh * 8ULL)) {
+        return FALSE;
+    }
+
+    Out->Visible = TRUE;
+    Out->SrcX    = sx;
+    Out->SrcY    = sy;
+    Out->SrcW    = sw;
+    Out->SrcH    = sh;
+    Out->DstX    = (ULONG)visL;
+    Out->DstY    = (ULONG)visT;
+    Out->DstW    = dw;
+    Out->DstH    = dh;
+    Out->IsYuv   = isYuv;
+    Out->IsUnity = (sw == dw && sh == dh) ? TRUE : FALSE;
+
+    if (!Out->IsUnity) {
+        ULONGLONG yScaleH = ((ULONGLONG)sw << 16) / (ULONGLONG)dw;
+        ULONGLONG yScaleV = ((ULONGLONG)sh << 16) / (ULONGLONG)dh;
+        Out->YUseTpz = (yScaleH > 0x18000ULL || yScaleV > 0x18000ULL) ? TRUE : FALSE;
+        if (isYuv) {
+            ULONGLONG cScaleH = ((ULONGLONG)(sw >> 1) << 16) / (ULONGLONG)dw;
+            ULONGLONG cScaleV = ((ULONGLONG)(sh >> 1) << 16) / (ULONGLONG)dh;
+            Out->CUseTpz  = (cScaleH > 0x18000ULL || cScaleV > 0x18000ULL) ? TRUE : FALSE;
+            Out->Scl0Mode = Out->CUseTpz ? HVS_SCL_MODE_TPZ : HVS_SCL_MODE_PPF;
+            if (Out->YUseTpz) {
+                Out->Scl1Mode = HVS_SCL_MODE_TPZ;
+            } else if (sh == dh) {
+                Out->Scl1Mode = HVS_SCL_MODE_PPF_H;
+            } else if (sw == dw) {
+                Out->Scl1Mode = HVS_SCL_MODE_PPF_V;
+            } else {
+                Out->Scl1Mode = HVS_SCL_MODE_PPF;
+            }
+        } else {
+            Out->CUseTpz  = FALSE;
+            Out->Scl1Mode = Out->YUseTpz ? HVS_SCL_MODE_TPZ : HVS_SCL_MODE_PPF;
+            Out->Scl0Mode = Out->YUseTpz ? HVS_SCL_MODE_TPZ : HVS_SCL_MODE_PPF;
+        }
+    } else {
+        Out->YUseTpz  = FALSE;
+        Out->CUseTpz  = FALSE;
+        Out->Scl0Mode = HVS_SCL_MODE_PPF;
+        Out->Scl1Mode = HVS_SCL_MODE_PPF;
+    }
+
+    return TRUE;
 }
 
 static ULONG
-Vc7HvsAppendPlaneDlist(
+Vc7HvsComputePlaneUpmWords(
+    _In_ const VC7_HVS_PLANE_DESC *Plane,
+    _In_ ULONG SrcW,
+    _Out_ PULONG OutYWords,
+    _Out_ PULONG OutUvWords
+)
+{
+    ULONG yRowBytes;
+    ULONG uvRowBytes = 0UL;
+    ULONG yWords;
+    ULONG uvWords = 0UL;
+
+    if (Plane->DxgiFormat == VC7_DXGI_FMT_NV12) {
+        yRowBytes  = SrcW;
+        uvRowBytes = SrcW;
+    } else if (Plane->DxgiFormat == VC7_DXGI_FMT_P010) {
+        if (Plane->TilingMode == VC7_TILING_SAND128 && Plane->IsP030) {
+            ULONG cols = (SrcW + 95UL) / 96UL;
+            yRowBytes  = cols * 128UL;
+            uvRowBytes = cols * 128UL;
+        } else {
+            yRowBytes  = SrcW * 2UL;
+            uvRowBytes = SrcW * 2UL;
+        }
+    } else {
+        yRowBytes = SrcW * 4UL;
+    }
+
+    yWords = (yRowBytes / 128UL) + 2UL;
+    if (uvRowBytes > 0UL) {
+        uvWords = (uvRowBytes / 128UL) + 2UL;
+    }
+
+    *OutYWords  = yWords;
+    *OutUvWords = uvWords;
+    return yWords + uvWords;
+}
+
+static ULONG
+Vc7HvsComputePlaneLbmWords(
+    _In_ const VC7_CLIPPED_PLANE_GEOM *Geom
+)
+{
+    ULONG baseWords;
+    if (!Geom->Visible) {
+        return 0UL;
+    }
+    if (!Geom->IsYuv && Geom->IsUnity) {
+        return 0UL;
+    }
+    baseWords = (Geom->SrcW + 15UL) / 16UL;
+    if (!Geom->IsUnity) {
+        /* 4-line PPF / TPZ scaled planes reserve 2x LBM margin */
+        return baseWords * 2UL;
+    }
+    return baseWords;
+}
+
+static ULONG
+Vc7HvsComputePlaneDlistWordCount(
+    _In_ const VC7_CLIPPED_PLANE_GEOM *Geom
+)
+{
+    if (!Geom->Visible) {
+        return 0UL;
+    }
+    if (!Geom->IsYuv) {
+        if (Geom->IsUnity) {
+            return 9UL;
+        }
+        return Geom->YUseTpz ? 16UL : 18UL;
+    }
+    if (Geom->IsUnity) {
+        return 20UL;
+    }
+    if (Geom->YUseTpz && Geom->CUseTpz) {
+        return 24UL;
+    }
+    if (Geom->YUseTpz && !Geom->CUseTpz) {
+        return 26UL;
+    }
+    if (Geom->Scl1Mode == HVS_SCL_MODE_PPF_H) {
+        return 22UL;
+    }
+    if (Geom->Scl1Mode == HVS_SCL_MODE_PPF_V) {
+        return 23UL;
+    }
+    return 24UL;
+}
+
+_Use_decl_annotations_
+BOOLEAN
+Vc7Hvs6ValidateAndEstimatePlane(
+    const VC7_HVS_PLANE_DESC *Plane,
+    ULONG TargetW,
+    ULONG TargetH,
+    PULONG OutDlistWords,
+    PULONG OutUpmHandles,
+    PULONG OutUpmWords,
+    PULONG OutLbmWords
+)
+{
+    VC7_CLIPPED_PLANE_GEOM geom;
+    ULONG yW = 0UL, uvW = 0UL;
+
+    *OutDlistWords = 0UL;
+    *OutUpmHandles = 0UL;
+    *OutUpmWords   = 0UL;
+    *OutLbmWords   = 0UL;
+
+    if (!Vc7HvsResolvePlaneGeometry(Plane, TargetW, TargetH, &geom)) {
+        return FALSE;
+    }
+    if (!geom.Visible) {
+        return TRUE;
+    }
+
+    *OutDlistWords = Vc7HvsComputePlaneDlistWordCount(&geom);
+    *OutUpmHandles = geom.IsYuv ? 2UL : 1UL;
+    *OutUpmWords   = Vc7HvsComputePlaneUpmWords(Plane, geom.SrcW, &yW, &uvW);
+    *OutLbmWords   = Vc7HvsComputePlaneLbmWords(&geom);
+    return TRUE;
+}
+
+_Use_decl_annotations_
+BOOLEAN
+Vc7Hvs6CheckMpoBudget(
+    const VC7_DEVICE_EXTENSION *Ext,
+    ULONG TargetId,
+    const VC7_HVS_PLANE_DESC *Planes,
+    ULONG PlaneCount,
+    PULONG OutFailingIdx
+)
+{
+    ULONG targetW, targetH;
+    ULONG totalDlist = 1UL; /* SCALER6_CTL0_END */
+    ULONG chHandles  = 1UL; /* Reserve 1 handle for 256x256 hardware cursor */
+    ULONG chUpmWords = 10UL; /* Reserve 10 UPM words (256*4/128 + 2) for cursor */
+    ULONG chLbmWords = 0UL;
+    ULONG otherHandles = 0UL, otherUpm = 0UL, otherLbm = 0UL;
+    ULONG maxUpmWords, maxLbmWords;
+    ULONG rgbCount = 0UL, yuvCount = 0UL;
+
+    if (OutFailingIdx != NULL) {
+        *OutFailingIdx = 0UL;
+    }
+    if (Ext == NULL || TargetId >= VC7_MAX_DISPLAY_TARGETS ||
+        Planes == NULL || PlaneCount == 0UL || PlaneCount > VC7_MPO_MAX_PLANES) {
+        return FALSE;
+    }
+
+    targetW = Ext->Targets[TargetId].ActiveTiming.HActive;
+    targetH = Ext->Targets[TargetId].ActiveTiming.VActive;
+    if (targetW == 0UL || targetH == 0UL) {
+        targetW = (Ext->Sources[TargetId].Width > 0UL) ? Ext->Sources[TargetId].Width : 1920UL;
+        targetH = (Ext->Sources[TargetId].Height > 0UL) ? Ext->Sources[TargetId].Height : 1080UL;
+    }
+
+    /* Reserve 9 dlist words for hardware cursor plane */
+    totalDlist += 9UL;
+
+    for (ULONG i = 0UL; i < PlaneCount; i++) {
+        ULONG dw = 0UL, uh = 0UL, uw = 0UL, lw = 0UL;
+        if (!Planes[i].Enabled) {
+            continue;
+        }
+        if (Vc7HvsIsYuvDxgiFormat(Planes[i].DxgiFormat)) {
+            yuvCount++;
+            if (yuvCount > VC7_MPO_MAX_YUV_PLANES) {
+                if (OutFailingIdx != NULL) { *OutFailingIdx = i; }
+                return FALSE;
+            }
+        } else if (Vc7HvsIsRgbDxgiFormat(Planes[i].DxgiFormat)) {
+            rgbCount++;
+            if (rgbCount > VC7_MPO_MAX_RGB_PLANES) {
+                if (OutFailingIdx != NULL) { *OutFailingIdx = i; }
+                return FALSE;
+            }
+        } else {
+            if (OutFailingIdx != NULL) { *OutFailingIdx = i; }
+            return FALSE;
+        }
+
+        if (!Vc7Hvs6ValidateAndEstimatePlane(&Planes[i], targetW, targetH, &dw, &uh, &uw, &lw)) {
+            if (OutFailingIdx != NULL) { *OutFailingIdx = i; }
+            return FALSE;
+        }
+        totalDlist += dw;
+        chHandles  += uh;
+        chUpmWords += uw;
+        chLbmWords += lw;
+    }
+
+    if (totalDlist > VC7_DLIST_SLOT_WORDS) {
+        if (OutFailingIdx != NULL) { *OutFailingIdx = PlaneCount - 1UL; }
+        return FALSE;
+    }
+
+    /* Each channel owns 16 handles split into two 8-handle ping-pong banks */
+    if (chHandles > 8UL) {
+        if (OutFailingIdx != NULL) { *OutFailingIdx = PlaneCount - 1UL; }
+        return FALSE;
+    }
+
+    {
+        ULONG otherT = TargetId ^ 1UL;
+        if (Ext->Targets[otherT].PoweredOn) {
+            otherHandles = Ext->Targets[otherT].ActiveUpmHandles;
+            otherUpm     = Ext->Targets[otherT].ActiveUpmWords;
+            otherLbm     = Ext->Targets[otherT].ActiveLbmWords;
+        }
+    }
+
+    maxUpmWords = (Ext->TestUpmBudgetOverride > 0UL)
+                      ? Ext->TestUpmBudgetOverride
+                      : ((Ext->HvsUbmSize > 0UL) ? Ext->HvsUbmSize : HVS_UBM_WORDS_TOTAL);
+    maxLbmWords = (Ext->TestLbmBudgetOverride > 0UL)
+                      ? Ext->TestLbmBudgetOverride
+                      : ((Ext->HvsLbmSize > 0UL) ? Ext->HvsLbmSize : 2048UL);
+
+    if ((chHandles + otherHandles) > HVS_UPM_HANDLES_MAX ||
+        (chUpmWords + otherUpm) > maxUpmWords ||
+        (chLbmWords + otherLbm) > maxLbmWords) {
+        if (OutFailingIdx != NULL) { *OutFailingIdx = PlaneCount - 1UL; }
+        return FALSE;
+    }
+
+    return TRUE;
+}
+
+FORCEINLINE ULONG
+Vc7HvsEncodePpf(
+    _In_ ULONG SrcDim,
+    _In_ ULONG DstDim,
+    _In_ BOOLEAN CositedZeroPhase
+)
+{
+    ULONG scale = (ULONG)(((ULONGLONG)SrcDim << 16) / (ULONGLONG)DstDim);
+    ULONG phase = CositedZeroPhase ? 0UL : (((scale >> 11) - 0x20UL) & 0x7FUL);
+    return (1UL << 30) | ((scale & 0x3FFFFFUL) << 8) | (phase & 0xFFUL);
+}
+
+FORCEINLINE VOID
+Vc7HvsEncodeTpz(
+    _In_ ULONG SrcDim,
+    _In_ ULONG DstDim,
+    _Out_ PULONG OutW0,
+    _Out_ PULONG OutW1
+)
+{
+    ULONGLONG scale = ((ULONGLONG)SrcDim << 16) / (ULONGLONG)DstDim;
+    ULONGLONG recip = (scale > 0ULL) ? ((0x100000000ULL / scale) >> 16) : 0xFFFFULL;
+    if (recip > 0ULL && scale > 0ULL && ((0x100000000ULL % scale) == 0ULL)) {
+        recip -= 1ULL;
+    }
+    if (recip > 0xFFFFULL) {
+        recip = 0xFFFFULL;
+    }
+    *OutW0 = ((ULONG)scale & 0xFFFFFFUL) << 8;
+    *OutW1 = (ULONG)recip & 0xFFFFUL;
+}
+
+static ULONG
+Vc7HvsBuildMpoPlaneWords(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ const VC7_HVS_PLANE_DESC *Plane,
+    _In_ ULONG TargetW,
+    _In_ ULONG TargetH,
+    _Out_writes_(MaxWords) PULONG OutWords,
+    _In_ ULONG MaxWords,
+    _Out_ PULONGLONG OutPlaneCtxMask
+)
+{
+    VC7_CLIPPED_PLANE_GEOM g;
+    ULONG idx = 0UL;
+    ULONGLONG ctxMask = 0ULL;
+    ULONG pixFmt, orderRgba, addrMode;
+    ULONG ctl0, ctl2, pos0;
+    ULONGLONG yAddr, uvAddr = 0ULL;
+    ULONG yPtr0, yPtr2, uvPtr0 = 0UL, uvPtr2 = 0UL;
+    BOOLEAN needKern;
+
+    *OutPlaneCtxMask = 0ULL;
+
+    if (!Vc7HvsResolvePlaneGeometry(Plane, TargetW, TargetH, &g) || !g.Visible) {
+        return 0UL;
+    }
+    if (Vc7HvsComputePlaneDlistWordCount(&g) > MaxWords) {
+        return 0UL;
+    }
+
+    if (Plane->DxgiFormat == VC7_DXGI_FMT_NV12) {
+        pixFmt    = HVS_PIXEL_FORMAT_YCBCR_YUV420_2PLANE;
+        orderRgba = 0UL;
+        addrMode  = (Plane->TilingMode == VC7_TILING_SAND128) ? SCALER6_CTL0_ADDR_128B : SCALER6_CTL0_ADDR_LINEAR;
+    } else if (Plane->DxgiFormat == VC7_DXGI_FMT_P010) {
+        orderRgba = 0UL;
+        if (Plane->TilingMode == VC7_TILING_SAND128 && Plane->IsP030) {
+            pixFmt   = HVS_PIXEL_FORMAT_YCBCR_10BIT;
+            addrMode = SCALER6_CTL0_ADDR_128B;
+        } else {
+            pixFmt   = HVS_PIXEL_FORMAT_YCBCR_P010;
+            addrMode = SCALER6_CTL0_ADDR_LINEAR;
+        }
+    } else {
+        pixFmt    = HVS_PIXEL_FORMAT_RGBA8888;
+        orderRgba = (Plane->DxgiFormat == VC7_DXGI_FMT_R8G8B8A8_UNORM ||
+                     Plane->DxgiFormat == VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB)
+                        ? HVS_PIXEL_ORDER_ABGR
+                        : HVS_PIXEL_ORDER_ARGB;
+        addrMode  = SCALER6_CTL0_ADDR_LINEAR;
+    }
+
+    /* Word 0: CTL0 (NEXT backfilled at end) */
+    ctl0 = SCALER6_CTL0_VALID |
+           addrMode |
+           (g.IsUnity ? SCALER6_CTL0_UNITY : 0UL) |
+           SCALER6_CTL0_ORDERRGBA(orderRgba) |
+           SCALER6_CTL0_SCL1_MODE(g.Scl1Mode) |
+           SCALER6_CTL0_SCL0_MODE(g.Scl0Mode) |
+           SCALER6_CTL0_PIXEL_FORMAT(pixFmt);
+
+    /* Word 1: POS0 */
+    pos0 = SCALER6_POS0_START_Y(g.DstY) |
+           (Plane->HFlip ? SCALER6_POS0_HFLIP : 0UL) |
+           SCALER6_POS0_START_X(g.DstX);
+
+    /* Word 2: CTL2 */
+    if (Ext->IsSteppingD0) {
+        if (!Plane->AlphaBlend || g.IsYuv) {
+            ctl0 |= SCALER6_CTL0_ALPHA_MASK_FIXED;
+            ctl2  = SCALER6_CTL2_ALPHA(0xFFFUL);
+        } else {
+            ctl2  = SCALER6_CTL2_ALPHA_PREMULT | SCALER6_CTL2_ALPHA(0xFFFUL);
+        }
+    } else {
+        if (Plane->AlphaBlend && !g.IsYuv) {
+            ctl2 = SCALER6_CTL2_ALPHA_MODE_PIPE |
+                   SCALER6_CTL2_ALPHA_PREMULT |
+                   SCALER6_CTL2_ALPHA(0xFFFUL);
+        } else {
+            ctl2 = SCALER6_CTL2_ALPHA_MODE_FIXED |
+                   SCALER6_CTL2_ALPHA(0xFFFUL);
+        }
+    }
+    if (g.IsYuv) {
+        ctl2 |= SCALER6_CTL2_CSC_ENABLE | SCALER6_CTL2_CSC_INDEX(Plane->CscSlot % 6UL);
+    }
+
+    OutWords[idx++] = ctl0;
+    OutWords[idx++] = pos0;
+    OutWords[idx++] = ctl2;
+
+    /* POS1 emitted ONLY when UNITY == 0 */
+    if (!g.IsUnity) {
+        OutWords[idx++] = SCALER6_POS1_SCL_LINES(g.DstH - 1UL) | SCALER6_POS1_SCL_WIDTH(g.DstW - 1UL);
+    }
+
+    /* POS2 */
+    OutWords[idx++] = SCALER6_POS2_SRC_LINES(g.SrcH - 1UL) | SCALER6_POS2_SRC_WIDTH(g.SrcW - 1UL);
+
+    /* POS3 (hardware-mutated context word: must initialize bits [31:30]=0b11 per 0.3.7.0) */
+    ctxMask |= (1ULL << idx);
+    OutWords[idx++] = 0xC0C0C0C0UL;
+
+    /* Compute PTR0/1/2 for Luma/RGB (and Chroma for YUV420) */
+    if (addrMode == SCALER6_CTL0_ADDR_LINEAR) {
+        ULONG bppY  = g.IsYuv ? ((Plane->DxgiFormat == VC7_DXGI_FMT_P010) ? 2UL : 1UL) : 4UL;
+        ULONG bppUV = (Plane->DxgiFormat == VC7_DXGI_FMT_P010) ? 4UL : 2UL;
+        ULONG yRow  = Plane->VFlip ? (g.SrcY + g.SrcH - 1UL) : g.SrcY;
+        yAddr = Plane->PhysAddrY + ((ULONGLONG)yRow * (ULONGLONG)Plane->PitchY) + ((ULONGLONG)g.SrcX * (ULONGLONG)bppY);
+        yPtr2 = SCALER6_PTR2_PITCH(Plane->PitchY);
+        if (g.IsYuv) {
+            ULONG uvRow = Plane->VFlip ? (((g.SrcY + g.SrcH) >> 1) - 1UL) : (g.SrcY >> 1);
+            uvAddr = Plane->PhysAddrUV + ((ULONGLONG)uvRow * (ULONGLONG)Plane->PitchUV) + ((ULONGLONG)(g.SrcX >> 1) * (ULONGLONG)bppUV);
+            uvPtr2 = SCALER6_PTR2_PITCH(Plane->PitchUV);
+        }
+    } else if (!Plane->IsP030) {
+        /* NV12 SAND128 (128-byte columns, 1 byte/luma) */
+        ULONG col    = g.SrcX / 128UL;
+        ULONG xInCol = g.SrcX % 128UL;
+        ULONG yRow   = Plane->VFlip ? (g.SrcY + g.SrcH - 1UL) : g.SrcY;
+        ULONG uvRow  = Plane->VFlip ? (((g.SrcY + g.SrcH) >> 1) - 1UL) : (g.SrcY >> 1);
+        ULONG fetch  = (((g.SrcX % 32UL) + g.SrcW + 31UL) / 32UL) - 1UL;
+        yAddr  = Plane->PhysAddrY  + (((ULONGLONG)col * (ULONGLONG)Plane->PitchY  + (ULONGLONG)yRow)  << 7) + (ULONGLONG)xInCol;
+        uvAddr = Plane->PhysAddrUV + (((ULONGLONG)col * (ULONGLONG)Plane->PitchUV + (ULONGLONG)uvRow) << 7) + (ULONGLONG)(xInCol & ~1UL);
+        yPtr2  = SCALER6_PTR2_SAND(fetch, Plane->PitchY);
+        uvPtr2 = SCALER6_PTR2_SAND(fetch, Plane->PitchUV);
+    } else {
+        /* P030 SAND128 (128-byte columns, 96 luma px / 48 UV pairs per column row) */
+        ULONG col   = g.SrcX / 96UL;
+        ULONG yRow  = Plane->VFlip ? (g.SrcY + g.SrcH - 1UL) : g.SrcY;
+        ULONG uvRow = Plane->VFlip ? (((g.SrcY + g.SrcH) >> 1) - 1UL) : (g.SrcY >> 1);
+        ULONG fetch = (((g.SrcX % 24UL) + g.SrcW + 23UL) / 24UL) - 1UL;
+        yAddr  = Plane->PhysAddrY  + (((ULONGLONG)col * (ULONGLONG)Plane->PitchY  + (ULONGLONG)yRow)  << 7);
+        uvAddr = Plane->PhysAddrUV + (((ULONGLONG)col * (ULONGLONG)Plane->PitchUV + (ULONGLONG)uvRow) << 7);
+        yPtr2  = SCALER6_PTR2_SAND(fetch, Plane->PitchY);
+        uvPtr2 = SCALER6_PTR2_SAND(fetch, Plane->PitchUV);
+    }
+
+    yPtr0 = (Plane->VFlip ? SCALER6_PTR0_VFLIP : 0UL) |
+            SCALER6_PTR0_UPM_BASE(Plane->UpmBaseY) |
+            SCALER6_PTR0_UPM_HANDLE(Plane->UpmHandleY) |
+            SCALER6_PTR0_UPM_BUFF_2LINES |
+            SCALER6_PTR0_UPPER_ADDR(yAddr);
+
+    OutWords[idx++] = yPtr0;
+    OutWords[idx++] = (ULONG)(yAddr & 0xFFFFFFFFULL);
+    OutWords[idx++] = yPtr2;
+
+    if (g.IsYuv) {
+        uvPtr0 = (Plane->VFlip ? SCALER6_PTR0_VFLIP : 0UL) |
+                 SCALER6_PTR0_UPM_BASE(Plane->UpmBaseUV) |
+                 SCALER6_PTR0_UPM_HANDLE(Plane->UpmHandleUV) |
+                 SCALER6_PTR0_UPM_BUFF_2LINES |
+                 SCALER6_PTR0_UPPER_ADDR(uvAddr);
+        OutWords[idx++] = uvPtr0;
+        OutWords[idx++] = (ULONG)(uvAddr & 0xFFFFFFFFULL);
+        OutWords[idx++] = uvPtr2;
+    }
+
+    /* LBM + Scaler words (required for all YUV420 planes and all scaled RGB planes) */
+    if (g.IsYuv || !g.IsUnity) {
+        OutWords[idx++] = Plane->LbmBase & 0xFFFFUL;
+
+        /* 1. Chroma (SCL0) scaler words ALWAYS precede Luma (SCL1) scaler words */
+        if (g.IsYuv) {
+            ULONG cSrcW = g.SrcW >> 1;
+            ULONG cSrcH = g.SrcH >> 1;
+            if (g.CUseTpz) {
+                ULONG w0, w1;
+                Vc7HvsEncodeTpz(cSrcW, g.DstW, &w0, &w1);
+                OutWords[idx++] = w0;
+                OutWords[idx++] = w1;
+                Vc7HvsEncodeTpz(cSrcH, g.DstH, &w0, &w1);
+                OutWords[idx++] = w0;
+                OutWords[idx++] = w1;
+                ctxMask |= (1ULL << idx);
+                OutWords[idx++] = 0UL; /* C_V_TPZ_CTX */
+            } else {
+                OutWords[idx++] = Vc7HvsEncodePpf(cSrcW, g.DstW, g.IsUnity);
+                OutWords[idx++] = Vc7HvsEncodePpf(cSrcH, g.DstH, FALSE);
+                ctxMask |= (1ULL << idx);
+                OutWords[idx++] = 0UL; /* C_V_PPF_CTX */
+            }
+        }
+
+        /* 2. Luma / RGB (SCL1) scaler words (omitted when UNITY == 1) */
+        if (!g.IsUnity) {
+            if (g.YUseTpz) {
+                ULONG w0, w1;
+                Vc7HvsEncodeTpz(g.SrcW, g.DstW, &w0, &w1);
+                OutWords[idx++] = w0;
+                OutWords[idx++] = w1;
+                Vc7HvsEncodeTpz(g.SrcH, g.DstH, &w0, &w1);
+                OutWords[idx++] = w0;
+                OutWords[idx++] = w1;
+                ctxMask |= (1ULL << idx);
+                OutWords[idx++] = 0UL; /* Y_V_TPZ_CTX */
+            } else if (g.IsYuv && g.Scl1Mode == HVS_SCL_MODE_PPF_H) {
+                OutWords[idx++] = Vc7HvsEncodePpf(g.SrcW, g.DstW, FALSE);
+            } else if (g.IsYuv && g.Scl1Mode == HVS_SCL_MODE_PPF_V) {
+                OutWords[idx++] = Vc7HvsEncodePpf(g.SrcH, g.DstH, FALSE);
+                ctxMask |= (1ULL << idx);
+                OutWords[idx++] = 0UL; /* Y_V_PPF_CTX */
+            } else {
+                OutWords[idx++] = Vc7HvsEncodePpf(g.SrcW, g.DstW, FALSE);
+                OutWords[idx++] = Vc7HvsEncodePpf(g.SrcH, g.DstH, FALSE);
+                ctxMask |= (1ULL << idx);
+                OutWords[idx++] = 0UL; /* Y_V_PPF_CTX */
+            }
+        }
+
+        /* 3. PPF filter kernel pointers (omitted only when ALL active scalers use TPZ) */
+        needKern = ((g.IsYuv && !g.CUseTpz) || (!g.IsUnity && !g.YUseTpz)) ? TRUE : FALSE;
+        if (needKern) {
+            OutWords[idx++] = VC7_DLIST_KERNEL_MITCHELL;
+            OutWords[idx++] = VC7_DLIST_KERNEL_MITCHELL;
+            OutWords[idx++] = VC7_DLIST_KERNEL_MITCHELL;
+            OutWords[idx++] = VC7_DLIST_KERNEL_MITCHELL;
+        }
+    }
+
+    /* Trailing context/pad word (HVS6 mutates word[idx-1] in place; always refresh in delta path) */
+    ctxMask |= (1ULL << idx);
+    OutWords[idx++] = 0UL;
+    OutWords[0] |= SCALER6_CTL0_NEXT(idx);
+
+    *OutPlaneCtxMask = ctxMask;
+    return idx;
+}
+
+static ULONG
+Vc7HvsAppendSimpleRgbPlaneDlist(
     _In_ const VC7_DEVICE_EXTENSION *Ext,
     _In_ ULONG BaseWord,
     _In_ LONG DestX,
@@ -213,12 +1004,42 @@ Vc7HvsAppendPlaneDlist(
     _In_ BOOLEAN UsePerPixelAlpha
 )
 {
-    ULONG words[9];
-    ULONG count = Vc7HvsBuildPlaneWords(
-        Ext, words, DestX, DestY, Width, Height, PitchBytes,
-        PhysAddr, UpmBaseWord, UpmHandle, UsePerPixelAlpha
+    VC7_HVS_PLANE_DESC p;
+    ULONG words[16];
+    ULONGLONG ctxMask = 0ULL;
+    ULONG count;
+
+    if (Width == 0UL || Height == 0UL) {
+        return 0UL;
+    }
+
+    RtlZeroMemory(&p, sizeof(p));
+    p.Enabled        = TRUE;
+    p.PhysAddrY      = PhysAddr;
+    p.PitchY         = PitchBytes;
+    p.SurfWidth      = Width;
+    p.SurfHeight     = Height;
+    p.DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+    p.TilingMode     = VC7_TILING_RASTER;
+    p.SrcRect.left   = 0;
+    p.SrcRect.top    = 0;
+    p.SrcRect.right  = (LONG)Width;
+    p.SrcRect.bottom = (LONG)Height;
+    p.DstRect.left   = DestX;
+    p.DstRect.top    = DestY;
+    p.DstRect.right  = DestX + (LONG)Width;
+    p.DstRect.bottom = DestY + (LONG)Height;
+    p.AlphaBlend     = UsePerPixelAlpha;
+    p.UpmBaseY       = UpmBaseWord;
+    p.UpmHandleY     = UpmHandle;
+
+    count = Vc7HvsBuildMpoPlaneWords(
+        Ext, &p,
+        (ULONG)(DestX + (LONG)Width),
+        (ULONG)(DestY + (LONG)Height),
+        words, RTL_NUMBER_OF(words), &ctxMask
     );
-    for (ULONG i = 0; i < count; i++) {
+    for (ULONG i = 0UL; i < count; i++) {
         Vc7HvsWriteDlistWord(Ext, BaseWord + i, words[i]);
     }
     return count;
@@ -232,25 +1053,38 @@ Vc7Hvs6HwInit(
 {
     ULONG i;
 
-    /* Assign non-overlapping UPM prefetch partitions per channel & plane:
-     *   Ch0 Primary: handle 0, words [0..127]   (32 KB, supports up to 3840x32bpp)
-     *   Ch0 Cursor : handle 1, words [128..143] (4 KB,  supports 256x32bpp)
-     *   Ch1 Primary: handle 2, words [256..383] (32 KB)
-     *   Ch1 Cursor : handle 3, words [384..399] (4 KB)
-     */
-    Ext->Targets[0].UpmHandle[0]   = 0;
-    Ext->Targets[0].UpmBaseWord[0] = 0;
-    Ext->Targets[0].UpmHandle[1]   = 1;
-    Ext->Targets[0].UpmBaseWord[1] = 128;
+    /* Default fallback UPM handles/bases for BSOD SystemDisplay handover (Ch0) */
+    Ext->Targets[0].UpmHandle[0]   = 0UL;
+    Ext->Targets[0].UpmBaseWord[0] = 0UL;
+    Ext->Targets[0].UpmHandle[1]   = 1UL;
+    Ext->Targets[0].UpmBaseWord[1] = 128UL;
 
-    Ext->Targets[1].UpmHandle[0]   = 2;
-    Ext->Targets[1].UpmBaseWord[0] = 256;
-    Ext->Targets[1].UpmHandle[1]   = 3;
-    Ext->Targets[1].UpmBaseWord[1] = 384;
+    Ext->Targets[1].UpmHandle[0]   = 16UL;
+    Ext->Targets[1].UpmBaseWord[0] = 1792UL;
+    Ext->Targets[1].UpmHandle[1]   = 17UL;
+    Ext->Targets[1].UpmBaseWord[1] = 1920UL;
 
-    for (i = 0; i < VC7_MAX_DISPLAY_TARGETS; i++) {
+    for (i = 0UL; i < VC7_MAX_DISPLAY_TARGETS; i++) {
+        Ext->Targets[i].UpmHandleBank    = 0UL;
+        Ext->Targets[i].ActiveUpmHandles = 0UL;
+        Ext->Targets[i].ActiveUpmWords   = 0UL;
+        Ext->Targets[i].ActiveLbmWords   = 0UL;
         (VOID)InterlockedExchange(&Ext->Targets[i].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[i].SlotWordCount, sizeof(Ext->Targets[i].SlotWordCount));
+        RtlZeroMemory(Ext->Targets[i].SlotUpmBank, sizeof(Ext->Targets[i].SlotUpmBank));
+        RtlZeroMemory(Ext->Targets[i].SlotCtxWordMask, sizeof(Ext->Targets[i].SlotCtxWordMask));
+    }
+
+    /* Program resident PPF filter kernels in low Dlist SRAM [0x000..0x033] */
+    Vc7HvsWriteDlistWord(Ext, 0x000UL, SCALER6_CTL0_END);
+    for (i = 0UL; i < RTL_NUMBER_OF(g_Vc7KernelSymCubic); i++) {
+        Vc7HvsWriteDlistWord(Ext, VC7_DLIST_KERNEL_SYMCUBIC + i, g_Vc7KernelSymCubic[i]);
+    }
+    for (i = 0UL; i < RTL_NUMBER_OF(g_Vc7KernelMitchell); i++) {
+        Vc7HvsWriteDlistWord(Ext, VC7_DLIST_KERNEL_MITCHELL + i, g_Vc7KernelMitchell[i]);
+    }
+    for (i = 0UL; i < RTL_NUMBER_OF(g_Vc7KernelNearest); i++) {
+        Vc7HvsWriteDlistWord(Ext, VC7_DLIST_KERNEL_NEAREST + i, g_Vc7KernelNearest[i]);
     }
 
     Vc7MmioWrite32(
@@ -264,28 +1098,21 @@ Vc7Hvs6HwInit(
         Vc7MmioWrite32(Ext, Vc7MmioHvs, SCALER6D0_PRI_MAP0, 0xFFFFFFFFUL);
         Vc7MmioWrite32(Ext, Vc7MmioHvs, SCALER6D0_PRI_MAP1, 0xFFFFFFFFUL);
 
-        for (i = 0; i < 8; i++) {
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED0(i),       0x1F002566UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED1(i),       0x00003994UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_RED_CLAMP(i),  0xFFF00000UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_CFG(i),        0x00000001UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN0(i),     0x18002566UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN1(i),     0xF927EEE2UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_GREEN_CLAMP(i),0xFFF00000UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE0(i),      0x18002566UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE1(i),      0x43D80000UL);
-            Vc7MmioWrite32(Ext, Vc7MmioHvs, PI_CMP_CSC_BLUE_CLAMP(i), 0xFFF00000UL);
-        }
+        Vc7HvsProgramPiCmpSlot(Ext, 0UL, 2990LL, 1140LL, TRUE);  /* BT.601 Limited */
+        Vc7HvsProgramPiCmpSlot(Ext, 1UL, 2126LL,  722LL, TRUE);  /* BT.709 Limited */
+        Vc7HvsProgramPiCmpSlot(Ext, 2UL, 2627LL,  593LL, TRUE);  /* BT.2020 Limited */
+        Vc7HvsProgramPiCmpSlot(Ext, 3UL, 2990LL, 1140LL, FALSE); /* BT.601 Full */
+        Vc7HvsProgramPiCmpSlot(Ext, 4UL, 2126LL,  722LL, FALSE); /* BT.709 Full */
+        Vc7HvsProgramPiCmpSlot(Ext, 5UL, 2627LL,  593LL, FALSE); /* BT.2020 Full */
+        Vc7HvsProgramPiCmpSlot(Ext, 6UL, 2126LL,  722LL, TRUE);
+        Vc7HvsProgramPiCmpSlot(Ext, 7UL, 2126LL,  722LL, TRUE);
     } else {
         Vc7MmioWrite32(Ext, Vc7MmioHvs, SCALER6_PRI_MAP0, 0xFFFFFFFFUL);
         Vc7MmioWrite32(Ext, Vc7MmioHvs, SCALER6_PRI_MAP1, 0xFFFFFFFFUL);
 
-        Vc7HvsProgramItuCscSlot(Ext, 0UL, 2990LL, 1140LL, TRUE);  /* ITU-R BT.601 Limited */
-        Vc7HvsProgramItuCscSlot(Ext, 1UL, 2126LL,  722LL, TRUE);  /* ITU-R BT.709 Limited */
-        Vc7HvsProgramItuCscSlot(Ext, 2UL, 2627LL,  593LL, TRUE);  /* ITU-R BT.2020 Limited */
-        Vc7HvsProgramItuCscSlot(Ext, 3UL, 2990LL, 1140LL, FALSE); /* ITU-R BT.601 Full */
-        Vc7HvsProgramItuCscSlot(Ext, 4UL, 2126LL,  722LL, FALSE); /* ITU-R BT.709 Full */
-        Vc7HvsProgramItuCscSlot(Ext, 5UL, 2627LL,  593LL, FALSE); /* ITU-R BT.2020 Full */
+        for (i = 0UL; i < 6UL; i++) {
+            Vc7HvsProgramCfc1Slot(Ext, i);
+        }
     }
 
     /* Program COB only for inactive channels so live GOP on Ch0 doesn't glitch */
@@ -294,9 +1121,17 @@ Vc7Hvs6HwInit(
     }
     if ((Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 0)) & SCALER6_DISPX_CTRL0_ENB) == 0) {
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 4), SCALER6_DISPX_COB_VAL(19200, 3856));
+    } else {
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 2), 0x00000000UL);
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 1),
+                       Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 1, 1)) | SCALER6_DISPX_CTRL1_BGENB);
     }
     if ((Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 0)) & SCALER6_DISPX_CTRL0_ENB) == 0) {
         Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 4), SCALER6_DISPX_COB_VAL(34560, 19216));
+    } else {
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 2), 0x00000000UL);
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 1),
+                       Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, 0, 1)) | SCALER6_DISPX_CTRL1_BGENB);
     }
 }
 
@@ -312,8 +1147,13 @@ Vc7Hvs6StopChannel(
     ULONG val = Vc7MmioRead32(Ext, Vc7MmioHvs, ctrl0Off);
 
     if (Channel < VC7_MAX_DISPLAY_TARGETS) {
+        Ext->Targets[Channel].ActiveUpmHandles = 0UL;
+        Ext->Targets[Channel].ActiveUpmWords   = 0UL;
+        Ext->Targets[Channel].ActiveLbmWords   = 0UL;
         (VOID)InterlockedExchange(&Ext->Targets[Channel].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
+        RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
+        RtlZeroMemory(Ext->Targets[Channel].SlotCtxWordMask, sizeof(Ext->Targets[Channel].SlotCtxWordMask));
     }
 
     if ((val & SCALER6_DISPX_CTRL0_ENB) == 0) {
@@ -338,6 +1178,7 @@ VOID
 Vc7Hvs6InitChannel(
     PVC7_DEVICE_EXTENSION Ext,
     ULONG Channel,
+    ULONG SourceId,
     const VC7_DISPLAY_TIMING *Timing
 )
 {
@@ -351,6 +1192,8 @@ Vc7Hvs6InitChannel(
     if (Channel < VC7_MAX_DISPLAY_TARGETS) {
         (VOID)InterlockedExchange(&Ext->Targets[Channel].UpdatesSinceVsync, (LONG)VC7_DLIST_RING_SLOTS);
         RtlZeroMemory(Ext->Targets[Channel].SlotWordCount, sizeof(Ext->Targets[Channel].SlotWordCount));
+        RtlZeroMemory(Ext->Targets[Channel].SlotUpmBank, sizeof(Ext->Targets[Channel].SlotUpmBank));
+        RtlZeroMemory(Ext->Targets[Channel].SlotCtxWordMask, sizeof(Ext->Targets[Channel].SlotCtxWordMask));
     }
 
     if (Channel == 0) {
@@ -359,7 +1202,12 @@ Vc7Hvs6InitChannel(
         Vc7MmioWrite32(Ext, Vc7MmioHvs, cobOff, SCALER6_DISPX_COB_VAL(19200, 3856));
     }
 
+    /* Pulse CTRL0_RESET and deassert it BEFORE writing LPTRS: holding CTRL0_RESET (bit 30)
+     * high discards SCALER6_DISPX_LPTRS writes and leaves the channel starting at dlist[0]
+     * (SCALER6_CTL0_END / STATUS_EMPTY), causing vertical phase offset against PixelValve. */
     Vc7MmioWrite32(Ext, Vc7MmioHvs, ctrl0Off, SCALER6_DISPX_CTRL0_RESET);
+    KeStallExecutionProcessor(5);
+    Vc7MmioWrite32(Ext, Vc7MmioHvs, ctrl0Off, 0UL);
     Vc7MmioWrite32(Ext, Vc7MmioHvs, bgndOff, 0x00000000UL);
 
     ctrl1 = Vc7MmioRead32(Ext, Vc7MmioHvs, ctrl1Off);
@@ -371,6 +1219,10 @@ Vc7Hvs6InitChannel(
     }
     Vc7MmioWrite32(Ext, Vc7MmioHvs, ctrl1Off, ctrl1);
 
+    if (Channel < VC7_MAX_DISPLAY_TARGETS && SourceId < VC7_MAX_DISPLAY_TARGETS) {
+        Vc7Hvs6UpdateChannelPlanes(Ext, Channel, SourceId, FALSE);
+    }
+
     Vc7MmioWrite32(
         Ext,
         Vc7MmioHvs,
@@ -379,6 +1231,12 @@ Vc7Hvs6InitChannel(
         SCALER6_DISPX_CTRL0_FWIDTH(Timing->HActive - 1) |
         SCALER6_DISPX_CTRL0_LINES(Timing->VActive - 1)
     );
+
+    if (Channel < VC7_MAX_DISPLAY_TARGETS) {
+        ULONG baseW = (Channel == 0UL) ? VC7_DLIST_CH0_BASE_WORD : VC7_DLIST_CH1_BASE_WORD;
+        ULONG slotW = baseW + ((Ext->Targets[Channel].LastLptrsSlot % VC7_DLIST_RING_SLOTS) * VC7_DLIST_SLOT_WORDS);
+        Vc7MmioWrite32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, Channel, 3), slotW);
+    }
 }
 
 static VOID
@@ -395,27 +1253,21 @@ Vc7TransformCursorToTarget(
     LONG ty = Src->CursorY;
     ULONG tw = Src->CursorWidth;
     ULONG th = Src->CursorHeight;
-    LONG sw = (LONG)Src->Width;
-    LONG sh = (LONG)Src->Height;
     LONG dw = (LONG)Tgt->ActiveTiming.HActive;
     LONG dh = (LONG)Tgt->ActiveTiming.VActive;
 
     switch (Src->Rotation) {
     case D3DKMDT_VPPR_ROTATE90:
-        /* Per WDK bltfuncs.cxx: rotated 90 maps source (sx, sy) to target (sy, dh - 1 - sx) */
         tx = Src->CursorY;
         ty = dh - (Src->CursorX + (LONG)Src->CursorWidth);
         tw = Src->CursorHeight;
         th = Src->CursorWidth;
-        UNREFERENCED_PARAMETER(sw);
-        UNREFERENCED_PARAMETER(sh);
         break;
     case D3DKMDT_VPPR_ROTATE180:
         tx = dw - (Src->CursorX + (LONG)Src->CursorWidth);
         ty = dh - (Src->CursorY + (LONG)Src->CursorHeight);
         break;
     case D3DKMDT_VPPR_ROTATE270:
-        /* Per WDK bltfuncs.cxx: rotated 270 maps source (sx, sy) to target (dw - 1 - sy, sx) */
         tx = dw - (Src->CursorY + (LONG)Src->CursorHeight);
         ty = Src->CursorX;
         tw = Src->CursorHeight;
@@ -429,6 +1281,139 @@ Vc7TransformCursorToTarget(
     *OutY = ty;
     *OutW = tw;
     *OutH = th;
+}
+
+static VOID
+Vc7AtomicMaxLongHvs(
+    _Inout_ volatile LONG *Target,
+    _In_ LONG Val
+)
+{
+    for (;;) {
+        LONG cur = *Target;
+        if (Val <= cur) {
+            break;
+        }
+        if (InterlockedCompareExchange(Target, Val, cur) == cur) {
+            break;
+        }
+    }
+}
+
+/*
+ * Dynamic DIRQL-safe UPM (32 handles, HvsUbmSize words) & LBM (HvsLbmSize words)
+ * resource assigner for a single channel's plane list:
+ *   - Ch0 Bank 0: Handles [0..7],   UPM words [0..512)
+ *   - Ch0 Bank 1: Handles [8..15],  UPM words [512..1024)
+ *   - Ch1 Bank 0: Handles [16..23], UPM words [1536..2048) (downward)
+ *   - Ch1 Bank 1: Handles [24..31], UPM words [1024..1536) (downward)
+ * Guarantees zero inter-channel AND zero intra-channel PF_LINES(8) prefetch overlap!
+ */
+static BOOLEAN
+Vc7HvsAssignChannelResources(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG TargetId,
+    _In_ ULONG UpmBank,
+    _Inout_updates_(PlaneCount) VC7_HVS_PLANE_DESC *Planes,
+    _In_ ULONG PlaneCount,
+    _In_ ULONG TargetW,
+    _In_ ULONG TargetH,
+    _Out_ PULONG OutUsedHandles,
+    _Out_ PULONG OutUsedUpmWords,
+    _Out_ PULONG OutUsedLbmWords
+)
+{
+    ULONG totalUpm = (Ext->HvsUbmSize > 0UL) ? Ext->HvsUbmSize : HVS_UBM_WORDS_TOTAL;
+    ULONG totalLbm = (Ext->HvsLbmSize > 0UL) ? Ext->HvsLbmSize : 2048UL;
+    ULONG bankBit  = UpmBank & 1UL;
+    ULONG handleBase = (TargetId * 16UL) + (bankBit * 8UL);
+    ULONG nextHandle = handleBase;
+    BOOLEAN splitBanks = (totalUpm >= 2048UL);
+    ULONG bankUpmCap   = splitBanks ? 512UL : totalUpm;
+    ULONG ch0UpmBase   = splitBanks ? (bankBit * 512UL) : 0UL;
+    ULONG ch1UpmTop    = splitBanks ? (totalUpm - (bankBit * 512UL)) : totalUpm;
+    BOOLEAN splitLbm   = (totalLbm >= 2048UL);
+    ULONG ch0LbmBase   = splitLbm ? (bankBit * 512UL) : 0UL;
+    ULONG ch1LbmTop    = splitLbm ? (totalLbm - (bankBit * 512UL)) : totalLbm;
+    ULONG upmUsed = 0UL;
+    ULONG lbmUsed = 0UL;
+    ULONG otherT = TargetId ^ 1UL;
+    ULONG otherUpm = Ext->Targets[otherT].PoweredOn ? Ext->Targets[otherT].ActiveUpmWords : 0UL;
+    ULONG otherLbm = Ext->Targets[otherT].PoweredOn ? Ext->Targets[otherT].ActiveLbmWords : 0UL;
+
+    *OutUsedHandles  = 0UL;
+    *OutUsedUpmWords = 0UL;
+    *OutUsedLbmWords = 0UL;
+
+    for (ULONG i = 0UL; i < PlaneCount; i++) {
+        VC7_CLIPPED_PLANE_GEOM g;
+        ULONG yW = 0UL, uvW = 0UL, lw = 0UL;
+
+        if (!Planes[i].Enabled) {
+            continue;
+        }
+        if (!Vc7HvsResolvePlaneGeometry(&Planes[i], TargetW, TargetH, &g) || !g.Visible) {
+            Planes[i].Enabled = FALSE;
+            continue;
+        }
+
+        (VOID)Vc7HvsComputePlaneUpmWords(&Planes[i], g.SrcW, &yW, &uvW);
+        lw = Vc7HvsComputePlaneLbmWords(&g);
+
+        if ((nextHandle - handleBase) + (g.IsYuv ? 2UL : 1UL) > 8UL ||
+            (upmUsed + yW + uvW) > bankUpmCap ||
+            (upmUsed + yW + uvW + otherUpm) > totalUpm ||
+            (lbmUsed + lw + otherLbm) > totalLbm) {
+            return FALSE;
+        }
+
+        Planes[i].UpmHandleY = nextHandle++;
+        if (TargetId == 0UL) {
+            Planes[i].UpmBaseY = ch0UpmBase + upmUsed;
+        } else {
+            Planes[i].UpmBaseY = ch1UpmTop - (upmUsed + yW);
+        }
+        upmUsed += yW;
+
+        if (g.IsYuv) {
+            Planes[i].UpmHandleUV = nextHandle++;
+            if (TargetId == 0UL) {
+                Planes[i].UpmBaseUV = ch0UpmBase + upmUsed;
+            } else {
+                Planes[i].UpmBaseUV = ch1UpmTop - (upmUsed + uvW);
+            }
+            upmUsed += uvW;
+        } else {
+            Planes[i].UpmHandleUV = 0UL;
+            Planes[i].UpmBaseUV   = 0UL;
+        }
+
+        if (lw > 0UL) {
+            if (splitLbm && (lbmUsed + lw) <= 512UL) {
+                if (TargetId == 0UL) {
+                    Planes[i].LbmBase = ch0LbmBase + lbmUsed;
+                } else {
+                    Planes[i].LbmBase = ch1LbmTop - (lbmUsed + lw);
+                }
+            } else {
+                if (TargetId == 0UL) {
+                    Planes[i].LbmBase = lbmUsed;
+                } else {
+                    Planes[i].LbmBase = totalLbm - (lbmUsed + lw);
+                }
+            }
+            Planes[i].LbmWords = lw;
+            lbmUsed += lw;
+        } else {
+            Planes[i].LbmBase  = 0UL;
+            Planes[i].LbmWords = 0UL;
+        }
+    }
+
+    *OutUsedHandles  = nextHandle - handleBase;
+    *OutUsedUpmWords = upmUsed;
+    *OutUsedLbmWords = lbmUsed;
+    return TRUE;
 }
 
 _Use_decl_annotations_
@@ -447,10 +1432,15 @@ Vc7Hvs6UpdateChannelPlanes(
     ULONG baseWord;
     ULONG slotBase;
     ULONG dlistWords[VC7_DLIST_MAX_PLANE_WORDS];
-    ULONG wordCount = 0;
-    BOOLEAN showPrimary;
+    ULONGLONG slotCtxMask = 0ULL;
+    ULONG wordCount = 0UL;
     ULONG chosenSlot;
     LONG updCount;
+    ULONG targetW, targetH;
+    VC7_HVS_PLANE_DESC orderedPlanes[VC7_MPO_MAX_PLANES + 1UL]; /* Up to 3 MPO + 1 Cursor */
+    ULONG orderedCount = 0UL;
+    ULONG activeContentPlanes = 0UL;
+    ULONG usedHandles = 0UL, usedUpm = 0UL, usedLbm = 0UL;
 
     if (TargetId >= VC7_MAX_DISPLAY_TARGETS || SourceId >= VC7_MAX_DISPLAY_TARGETS) {
         return;
@@ -461,122 +1451,218 @@ Vc7Hvs6UpdateChannelPlanes(
         locked = TRUE;
     }
 
-    tgt = &Ext->Targets[TargetId];
-    src = &Ext->Sources[SourceId];
+    tgt     = &Ext->Targets[TargetId];
+    src     = &Ext->Sources[SourceId];
+    targetW = tgt->ActiveTiming.HActive;
+    targetH = tgt->ActiveTiming.VActive;
 
-    baseWord   = (TargetId == 0) ? VC7_DLIST_CH0_BASE_WORD : VC7_DLIST_CH1_BASE_WORD;
+    baseWord   = (TargetId == 0UL) ? VC7_DLIST_CH0_BASE_WORD : VC7_DLIST_CH1_BASE_WORD;
     updCount   = InterlockedIncrement(&tgt->UpdatesSinceVsync);
+    UNREFERENCED_PARAMETER(updCount);
     chosenSlot = (ULONG)InterlockedIncrement(&tgt->DlistSlotIndex) % VC7_DLIST_RING_SLOTS;
 
-    /* With a 16-slot ring reset on each VSync, updates 1..12 per frame are guaranteed
-     * disjoint from both activeDl and LastLptrsSlot without non-posted AXI MMIO reads. */
-    if (updCount >= (LONG)(VC7_DLIST_RING_SLOTS - 3UL)) {
+    /* Always read active hardware DL + pending LPTRS (2 fast 32b MMIO reads) so chosenSlot
+     * and chosenBank are strictly disjoint from live scanout even when VSync IRQs are masked
+     * or multiple flips arrive within one VSync interval. */
+    {
         ULONG activeDl = Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, TargetId, 6)) & SCALER6_DISPX_DL_MASK;
-        ULONG lptrs    = baseWord + ((tgt->LastLptrsSlot % VC7_DLIST_RING_SLOTS) * VC7_DLIST_SLOT_WORDS);
-        for (ULONG step = 0; step < VC7_DLIST_RING_SLOTS; step++) {
+        ULONG lptrsHw  = Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, TargetId, 3)) & SCALER6_DISPX_LPTRS_MASK;
+        ULONG ringEnd  = baseWord + (VC7_DLIST_RING_SLOTS * VC7_DLIST_SLOT_WORDS);
+        for (ULONG step = 0UL; step < VC7_DLIST_RING_SLOTS; step++) {
             ULONG candidateSlot = (chosenSlot + step) % VC7_DLIST_RING_SLOTS;
             ULONG startW = baseWord + (candidateSlot * VC7_DLIST_SLOT_WORDS);
             ULONG endW   = startW + VC7_DLIST_SLOT_WORDS;
-            if (!((activeDl >= startW && activeDl < endW) || (lptrs >= startW && lptrs < endW))) {
+            if (!((activeDl >= startW && activeDl < endW) || (lptrsHw >= startW && lptrsHw < endW))) {
                 chosenSlot = candidateSlot;
                 (VOID)InterlockedExchange(&tgt->DlistSlotIndex, (LONG)chosenSlot);
                 break;
             }
         }
+        if (activeDl >= baseWord && activeDl < ringEnd) {
+            ULONG activeSlot = (activeDl - baseWord) / VC7_DLIST_SLOT_WORDS;
+            tgt->UpmHandleBank = (ULONG)(tgt->SlotUpmBank[activeSlot] ^ 1U);
+        } else {
+            tgt->UpmHandleBank ^= 1UL;
+        }
     }
 
     slotBase = baseWord + (chosenSlot * VC7_DLIST_SLOT_WORDS);
 
-    showPrimary = (!ForceBlank && src->Visible &&
-                   (src->PrimarySurface.PhysAddr != 0 ||
-                    (!Ext->FullWddmMode && src->ScanoutPhys.QuadPart != 0)) &&
-                   tgt->ActiveTiming.HActive > 0 && tgt->ActiveTiming.VActive > 0);
+    if (!ForceBlank && src->Visible && targetW > 0UL && targetH > 0UL) {
+        if (src->MpoActive) {
+            /* WDDM MPO3 Z-order: LayerIndex 0 is top-most, LayerIndex 2 is bottom-most.
+             * HVS6 Dlist is composited bottom-to-top -> emit descending LayerIndex (2 -> 1 -> 0). */
+            for (LONG layer = (LONG)VC7_MPO_MAX_PLANES - 1L; layer >= 0L; layer--) {
+                if (src->MpoPlanes[layer].Enabled && src->MpoPlanes[layer].PhysAddrY != 0ULL) {
+                    orderedPlanes[orderedCount++] = src->MpoPlanes[layer];
+                    activeContentPlanes++;
+                }
+            }
+        } else if (src->PrimarySurface.PhysAddr != 0ULL ||
+                   (!Ext->FullWddmMode && src->ScanoutPhys.QuadPart != 0LL)) {
+            ULONGLONG primaryPhys = (src->PrimarySurface.PhysAddr != 0ULL)
+                                        ? src->PrimarySurface.PhysAddr
+                                        : (ULONGLONG)src->ScanoutPhys.QuadPart;
+            ULONG primaryW  = (src->PrimarySurface.Width > 0UL) ? src->PrimarySurface.Width : targetW;
+            ULONG primaryH  = (src->PrimarySurface.Height > 0UL) ? src->PrimarySurface.Height : targetH;
+            ULONG basePitch = (src->PrimarySurface.PitchBytes > 0UL) ? src->PrimarySurface.PitchBytes : src->Pitch;
+            ULONG stride    = (!Ext->FullWddmMode &&
+                               (src->Rotation == D3DKMDT_VPPR_ROTATE90 || src->Rotation == D3DKMDT_VPPR_ROTATE270))
+                                  ? (targetW * 4UL)
+                                  : basePitch;
+            VC7_HVS_PLANE_DESC p;
+            RtlZeroMemory(&p, sizeof(p));
+            p.Enabled        = TRUE;
+            p.LayerIndex     = 0UL;
+            p.PhysAddrY      = primaryPhys;
+            p.PitchY         = stride;
+            p.SurfWidth      = primaryW;
+            p.SurfHeight     = primaryH;
+            p.DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+            p.TilingMode     = VC7_TILING_RASTER;
+            p.SrcRect.right  = (LONG)primaryW;
+            p.SrcRect.bottom = (LONG)primaryH;
+            p.DstRect.right  = (LONG)primaryW;
+            p.DstRect.bottom = (LONG)primaryH;
+            p.AlphaBlend     = FALSE;
+            orderedPlanes[orderedCount++] = p;
+            activeContentPlanes = 1UL;
+        }
 
-    if (showPrimary) {
-        ULONGLONG primaryPhys = (src->PrimarySurface.PhysAddr != 0)
-                                    ? src->PrimarySurface.PhysAddr
-                                    : (ULONGLONG)src->ScanoutPhys.QuadPart;
-        ULONG primaryW = (src->PrimarySurface.Width > 0) ? src->PrimarySurface.Width : tgt->ActiveTiming.HActive;
-        ULONG primaryH = (src->PrimarySurface.Height > 0) ? src->PrimarySurface.Height : tgt->ActiveTiming.VActive;
-        ULONG basePitch = (src->PrimarySurface.PitchBytes > 0) ? src->PrimarySurface.PitchBytes : src->Pitch;
-        ULONG stride = (!Ext->FullWddmMode &&
-                        (src->Rotation == D3DKMDT_VPPR_ROTATE90 || src->Rotation == D3DKMDT_VPPR_ROTATE270))
-                           ? (tgt->ActiveTiming.HActive * 4UL)
-                           : basePitch;
-        wordCount += Vc7HvsBuildPlaneWords(
-            Ext,
-            &dlistWords[wordCount],
-            0,
-            0,
-            primaryW,
-            primaryH,
-            stride,
-            primaryPhys,
-            tgt->UpmBaseWord[0],
-            tgt->UpmHandle[0],
-            FALSE
-        );
-
-        if (src->CursorVisible && src->CursorHasShape) {
+        /* Append 256x256 hardware cursor on top of all content planes */
+        if (activeContentPlanes > 0UL && src->CursorVisible && src->CursorHasShape) {
             LONG cx, cy;
             ULONG cw, ch;
             Vc7TransformCursorToTarget(src, tgt, &cx, &cy, &cw, &ch);
+            {
+                LONG clipLeft = (cx < 0) ? -cx : 0;
+                LONG clipTop  = (cy < 0) ? -cy : 0;
+                LONG dstX     = (cx < 0) ? 0 : cx;
+                LONG dstY     = (cy < 0) ? 0 : cy;
+                LONG visW     = (LONG)cw - clipLeft;
+                LONG visH     = (LONG)ch - clipTop;
 
-            /* Clip cursor plane against active scanout bounds */
-            LONG clipLeft = (cx < 0) ? -cx : 0;
-            LONG clipTop  = (cy < 0) ? -cy : 0;
-            LONG dstX     = (cx < 0) ? 0 : cx;
-            LONG dstY     = (cy < 0) ? 0 : cy;
-            LONG visW     = (LONG)cw - clipLeft;
-            LONG visH     = (LONG)ch - clipTop;
+                if (dstX + visW > (LONG)targetW) {
+                    visW = (LONG)targetW - dstX;
+                }
+                if (dstY + visH > (LONG)targetH) {
+                    visH = (LONG)targetH - dstY;
+                }
 
-            if (dstX + visW > (LONG)tgt->ActiveTiming.HActive) {
-                visW = (LONG)tgt->ActiveTiming.HActive - dstX;
+                if (visW > 0 && visH > 0) {
+                    VC7_HVS_PLANE_DESC cp;
+                    RtlZeroMemory(&cp, sizeof(cp));
+                    cp.Enabled        = TRUE;
+                    cp.PhysAddrY      = (ULONGLONG)src->CursorPhys[src->CursorFrontIdx].QuadPart +
+                                        ((ULONGLONG)clipTop * VC7_CURSOR_PITCH) +
+                                        ((ULONGLONG)clipLeft * 4ULL);
+                    cp.PitchY         = VC7_CURSOR_PITCH;
+                    cp.SurfWidth      = (ULONG)visW;
+                    cp.SurfHeight     = (ULONG)visH;
+                    cp.DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+                    cp.TilingMode     = VC7_TILING_RASTER;
+                    cp.SrcRect.right  = visW;
+                    cp.SrcRect.bottom = visH;
+                    cp.DstRect.left   = dstX;
+                    cp.DstRect.top    = dstY;
+                    cp.DstRect.right  = dstX + visW;
+                    cp.DstRect.bottom = dstY + visH;
+                    cp.AlphaBlend     = TRUE;
+                    orderedPlanes[orderedCount++] = cp;
+                }
             }
-            if (dstY + visH > (LONG)tgt->ActiveTiming.VActive) {
-                visH = (LONG)tgt->ActiveTiming.VActive - dstY;
-            }
+        }
+    }
 
-            if (visW > 0 && visH > 0) {
-                ULONGLONG cursorPhys = (ULONGLONG)src->CursorPhys[src->CursorFrontIdx].QuadPart +
-                                       ((ULONGLONG)clipTop * VC7_CURSOR_PITCH) +
-                                       ((ULONGLONG)clipLeft * 4ULL);
-                wordCount += Vc7HvsBuildPlaneWords(
-                    Ext,
-                    &dlistWords[wordCount],
-                    dstX,
-                    dstY,
-                    (ULONG)visW,
-                    (ULONG)visH,
-                    VC7_CURSOR_PITCH,
-                    cursorPhys,
-                    tgt->UpmBaseWord[1],
-                    tgt->UpmHandle[1],
-                    TRUE
-                );
+    /* Never emit a 0-plane SCALER6_CTL0_END (SCALER6_DISPX_STATUS_EMPTY) display list while
+     * PixelValve is actively clocking video (e.g. WDDM NULL flip during DirectFlip handoff or
+     * transient SetVidPnSourceVisibility(FALSE)): halting SCALER6 in EMPTY mode starves COB
+     * and permanently shifts HVS6 vs PV vertical scanline phase. Scan out an opaque black
+     * fallback plane instead while keeping activeContentPlanes == 0. */
+    if (orderedCount == 0UL && targetW > 0UL && targetH > 0UL &&
+        Ext->BlankPlanePhys.QuadPart != 0LL) {
+        VC7_HVS_PLANE_DESC bp;
+        ULONG bw = (targetW <= 1920UL) ? targetW : 1920UL;
+        ULONG bh = (targetH <= 1080UL) ? targetH : 1080UL;
+        RtlZeroMemory(&bp, sizeof(bp));
+        bp.Enabled        = TRUE;
+        bp.LayerIndex     = 0UL;
+        bp.PhysAddrY      = (ULONGLONG)Ext->BlankPlanePhys.QuadPart;
+        bp.PitchY         = bw * 4UL;
+        bp.SurfWidth      = bw;
+        bp.SurfHeight     = bh;
+        bp.DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+        bp.TilingMode     = VC7_TILING_RASTER;
+        bp.SrcRect.right  = (LONG)bw;
+        bp.SrcRect.bottom = (LONG)bh;
+        bp.DstRect.right  = (LONG)targetW;
+        bp.DstRect.bottom = (LONG)targetH;
+        bp.AlphaBlend     = FALSE;
+        orderedPlanes[orderedCount++] = bp;
+    }
+
+    if (orderedCount > 0UL) {
+        ULONG chosenBank = tgt->UpmHandleBank & 1UL;
+        if (Vc7HvsAssignChannelResources(Ext, TargetId, chosenBank, orderedPlanes, orderedCount,
+                                         targetW, targetH, &usedHandles, &usedUpm, &usedLbm)) {
+            tgt->SlotUpmBank[chosenSlot] = (UCHAR)chosenBank;
+            for (ULONG i = 0UL; i < orderedCount; i++) {
+                ULONGLONG pMask = 0ULL;
+                ULONG rem = (wordCount < (VC7_DLIST_MAX_PLANE_WORDS - 1UL))
+                                ? (VC7_DLIST_MAX_PLANE_WORDS - 1UL - wordCount)
+                                : 0UL;
+                if (rem == 0UL) {
+                    break;
+                }
+                {
+                    ULONG n = Vc7HvsBuildMpoPlaneWords(
+                        Ext, &orderedPlanes[i], targetW, targetH,
+                        &dlistWords[wordCount], rem, &pMask
+                    );
+                    if (n > 0UL && (wordCount + n) < VC7_DLIST_MAX_PLANE_WORDS) {
+                        slotCtxMask |= (pMask << wordCount);
+                        wordCount += n;
+                    }
+                }
             }
+        } else {
+            /* Safety fallback: blank rather than ever triggering SCALER6_BAD_LBM / BAD_UPM */
+            activeContentPlanes = 0UL;
+            usedHandles = 0UL;
+            usedUpm     = 0UL;
+            usedLbm     = 0UL;
         }
     }
 
     dlistWords[wordCount++] = SCALER6_CTL0_END;
 
-    /* Delta DLIST SRAM update: when a 16-slot ring entry already holds matching static plane
-     * descriptors, write ONLY changed words (e.g. PTR1/PTR0) plus HVS6-mutated context words
-     * (words 4 & 8 per plane). Cuts steady-state Display GISB non-posted writes from 20 -> 4..6! */
-    if (tgt->SlotWordCount[chosenSlot] == (UCHAR)wordCount) {
-        for (ULONG wi = 0; wi < wordCount; wi++) {
-            BOOLEAN isCtxWord = (wi == 4UL || wi == 8UL || wi == 13UL || wi == 17UL);
+    tgt->ActiveUpmHandles = usedHandles;
+    tgt->ActiveUpmWords   = usedUpm;
+    tgt->ActiveLbmWords   = usedLbm;
+
+    if (TargetId == 0UL) {
+        (VOID)InterlockedExchange(&Ext->HvsMpoActivePlanes, (LONG)activeContentPlanes);
+        Vc7AtomicMaxLongHvs(&Ext->HvsMpoPeakPlanes, (LONG)activeContentPlanes);
+    }
+
+    /* Dynamic SlotCtxWordMask delta DLIST SRAM update: writes ONLY changed words plus
+     * exact empirically verified hardware-mutated context words (POS3, PPF_CTX, TPZ_CTX). */
+    if (tgt->SlotWordCount[chosenSlot] == (UCHAR)wordCount &&
+        tgt->SlotCtxWordMask[chosenSlot] == slotCtxMask) {
+        for (ULONG wi = 0UL; wi < wordCount; wi++) {
+            BOOLEAN isCtxWord = ((slotCtxMask & (1ULL << wi)) != 0ULL);
             if (isCtxWord || tgt->SlotWords[chosenSlot][wi] != dlistWords[wi]) {
                 Vc7HvsWriteDlistWordNoFence(Ext, slotBase + wi, dlistWords[wi]);
                 tgt->SlotWords[chosenSlot][wi] = dlistWords[wi];
             }
         }
     } else {
-        for (ULONG wi = 0; wi < wordCount; wi++) {
+        for (ULONG wi = 0UL; wi < wordCount; wi++) {
             Vc7HvsWriteDlistWordNoFence(Ext, slotBase + wi, dlistWords[wi]);
             tgt->SlotWords[chosenSlot][wi] = dlistWords[wi];
         }
-        tgt->SlotWordCount[chosenSlot] = (UCHAR)wordCount;
+        tgt->SlotWordCount[chosenSlot]   = (UCHAR)wordCount;
+        tgt->SlotCtxWordMask[chosenSlot] = slotCtxMask;
     }
     tgt->LastLptrsSlot = chosenSlot;
 
@@ -601,7 +1687,7 @@ Vc7Hvs6SystemDisplaySwitch(
 {
     ULONG cursor = VC7_DLIST_BSOD_SLOT_WORD;
 
-    cursor += Vc7HvsAppendPlaneDlist(
+    cursor += Vc7HvsAppendSimpleRgbPlaneDlist(
         Ext,
         cursor,
         0,
@@ -636,8 +1722,8 @@ Vc7Hvs6GetScanLine(
         return 0;
     }
 
-    status = Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, Channel, 5));
-    yLine  = status & SCALER6_DISPX_STATUS_YLINE_MASK;
+    status  = Vc7MmioRead32(Ext, Vc7MmioHvs, Vc7HvsChanOffset(Ext, Channel, 5));
+    yLine   = status & SCALER6_DISPX_STATUS_YLINE_MASK;
     vActive = Ext->Targets[Channel].ActiveTiming.VActive;
 
     *InVBlank = (vActive == 0 || yLine >= vActive) ? TRUE : FALSE;
@@ -666,34 +1752,361 @@ Vc7Hvs6CheckBudget(
     BOOLEAN ScaledPlane
 )
 {
-    ULONG upmTotalWords = (Ext->HvsUbmSize > 0) ? (Ext->HvsUbmSize / sizeof(ULONG)) : 1024UL;
-    ULONG upmNeeded = 0;
+    ULONG upmTotalWords = (Ext->HvsUbmSize > 0UL) ? Ext->HvsUbmSize : HVS_UBM_WORDS_TOTAL;
+    ULONG lbmTotalWords = (Ext->HvsLbmSize > 0UL) ? Ext->HvsLbmSize : 2048UL;
+    ULONG upmNeeded = 0UL;
+    ULONG lbmNeeded = 0UL;
 
-    if (upmTotalWords < 288UL) {
-        upmTotalWords = 1024UL;
+    if (ActiveWidth0 > 0UL) {
+        upmNeeded += ((ActiveWidth0 * 4UL) / 128UL) + 2UL;
+        if (ScaledPlane) {
+            lbmNeeded += ((ActiveWidth0 + 15UL) / 16UL) * 2UL;
+        }
+    }
+    if (ActiveWidth1 > 0UL) {
+        upmNeeded += ((ActiveWidth1 * 4UL) / 128UL) + 2UL;
+        if (ScaledPlane) {
+            lbmNeeded += ((ActiveWidth1 + 15UL) / 16UL) * 2UL;
+        }
+    }
+    /* Reserve 20 words for dual hardware cursor sprite planes */
+    upmNeeded += 20UL;
+    return (upmNeeded <= upmTotalWords && lbmNeeded <= lbmTotalWords) ? TRUE : FALSE;
+}
+
+static VOID
+Vc7HvsFillMpoTelemetry(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_MPO_ESCAPE_PACKET Pkt
+)
+{
+    Pkt->HvsLbmSize         = Ext->HvsLbmSize;
+    Pkt->HvsUbmSize         = Ext->HvsUbmSize;
+    Pkt->HvsMpoActivePlanes = (ULONG)InterlockedCompareExchange(&Ext->HvsMpoActivePlanes, 0L, 0L);
+    Pkt->HvsMpoPeakPlanes   = (ULONG)InterlockedCompareExchange(&Ext->HvsMpoPeakPlanes, 0L, 0L);
+    Pkt->MpoFlips           = (ULONG)InterlockedCompareExchange(&Ext->MpoFlips, 0L, 0L);
+    Pkt->MpoCheckCalls      = (ULONG)InterlockedCompareExchange(&Ext->MpoCheckCalls, 0L, 0L);
+    Pkt->MpoCheckRejected   = (ULONG)InterlockedCompareExchange(&Ext->MpoCheckRejected, 0L, 0L);
+    Pkt->ActiveLbmWords[0]  = Ext->Targets[0].ActiveLbmWords;
+    Pkt->ActiveLbmWords[1]  = Ext->Targets[1].ActiveLbmWords;
+    Pkt->ActiveUpmWords[0]  = Ext->Targets[0].ActiveUpmWords;
+    Pkt->ActiveUpmWords[1]  = Ext->Targets[1].ActiveUpmWords;
+    Pkt->ActiveUpmHandles[0]= Ext->Targets[0].ActiveUpmHandles;
+    Pkt->ActiveUpmHandles[1]= Ext->Targets[1].ActiveUpmHandles;
+    if (Ext->IsSteppingD0) {
+        /* On D0 (SCALER6D 0x54), HVS+0x0200..0x03FF is PI_CMP_CSC[0..7], not C1 SCALER6_BAD_* */
+        Pkt->BadCob = 0UL;
+        Pkt->BadLbm = 0UL;
+        Pkt->BadUpm = 0UL;
+        Pkt->BadAxi = 0UL;
+    } else {
+        Pkt->BadCob = Vc7MmioRead32(Ext, Vc7MmioHvs, SCALER6_BAD_COB);
+        Pkt->BadLbm = Vc7MmioRead32(Ext, Vc7MmioHvs, SCALER6_BAD_LBM);
+        Pkt->BadUpm = Vc7MmioRead32(Ext, Vc7MmioHvs, SCALER6_BAD_UPM);
+        Pkt->BadAxi = Vc7MmioRead32(Ext, Vc7MmioHvs, SCALER6_BAD_AXI);
+    }
+    Pkt->HandleError        = Vc7MmioRead32(Ext, Vc7MmioHvs, SCALER6_HANDLE_ERROR);
+    Pkt->PrimaryFlips       = (ULONG)InterlockedCompareExchange(&Ext->PrimaryFlips, 0L, 0L);
+    Pkt->LegacyFlips        = (Pkt->PrimaryFlips >= Pkt->MpoFlips) ? (Pkt->PrimaryFlips - Pkt->MpoFlips) : 0UL;
+    Pkt->MpoFlipModeActive  = Ext->Sources[0].MpoFlipMode ? 1UL : 0UL;
+}
+
+/*
+ * Privileged PASSIVE_LEVEL HVS6 MPO3 silicon verification helper (SeLoadDriverPrivilege
+ * gated in Vc7Escape): exercises live HVS6 scanout across NV12 linear, NV12 SAND128,
+ * P030 SAND128, and P010 linear at 1:1 / 0.5x / 2.0x with per-pixel alpha RGB overlay
+ * and deliberate LBM/UPM over-budget rejection, then restores normal scanout cleanly.
+ */
+_Use_decl_annotations_
+NTSTATUS
+Vc7Hvs6EscapeMpoTest(
+    PVC7_DEVICE_EXTENSION Ext,
+    PVC7_MPO_ESCAPE_PACKET MpoPkt
+)
+{
+    ULONG tid;
+    ULONG sid = 0UL;
+
+    if (Ext == NULL || MpoPkt == NULL) {
+        return STATUS_INVALID_PARAMETER;
     }
 
-    if (ActiveWidth0 > 0) {
-        ULONG w0 = (ActiveWidth0 * 4UL + 255UL) / 256UL;
-        if (ScaledPlane) {
-            w0 *= 2UL;
-        }
-        if (w0 > 128UL) {
-            return FALSE;
-        }
-        upmNeeded += 128UL;
+    tid = (MpoPkt->Base.TargetId < VC7_MAX_DISPLAY_TARGETS) ? MpoPkt->Base.TargetId : 0UL;
+    if ((Ext->Sources[0].AttachedTargetMask & (1UL << tid)) != 0UL) {
+        sid = 0UL;
+    } else if ((Ext->Sources[1].AttachedTargetMask & (1UL << tid)) != 0UL) {
+        sid = 1UL;
     }
-    if (ActiveWidth1 > 0) {
-        ULONG w1 = (ActiveWidth1 * 4UL + 255UL) / 256UL;
-        if (ScaledPlane) {
-            w1 *= 2UL;
-        }
-        if (w1 > 128UL) {
-            return FALSE;
-        }
-        upmNeeded += 128UL;
+
+    if (MpoPkt->SubOp == Vc7MpoEscQueryTelemetry) {
+        Vc7HvsFillMpoTelemetry(Ext, MpoPkt);
+        return STATUS_SUCCESS;
     }
-    /* Reserve 32 words for dual hardware cursor sprite planes */
-    upmNeeded += 32UL;
-    return (upmNeeded <= upmTotalWords) ? TRUE : FALSE;
+
+    if (MpoPkt->SubOp == Vc7MpoEscTestOverBudget) {
+        VC7_HVS_PLANE_DESC testPlanes[2];
+        ULONG failIdx = 0UL;
+        BOOLEAN supported;
+        ULONG targetW = (Ext->Targets[tid].ActiveTiming.HActive > 0UL) ? Ext->Targets[tid].ActiveTiming.HActive : 1920UL;
+        ULONG targetH = (Ext->Targets[tid].ActiveTiming.VActive > 0UL) ? Ext->Targets[tid].ActiveTiming.VActive : 1080UL;
+
+        RtlZeroMemory(testPlanes, sizeof(testPlanes));
+        testPlanes[0].Enabled        = TRUE;
+        testPlanes[0].LayerIndex     = 0UL;
+        testPlanes[0].PhysAddrY      = 0x100000000ULL;
+        testPlanes[0].PitchY         = targetW * 4UL;
+        testPlanes[0].SurfWidth      = targetW;
+        testPlanes[0].SurfHeight     = targetH;
+        testPlanes[0].DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+        testPlanes[0].TilingMode     = VC7_TILING_RASTER;
+        testPlanes[0].SrcRect.right  = (LONG)targetW;
+        testPlanes[0].SrcRect.bottom = (LONG)targetH;
+        testPlanes[0].DstRect.right  = (LONG)targetW;
+        testPlanes[0].DstRect.bottom = (LONG)targetH;
+        testPlanes[0].AlphaBlend     = TRUE;
+
+        testPlanes[1].Enabled        = TRUE;
+        testPlanes[1].LayerIndex     = 1UL;
+        testPlanes[1].PhysAddrY      = 0x101000000ULL;
+        testPlanes[1].PhysAddrUV     = 0x101200000ULL;
+        testPlanes[1].PitchY         = 1920UL;
+        testPlanes[1].PitchUV        = 1920UL;
+        testPlanes[1].SurfWidth      = 1920UL;
+        testPlanes[1].SurfHeight     = 1080UL;
+        testPlanes[1].DxgiFormat     = VC7_DXGI_FMT_NV12;
+        testPlanes[1].TilingMode     = VC7_TILING_RASTER;
+        testPlanes[1].SrcRect.right  = 1920L;
+        testPlanes[1].SrcRect.bottom = 1080L;
+        testPlanes[1].DstRect.right  = (LONG)(targetW / 2UL);
+        testPlanes[1].DstRect.bottom = (LONG)(targetH / 2UL);
+        testPlanes[1].CscSlot        = 1UL;
+
+        Vc7AcquireModeLock(Ext);
+        Ext->TestLbmBudgetOverride = 64UL; /* Deliberately below 1920px scaled YUV LBM need (240 words) */
+        supported = Vc7Hvs6CheckMpoBudget(Ext, tid, testPlanes, 2UL, &failIdx);
+        Ext->TestLbmBudgetOverride = 0UL;
+        Vc7ReleaseModeLock(Ext);
+
+        (VOID)InterlockedIncrement(&Ext->MpoCheckCalls);
+        if (!supported) {
+            (VOID)InterlockedIncrement(&Ext->MpoCheckRejected);
+        }
+
+        MpoPkt->TestSupported    = supported ? 1UL : 0UL;
+        MpoPkt->TestFailingPlane = failIdx;
+        Vc7HvsFillMpoTelemetry(Ext, MpoPkt);
+        return STATUS_SUCCESS;
+    }
+
+    if (MpoPkt->SubOp == Vc7MpoEscTestLiveScanout) {
+        ULONG fmtCase   = MpoPkt->Base.Param1;       /* 0=NV12_Lin, 1=NV12_S128, 2=P030_S128, 3=P010_Lin */
+        ULONG scaleMode = MpoPkt->Base.Param2 & 0xFFUL; /* 0=1:1, 1=0.5x, 2=2.0x */
+        ULONG cscSlot   = (MpoPkt->Base.Param2 >> 8) & 0xFUL;
+        ULONG targetW   = Ext->Targets[tid].ActiveTiming.HActive;
+        ULONG targetH   = Ext->Targets[tid].ActiveTiming.VActive;
+        ULONG srcW, srcH, dstW, dstH;
+        ULONG yPitch, uvPitch, uvOff;
+        SIZE_T yuvBytes, rgbBytes;
+        PHYSICAL_ADDRESS yuvPhys = { 0 }, rgbPhys = { 0 };
+        PVOID yuvVirt = NULL, rgbVirt = NULL;
+        VC7_HVS_PLANE_DESC planes[2];
+        VC7_HVS_PLANE_DESC savedPlanes[VC7_MPO_MAX_PLANES];
+        BOOLEAN savedMpoActive;
+        ULONG failIdx = 0UL;
+        BOOLEAN supported;
+        LONGLONG vs0, vs1;
+        KIRQL oldIrql;
+
+        if (!Ext->Targets[tid].PoweredOn || targetW < 640UL || targetH < 480UL) {
+            return STATUS_DEVICE_NOT_READY;
+        }
+        if (cscSlot >= 6UL) {
+            cscSlot = 1UL;
+        }
+
+        /* Choose source & destination dimensions fitting target bounds */
+        if (scaleMode == 1UL) {
+            /* 0.5x downscale (Luma TPZ, Chroma PPF) */
+            srcW = (fmtCase == 2UL) ? 1152UL : 1280UL; /* 1152 = 12 * 96 for P030 */
+            srcH = 720UL;
+            dstW = srcW / 2UL;
+            dstH = srcH / 2UL;
+        } else if (scaleMode == 2UL) {
+            /* 2.0x upscale (PPF + PPF) */
+            srcW = (fmtCase == 2UL) ? 576UL : 640UL;   /* 576 = 6 * 96 for P030 */
+            srcH = 360UL;
+            dstW = srcW * 2UL;
+            dstH = srcH * 2UL;
+        } else {
+            /* 1:1 unity (Chroma PPF only) */
+            srcW = (fmtCase == 2UL) ? 576UL : 640UL;
+            srcH = 360UL;
+            dstW = srcW;
+            dstH = srcH;
+        }
+        if (dstW > targetW) { dstW = targetW & ~1UL; }
+        if (dstH > targetH) { dstH = targetH & ~1UL; }
+
+        if (fmtCase == 0UL) {
+            /* NV12 Linear */
+            yPitch   = (srcW + 63UL) & ~63UL;
+            uvPitch  = yPitch;
+            uvOff    = yPitch * srcH;
+            yuvBytes = ((SIZE_T)uvOff + ((SIZE_T)uvPitch * (SIZE_T)(srcH / 2UL)) + 4095ULL) & ~4095ULL;
+        } else if (fmtCase == 1UL) {
+            /* NV12 SAND128 */
+            ULONG cols = (srcW + 127UL) / 128UL;
+            yPitch   = srcH;
+            uvPitch  = srcH / 2UL;
+            uvOff    = cols * yPitch * 128UL;
+            yuvBytes = ((SIZE_T)uvOff + ((SIZE_T)cols * (SIZE_T)uvPitch * 128ULL) + 4095ULL) & ~4095ULL;
+        } else if (fmtCase == 2UL) {
+            /* P030 SAND128 */
+            ULONG cols = (srcW + 95UL) / 96UL;
+            yPitch   = srcH;
+            uvPitch  = srcH / 2UL;
+            uvOff    = cols * yPitch * 128UL;
+            yuvBytes = ((SIZE_T)uvOff + ((SIZE_T)cols * (SIZE_T)uvPitch * 128ULL) + 4095ULL) & ~4095ULL;
+        } else {
+            /* P010 Linear */
+            yPitch   = ((srcW * 2UL) + 63UL) & ~63UL;
+            uvPitch  = yPitch;
+            uvOff    = yPitch * srcH;
+            yuvBytes = ((SIZE_T)uvOff + ((SIZE_T)uvPitch * (SIZE_T)(srcH / 2UL)) + 4095ULL) & ~4095ULL;
+        }
+
+        rgbBytes = ((SIZE_T)dstW * (SIZE_T)dstH * 4ULL + 4095ULL) & ~4095ULL;
+        yuvVirt  = Vc7AllocContiguous40Bit(yuvBytes, MmWriteCombined, &yuvPhys);
+        rgbVirt  = Vc7AllocContiguous40Bit(rgbBytes, MmWriteCombined, &rgbPhys);
+        if (yuvVirt == NULL || rgbVirt == NULL) {
+            if (yuvVirt != NULL) { MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined); }
+            if (rgbVirt != NULL) { MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined); }
+            return STATUS_INSUFFICIENT_RESOURCES;
+        }
+
+        /* Fill deterministic neutral-blue/green YUV pattern + premultiplied alpha RGB border cutout */
+        RtlFillMemory(yuvVirt, yuvBytes, 0x80);
+        if (fmtCase == 2UL && uvOff <= yuvBytes) {
+            RtlFillMemory(yuvVirt, uvOff, 0x20);
+        }
+        {
+            PULONG px = (PULONG)rgbVirt;
+            for (ULONG y = 0UL; y < dstH; y++) {
+                for (ULONG x = 0UL; x < dstW; x++) {
+                    BOOLEAN border = (x < 16UL || x >= (dstW - 16UL) || y < 16UL || y >= (dstH - 16UL));
+                    px[(SIZE_T)y * dstW + x] = border ? 0xC00060C0UL : 0x00000000UL;
+                }
+            }
+        }
+        __dsb(_ARM64_BARRIER_SY);
+
+        RtlZeroMemory(planes, sizeof(planes));
+        /* Layer 0 (top): Per-pixel alpha RGBA cutout overlay */
+        planes[0].Enabled        = TRUE;
+        planes[0].LayerIndex     = 0UL;
+        planes[0].PhysAddrY      = (ULONGLONG)rgbPhys.QuadPart;
+        planes[0].PitchY         = dstW * 4UL;
+        planes[0].SurfWidth      = dstW;
+        planes[0].SurfHeight     = dstH;
+        planes[0].DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+        planes[0].TilingMode     = VC7_TILING_RASTER;
+        planes[0].SrcRect.right  = (LONG)dstW;
+        planes[0].SrcRect.bottom = (LONG)dstH;
+        planes[0].DstRect.left   = (LONG)((targetW - dstW) / 2UL);
+        planes[0].DstRect.top    = (LONG)((targetH - dstH) / 2UL);
+        planes[0].DstRect.right  = planes[0].DstRect.left + (LONG)dstW;
+        planes[0].DstRect.bottom = planes[0].DstRect.top + (LONG)dstH;
+        planes[0].AlphaBlend     = TRUE;
+
+        /* Layer 1 (underlay): YUV video plane */
+        planes[1].Enabled        = TRUE;
+        planes[1].LayerIndex     = 1UL;
+        planes[1].PhysAddrY      = (ULONGLONG)yuvPhys.QuadPart;
+        planes[1].PhysAddrUV     = (ULONGLONG)yuvPhys.QuadPart + (ULONGLONG)uvOff;
+        planes[1].PitchY         = yPitch;
+        planes[1].PitchUV        = uvPitch;
+        planes[1].SurfWidth      = srcW;
+        planes[1].SurfHeight     = srcH;
+        planes[1].DxgiFormat     = (fmtCase >= 2UL) ? VC7_DXGI_FMT_P010 : VC7_DXGI_FMT_NV12;
+        planes[1].TilingMode     = (fmtCase == 1UL || fmtCase == 2UL) ? VC7_TILING_SAND128 : VC7_TILING_RASTER;
+        planes[1].IsP030         = (fmtCase == 2UL) ? TRUE : FALSE;
+        planes[1].SrcRect.right  = (LONG)srcW;
+        planes[1].SrcRect.bottom = (LONG)srcH;
+        planes[1].DstRect        = planes[0].DstRect;
+        planes[1].AlphaBlend     = FALSE;
+        planes[1].CscSlot        = cscSlot;
+
+        supported = Vc7Hvs6CheckMpoBudget(Ext, tid, planes, 2UL, &failIdx);
+        MpoPkt->TestSupported    = supported ? 1UL : 0UL;
+        MpoPkt->TestFailingPlane = failIdx;
+
+        if (supported) {
+            ULONG hd0, hd1;
+            Vc7AcquireModeLock(Ext);
+            KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+            savedMpoActive = Ext->Sources[sid].MpoActive;
+            RtlCopyMemory(savedPlanes, Ext->Sources[sid].MpoPlanes, sizeof(savedPlanes));
+            RtlZeroMemory(Ext->Sources[sid].MpoPlanes, sizeof(Ext->Sources[sid].MpoPlanes));
+            Ext->Sources[sid].MpoPlanes[0] = planes[0];
+            Ext->Sources[sid].MpoPlanes[1] = planes[1];
+            Ext->Sources[sid].MpoActive    = TRUE;
+            KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+
+            vs0 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
+            hd0 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
+            Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, FALSE);
+            (VOID)InterlockedIncrement(&Ext->MpoFlips);
+
+            /* Let HVS6 scan out >= 2..3 complete hardware frames (~48 ms at 60 Hz) */
+            {
+                LARGE_INTEGER delay;
+                delay.QuadPart = -480000LL;
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+            }
+            vs1 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
+            hd1 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
+
+            MpoPkt->TestPlanesActive = (ULONG)InterlockedCompareExchange(&Ext->HvsMpoActivePlanes, 0L, 0L);
+            {
+                ULONG vsDelta = (vs1 >= vs0) ? (ULONG)(vs1 - vs0) : 0UL;
+                ULONG hdDelta = hd1 - hd0; /* Hardware HDMI frame counter increments even when VidSch masks PV_INTEN */
+                MpoPkt->TestVsyncDelta = (hdDelta > vsDelta && hdDelta < 1000UL) ? hdDelta : vsDelta;
+            }
+            {
+                ULONG slotIdx = Ext->Targets[tid].LastLptrsSlot % VC7_DLIST_RING_SLOTS;
+                MpoPkt->TestDlistWords  = Ext->Targets[tid].SlotWordCount[slotIdx];
+                MpoPkt->TestCtxWordMask = Ext->Targets[tid].SlotCtxWordMask[slotIdx];
+            }
+
+            /* Restore original desktop scanout cleanly BEFORE freeing temporary buffers.
+             * Preserve Layer 0 if DWM concurrently flipped a newer surface during the test window. */
+            KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+            if (Ext->Sources[sid].MpoPlanes[0].PhysAddrY == (ULONGLONG)rgbPhys.QuadPart) {
+                Ext->Sources[sid].MpoActive = savedMpoActive;
+                RtlCopyMemory(Ext->Sources[sid].MpoPlanes, savedPlanes, sizeof(savedPlanes));
+            } else {
+                Ext->Sources[sid].MpoPlanes[1] = savedPlanes[1];
+                if (!savedMpoActive && !Ext->Sources[sid].MpoPlanes[0].Enabled) {
+                    Ext->Sources[sid].MpoActive = FALSE;
+                }
+            }
+            KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+            Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, !Ext->Sources[sid].Visible);
+            {
+                /* Wait 2 hardware frames (~36 ms) so HVS6 latches restored desktop dlist before freeing buffers */
+                LARGE_INTEGER settle;
+                settle.QuadPart = -360000LL;
+                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &settle);
+            }
+            Vc7ReleaseModeLock(Ext);
+        }
+
+        MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined);
+        MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined);
+
+        Vc7HvsFillMpoTelemetry(Ext, MpoPkt);
+        return STATUS_SUCCESS;
+    }
+
+    return STATUS_INVALID_PARAMETER;
 }

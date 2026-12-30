@@ -46,7 +46,7 @@ RasPutWin aims for a standard Windows 11 installation experience, just like inst
 
 - Targets the latest stable Retail GA Windows 11 ARM64 26H2 release, build 26300 — never Insider, Dev, or Canary builds.
 - Uses unmodified Microsoft Windows Setup and interactive OOBE, letting you choose your edition, partitions, account, and privacy settings.
-- Boots with zero unknown devices in Device Manager, including hardware-accelerated WDDM 2.7 Direct3D 11 graphics, dual micro-HDMI display and dual-HDMI audio, native PCIe NVMe storage, Gigabit Ethernet, Wi-Fi and Bluetooth, autonomous PWM fan control, 40-pin GPIO/I2C/SPI/UART via Windows.Devices APIs, and native EL3 Firmware TPM 2.0.
+- Boots with zero unknown devices in Device Manager, including hardware-accelerated WDDM 2.7 Direct3D 11 graphics, 4Kp60 8-bit/10-bit HEVC hardware video decode (`D3D11VA` + inbox Media Foundation MFT + `HVS6 MPO3`), dual micro-HDMI display and dual-HDMI audio, native PCIe NVMe storage, Gigabit Ethernet, Wi-Fi and Bluetooth, autonomous PWM fan control, 40-pin GPIO/I2C/SPI/UART via Windows.Devices APIs, and native EL3 Firmware TPM 2.0.
 - Uses onboard SPI EEPROM NVRAM from bootloader 2026-12-02 or newer with zero irreversible OTP fuse writes.
 
 ---
@@ -197,7 +197,7 @@ It should, but it has not been extensively tested and is not considered very sec
 With an NVMe SSD, 8 GB or more of RAM, and active cooling, Windows 11 on Raspberry Pi 5 feels surprisingly responsive for an SBC:
 
 - **Smooth 60 fps desktop** with hardware-accelerated DWM, Mica and Acrylic transparency, and dual micro-HDMI displays.
-- **Hardware-accelerated browsing** in Microsoft Edge and Google Chrome with Canvas, Compositing, WebGL, WebGL2, and WebGPU running over Direct3D 11.
+- **Hardware-accelerated browsing & 4Kp60 HEVC video** in Microsoft Edge, Google Chrome, VLC, inbox Windows *Media Player*, and `mpv` with Canvas, Compositing, WebGL2, WebGPU, `D3D11VA` (`Feature Level 11_0`) 4Kp60 8-bit/10-bit HEVC decode, and zero-copy `HVS6 MPO3` overlays.
 - **Fast storage and networking** via native PCIe NVMe, Gigabit Ethernet, and 802.11ac Wi-Fi.
 - **Hardware tinkering** via native Windows 11 WinRT GPIO, I2C, and SPI APIs plus COM3 through COM7 UARTs on the 40-pin header.
 
@@ -227,10 +227,11 @@ Every populated motherboard peripheral is cleanly handled in Device Manager with
 ### What graphics and media APIs are supported, and what is still planned?
 
 - **Supported today:**
-  - Native hardware-accelerated Direct3D 11 at Feature Level 10_1 via our WDDM 2.7 display driver stack, including 4× MSAA, 8-MRT, compute shaders, 60 fps desktop compositing, Direct2D/XAML, and Edge WebGL, WebGL2, and WebGPU.
+  - Native hardware-accelerated Direct3D 11 at Feature Level 11_0 (Shader Model 5.0) via our WDDM 2.7 display driver stack, including 4× MSAA, 8-MRT, compute shaders, UAVs, indirect draw/dispatch, 60 fps desktop compositing, Direct2D/XAML, and Edge/Chrome WebGL, WebGL2, and WebGPU.
+  - Hardware 4Kp60 8-bit (`Main`) and 10-bit (`Main 10`) HEVC / H.265 video decoding (`Node 1` `BRCM2716` via `D3D11VA` and our driver-bundled `dirid 13` Hardware Media Foundation Transform `vc7hevcmft.dll`), `Node 0` `ID3D11VideoContext::VideoProcessorBlt` (`BT.601`/`BT.709`/`BT.2020`), and zero-copy `HVS6` Multi-Plane Overlays (`MPO3` across `NV12`, `P010`, and `SAND128`) — enabling smooth `< 6%` CPU 4Kp60 HEVC playback out of the box in inbox Windows *Media Player*, plus automatic `D3D11VA` hardware HEVC decode in Google Chrome, VLC (`3.0.24+` ARM64), and `mpv` without purchasing Store codec extensions *(Microsoft Edge requires Microsoft's Store `HEVC Video Extensions` for HTML5 H.265 demuxing)*.
   - Dual micro-HDMI on HDMI0 and HDMI1 with independent EDID, display rotation at 0°/90°/180°/270°, hot-plug detection, and Dual-HDMI WaveRT audio.
 - **Not yet supported — planned milestones:**
-  - **Hardware video decode and Multi-Plane Overlays** — D3D11VA, BRCM2716 4Kp60 HEVC hardware decoding, and HVS6 MPO3 are planned for Milestone M3. Today, video playback uses CPU decoding with hardware GPU presentation.
+  - **Non-HEVC video codecs (H.264, VP9, AV1)** — Raspberry Pi 5 (`BCM2712`) silicon only includes a dedicated hardware decode engine for HEVC (`BRCM2716`); H.264, VP9, and AV1 use CPU decoding with hardware Direct3D 11 / `HVS6 MPO3` presentation.
   - **Native Khronos Vulkan 1.3** via [Mesa](https://www.mesa3d.org/) v3dv is planned for Milestone M4.
   - **Native Direct3D 12 and OpenGL ICDs** are not currently shipped. Compatible apps may fall back to Microsoft WARP or the Microsoft Store *OpenCL, OpenGL, and Vulkan Compatibility Pack* where applicable.
 

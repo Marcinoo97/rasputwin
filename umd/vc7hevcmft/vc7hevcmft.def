@@ -1,0 +1,4 @@
+LIBRARY vc7hevcmft
+EXPORTS
+    DllGetClassObject PRIVATE
+    DllCanUnloadNow   PRIVATE

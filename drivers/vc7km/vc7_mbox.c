@@ -447,7 +447,8 @@ Vc7MboxConfigureDisplayClocks(
     ULONG coreTargetHz = coreFloorHz;
     ULONG coreActualHz = 0;
     ULONG hsmActualHz = 0;
-    NTSTATUS stCore, stM2mc;
+    NTSTATUS stCore = STATUS_SUCCESS;
+    NTSTATUS stM2mc = STATUS_SUCCESS;
 
     if (Ext != NULL) {
         if (Ext->CoreMinClockHz > coreFloorHz) {
@@ -460,13 +461,22 @@ Vc7MboxConfigureDisplayClocks(
         }
     }
 
-    stCore = Vc7MboxEnsureClock(RPI_CLK_ID_CORE, coreTargetHz, &coreActualHz);
-    if (Ext != NULL && coreActualHz != 0UL) {
-        (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreClockHz, (LONG)coreActualHz);
+    if (Ext == NULL || (ULONG)ReadAcquire((volatile LONG *)&Ext->CoreClockHz) < coreTargetHz) {
+        stCore = Vc7MboxEnsureClock(RPI_CLK_ID_CORE, coreTargetHz, &coreActualHz);
+        if (Ext != NULL && coreActualHz != 0UL) {
+            (VOID)InterlockedExchange((volatile LONG *)&Ext->CoreClockHz, (LONG)coreActualHz);
+        }
     }
-    (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_DISP, 648000000UL, NULL);
-    (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_PIXEL_BVB, 324000000UL, NULL);
-    stM2mc = Vc7MboxEnsureClock(RPI_CLK_ID_M2MC, 648000000UL, &hsmActualHz);
+
+    /* Program fixed HVS6 DISP / PIXEL_BVB / M2MC clocks once on initial bring-up so enabling
+     * a second HDMI target never glitches live HVS6/BVB scanout on an already-running channel. */
+    if (Ext == NULL || Ext->HsmClockHz == 0UL) {
+        (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_DISP, 648000000UL, NULL);
+        (VOID)Vc7MboxEnsureClock(RPI_CLK_ID_PIXEL_BVB, 324000000UL, NULL);
+        stM2mc = Vc7MboxEnsureClock(RPI_CLK_ID_M2MC, 648000000UL, &hsmActualHz);
+    } else {
+        hsmActualHz = Ext->HsmClockHz;
+    }
 
     if (OutHsmClockHz != NULL) {
         *OutHsmClockHz = hsmActualHz;

@@ -7,7 +7,7 @@ platform modules (`uefi-src/`) that produce `firmware/out/RPI_EFI.fd` for Raspbe
 
 ## Directory Layout
 
-- `out/`: Ready-to-boot firmware artifacts staged onto the FAT32 boot partition (`RPI_EFI.fd`, `config.txt`, `bcm2712-rpi-5-b.dtb`, `overlays/nospi10.dtbo`).
+- `out/`: Ready-to-boot firmware artifacts staged onto the FAT32 boot partition (`RPI_EFI.fd`, `config.txt`, `bcm2712-rpi-5-b.dtb`, `bcm2712d0-rpi-5-b.dtb`, `overlays/nospi10.dtbo`).
 - `ftpm-el3/`: Bare-metal ARMv8-A EL3 Firmware TPM 2.0 (`MSFT0101`) SMC service backed by `ms-tpm-20-ref`, `wolfCrypt`, and encrypted NV persistence over SPI EEPROM / SMC shared memory (`build_ftpm_el3.sh`).
 - `third_party/`: Complete corresponding third-party sources & license texts compiled into the standalone EL3 `BL31` Secure Monitor binary:
   - `third_party/wolfssl/`: Bare-metal `wolfCrypt` primitives & headers (`GPL-3.0-or-later`, pinned `wolfSSL/wolfssl` commit `dedb56f87ed907d8a94c340ab3d269d7f8b0acf3`, `COPYING` / `LICENSING` preserved verbatim).

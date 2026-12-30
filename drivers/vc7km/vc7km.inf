@@ -8,7 +8,7 @@ Class       = Display
 ClassGuid   = {4d36e968-e325-11ce-bfc1-08002be10318}
 Provider    = %ManufacturerName%
 CatalogFile = vc7km.cat
-DriverVer   = 12/28/2026,0.3.8.7
+DriverVer   = 12/30/2026,0.4.0.0
 PnpLockdown = 1
 
 [DestinationDirs]
@@ -23,18 +23,46 @@ ExcludeFromSelect = *
 [SourceDisksFiles]
 vc7km.sys = 1,,
 vc7umd11.dll = 1,,
+vc7hevcmft.dll = 1,,
 
 [Manufacturer]
-%ManufacturerName% = Standard,NTARM64.10.0...16299
+%ManufacturerName% = Standard,NTARM64.10.0...16299,NTARM64.10.0...26100
 
 [Standard.NTARM64.10.0...16299]
+%Vc7Km.DeviceDesc% = Vc7Km_Downlevel, ACPI\VEN_BRCM&DEV_2720
+%Vc7Km.DeviceDesc% = Vc7Km_Downlevel, ACPI\BRCM2720
+
+[Standard.NTARM64.10.0...26100]
 %Vc7Km.DeviceDesc% = Vc7Km_Install, ACPI\VEN_BRCM&DEV_2720
 %Vc7Km.DeviceDesc% = Vc7Km_Install, ACPI\BRCM2720
+
+[Vc7Km_Downlevel.NTARM64]
+FeatureScore = D1
+CopyFiles    = Vc7Km_CopyFiles
+AddReg       = Vc7Km_SoftwareSettings
+
+[Vc7Km_Downlevel.NTARM64.HW]
+AddReg       = Vc7Km_HW_AddReg
+
+[Vc7Km_Downlevel.NTARM64.Services]
+AddService   = vc7km, 0x00000002, Vc7Km_Service_Inst
 
 [Vc7Km_Install.NTARM64]
 FeatureScore = D1
 CopyFiles    = Vc7Km_CopyFiles
-AddReg       = Vc7Km_SoftwareSettings
+AddReg       = Vc7Km_SoftwareSettings, Vc7Km_HevcMft_AddReg
+
+[Vc7Km_Install.NTARM64.COM]
+AddComServer = Vc7HevcMftServer,, Vc7Km_HevcMft_ComServer
+
+[Vc7Km_HevcMft_ComServer]
+ServerType   = 1
+ServerBinary = %13%\vc7hevcmft.dll
+AddComClass  = {7C563736-4845-5643-4D46-543030303031},, Vc7Km_HevcMft_ComClass
+
+[Vc7Km_HevcMft_ComClass]
+ThreadingModel = Both
+Description    = %Vc7HevcMft.FriendlyName%
 
 [Vc7Km_Install.NTARM64.HW]
 AddReg       = Vc7Km_HW_AddReg
@@ -50,6 +78,7 @@ HKR, "Interrupt Management\Affinity Policy", "DevicePriority", 0x00010001, 3
 [Vc7Km_CopyFiles]
 vc7km.sys
 vc7umd11.dll
+vc7hevcmft.dll
 
 [Vc7Km_Install.NTARM64.Services]
 AddService = vc7km, 0x00000002, Vc7Km_Service_Inst
@@ -71,11 +100,36 @@ HKR,, UserModeDriverName, %REG_MULTI_SZ%, %13%\vc7umd11.dll, %13%\vc7umd11.dll, 
 HKR,, VgaCompatible, %REG_DWORD%, 0
 HKR,, HwSchMode, %REG_DWORD%, 0
 
+[Vc7Km_HevcMft_AddReg]
+; Isolated per-adapter Media Foundation Hardware HEVC Decoder MFT (dirid 13, zero HKLM\Software\Classes writes)
+HKR, "MediaFoundation\Transforms\7c563736-4845-5643-4d46-543030303031",, %REG_SZ%, %Vc7HevcMft.FriendlyName%
+HKR, "MediaFoundation\Transforms\7c563736-4845-5643-4d46-543030303031", "MFTFlags", %REG_DWORD%, 0x00000004
+HKR, "MediaFoundation\Transforms\7c563736-4845-5643-4d46-543030303031", "InputTypes", %REG_BINARY%, \
+    76,69,64,73,00,00,10,00,80,00,00,AA,00,38,9B,71,48,45,56,43,00,00,10,00,80,00,00,AA,00,38,9B,71, \
+    76,69,64,73,00,00,10,00,80,00,00,AA,00,38,9B,71,48,45,56,53,00,00,10,00,80,00,00,AA,00,38,9B,71
+HKR, "MediaFoundation\Transforms\7c563736-4845-5643-4d46-543030303031", "OutputTypes", %REG_BINARY%, \
+    76,69,64,73,00,00,10,00,80,00,00,AA,00,38,9B,71,4E,56,31,32,00,00,10,00,80,00,00,AA,00,38,9B,71, \
+    76,69,64,73,00,00,10,00,80,00,00,AA,00,38,9B,71,50,30,31,30,00,00,10,00,80,00,00,AA,00,38,9B,71
+HKR, "MediaFoundation\Transforms\7c563736-4845-5643-4d46-543030303031", "Attributes", %REG_BINARY%, \
+    41,46,4D,49,06,00,00,00,C8,4F,6B,20,F9,FC,51,4C,AF,E3,97,64,36,9E,33,A0,13,00,00,00,00,00,00,00, \
+    01,00,00,00,00,00,00,00,AC,66,B8,2F,78,B0,42,49,AB,6C,00,3D,05,CD,A6,74,1F,00,00,00,00,00,00,00, \
+    30,00,00,00,C8,00,00,00,CC,B0,EC,3A,5B,03,CC,4B,81,85,2B,8D,55,1E,F3,AF,1F,00,00,00,00,00,00,00, \
+    12,00,00,00,F8,00,00,00,11,6A,47,53,13,3F,FB,49,AC,42,EE,27,33,C9,67,41,13,00,00,00,00,00,00,00, \
+    01,00,00,00,00,00,00,00,29,5C,A3,EA,5E,77,8E,48,9B,61,B3,28,3E,49,58,3B,13,00,00,00,00,00,00,00, \
+    01,00,00,00,00,00,00,00,9A,69,1A,F8,9A,64,7D,49,8C,73,29,F8,FE,D6,AD,7A,13,00,00,00,00,00,00,00, \
+    01,00,00,00,00,00,00,00,52,00,61,00,73,00,50,00,75,00,74,00,57,00,69,00,6E,00,56,00,43,00,37,00, \
+    48,00,65,00,76,00,63,00,44,00,65,00,63,00,6F,00,64,00,65,00,72,00,00,00,56,00,45,00,4E,00,5F,00, \
+    31,00,34,00,45,00,34,00,00,00
+HKR, "MediaFoundation\Transforms\Categories\d6c02d4b-6833-45b4-971a-05a4b04bab91\7c563736-4845-5643-4d46-543030303031",,,
+
 [Strings]
-ManufacturerName = "RasPutWin Project"
-DiskName         = "RasPutWin VideoCore VII Driver Media"
-Vc7Km.DeviceDesc = "Raspberry Pi 5 VideoCore VII Display & Graphics (BCM2712)"
-Vc7Km.ServiceDesc = "RasPutWin VideoCore VII Display & Graphics Miniport"
-REG_MULTI_SZ        = 0x00010000
-REG_DWORD           = 0x00010001
-REG_DWORD_NOCLOBBER = 0x00010003
+ManufacturerName        = "RasPutWin Project"
+DiskName                = "RasPutWin VideoCore VII Driver Media"
+Vc7Km.DeviceDesc        = "Raspberry Pi 5 VideoCore VII Display & Graphics (BCM2712)"
+Vc7Km.ServiceDesc       = "RasPutWin VideoCore VII Display & Graphics Miniport"
+Vc7HevcMft.FriendlyName = "RasPutWin VideoCore VII HEVC Hardware Decoder MFT"
+REG_SZ                  = 0x00000000
+REG_BINARY              = 0x00000001
+REG_MULTI_SZ            = 0x00010000
+REG_DWORD               = 0x00010001
+REG_DWORD_NOCLOBBER     = 0x00010003

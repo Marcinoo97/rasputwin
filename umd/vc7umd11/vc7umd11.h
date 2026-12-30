@@ -63,6 +63,16 @@ extern "C" {
 #define VC7_UMD_DEPTH_MAGIC         0x53443756UL /* 'V7DS' */
 #define VC7_UMD_SAMPLER_MAGIC       0x4D533756UL /* 'V7SM' */
 #define VC7_UMD_QUERY_MAGIC         0x52513756UL /* 'V7QR' */
+#define VC7_UMD_VP_ENUM_MAGIC       0x45503756UL /* 'V7PE' */
+#define VC7_UMD_VP_MAGIC            0x50563756UL /* 'V7VP' */
+#define VC7_UMD_VPIV_MAGIC          0x49563756UL /* 'V7VI' */
+#define VC7_UMD_VPOV_MAGIC          0x4F563756UL /* 'V7VO' */
+#define VC7_UMD_VDOV_MAGIC          0x44563756UL /* 'V7VD' */
+#define VC7_UMD_VIDDEC_MAGIC        0x43443756UL /* 'V7DC' */
+
+#define VC7_UMD_VP_MAX_STREAMS      8u
+#define VC7_UMD_MAX_HEVC_DPB_SLICES 128u
+#define VC7_UMD_HEVC_RING_SLOTS     4u
 
 #define VC7_UMD_RING_SLOTS          8u
 #define VC7_UMD_CMD_BO_BYTES        (64u * 1024u)              /* 64 KB command stream BO per slot */
@@ -297,11 +307,39 @@ typedef struct _VC7_UMD_RESOURCE {
     /* Rule 3: Lazy UIF shadow BO when a Linear resource is sampled via SRV */
     VC7_UMD_BO             ShadowUifBo;
     VC7_IMAGE_LAYOUT       ShadowUifLayout;
+    VC7_IMAGE_LAYOUT       ShadowPlane1UifLayout;
+    UINT32                 ShadowPlane1OffsetBytes;
     BOOL                   ShadowUifValid;
     BOOL                   ShadowUifDirty;
     UINT64                 ShadowUifRefreshedSeq;
     UINT8                 *ShadowLinearMirror;
     SIZE_T                 ShadowLinearMirrorBytes;
+
+    /* M3 Multi-Plane YUV (NV12 / P010) & SAND128 geometry */
+    UINT32                 Plane1OffsetBytes;
+    UINT32                 Plane1PitchBytes;
+    UINT32                 TilingMode;
+    UINT32                 SandCol128StrideRows;
+    UINT32                 SandUvCol128StrideRows;
+    UINT32                 SandSliceBindBytes;
+    BOOL                   IsHevcDpb;
+    UINT32                 HevcAllocSlot;
+
+    /* D3D11VA Decoder Buffer cached CPU shadow (zero WC reads / zero syscall Map) */
+    D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE DecoderBufferType;
+    UINT8                 *DecoderSysBuf;
+
+    /* Node 1 (HEVC) -> Node 0 / MPO3 cross-engine fence & single-slice SRV shadow tracking */
+    D3DKMT_HANDLE          LastHevcFence;
+    volatile UINT64       *LastHevcFenceCpuVa;
+    UINT64                 LastHevcWriteFence;
+    UINT64                 SliceHevcFence[VC7_UMD_MAX_HEVC_DPB_SLICES];
+    UINT32                 SliceWriteGen[VC7_UMD_MAX_HEVC_DPB_SLICES];
+    UINT32                 ShadowUifCachedSlice;
+    UINT32                 ShadowUifCachedGen;
+    BOOL                   ShadowUifSingleSlice;
+    struct _VC7_UMD_RESOURCE *HevcDpbPrev;
+    struct _VC7_UMD_RESOURCE *HevcDpbNext;
 
     /* Separate S8 stencil UIF plane for DXGI_FORMAT_D32_FLOAT_S8X24_UINT / R32G8X24_TYPELESS */
     VC7_UMD_BO             SeparateStencilBo;
@@ -332,6 +370,8 @@ typedef struct _VC7_UMD_RESOURCE {
     UINT64                 LastWrittenPassId;
     FLOAT                  MinLod;
     BOOL                   StencilNonZero;
+    BOOL                   CpuCacheDirty;           /* Tier-3 CachedReadback has CPU cache lines to clean before GPU DMA */
+    BOOL                   GpuWroteNeedsCacheInval; /* Tier-3 CachedReadback needs PASSIVE_LEVEL DC CIVAC before CPU Map */
     UINT32                 CbShadowValidBytes; /* High-water populated range of CbShadow (avoids 64 KB WC copies on partial CB updates) */
     UINT32                 ActiveAllocBytes;   /* Byte length of current ActiveCpuPtr Arena slice */
 } VC7_UMD_RESOURCE;
@@ -357,6 +397,7 @@ typedef struct _VC7_UMD_SRV {
     BOOL                   TexStateValid;
     BOOL                   NeedsLinearShadow;
     BOOL                   IsStencilView;     /* TRUE for DXGI_FORMAT_X32_TYPELESS_G8X24_UINT */
+    UINT32                 PlaneIndex;        /* 0 = Luma / packed, 1 = Chroma UV plane (NV12/P010) */
 } VC7_UMD_SRV;
 
 typedef struct _VC7_UMD_RTV {
@@ -371,6 +412,8 @@ typedef struct _VC7_UMD_RTV {
     UINT32                 Width;
     UINT32                 Height;
     UINT32                 SliceOffsetBytes;
+    UINT32                 PlaneIndex;        /* 0 = Luma / packed, 1 = Chroma UV plane (NV12/P010) */
+    UINT32                 RowPitch;          /* Explicit linear row pitch for planar RTVs */
 } VC7_UMD_RTV;
 
 typedef struct _VC7_UMD_DSV {
@@ -647,11 +690,25 @@ typedef struct _VC7_UMD_DEVICE {
     VC7_SHADER_VARIANT_SLOT               VariantCache[VC7_UMD_VARIANT_CACHE_SIZE];
     UINT32                                VariantCacheVictim;
 
-    /* Lazily computed StageKeys for built-in Blit/Clear DXBC shaders */
+    /* Lazily computed StageKeys for built-in Blit/Clear/VideoProcessor DXBC shaders */
     BOOL                                  BuiltinKeysValid;
     VC7_BLAKE3_HASH                       BuiltinBlitVsKey;
     VC7_BLAKE3_HASH                       BuiltinBlitPsKey;
     VC7_BLAKE3_HASH                       BuiltinClearPsKey;
+    BOOL                                  VpKeysValid;
+    VC7_BLAKE3_HASH                       BuiltinVpNv12LinPsKey;
+    VC7_BLAKE3_HASH                       BuiltinVpP010LinPsKey;
+    VC7_BLAKE3_HASH                       BuiltinVpSand8PsKey;
+    VC7_BLAKE3_HASH                       BuiltinVpSand30PsKey;
+    VC7_BLAKE3_HASH                       BuiltinVpRgbPsKey;
+    VC7_BLAKE3_HASH                       BuiltinDetileSand8YPsKey;
+    VC7_BLAKE3_HASH                       BuiltinDetileSand8UvPsKey;
+    VC7_BLAKE3_HASH                       BuiltinDetileSand30YPsKey;
+    VC7_BLAKE3_HASH                       BuiltinDetileSand30UvPsKey;
+
+    /* HEVC-WP5: Lazy Node 0 GPU VA window for Vc7CmdHevcDetileBind & DPB resource list */
+    VC7_UMD_BO                            HevcDetileWinBo;
+    VC7_UMD_RESOURCE                     *HevcDpbListHead;
 
     /* D3D11 pipeline state, lazy TBDR render pass & pending clears */
     VC7_UMD_PIPELINE_STATE                State;
@@ -846,6 +903,17 @@ static inline VOID Vc7UmdSetError(VC7_UMD_DEVICE *Dev, HRESULT Hr)
 
 VC7_PIXEL_FORMAT Vc7UmdDxgiToPixelFormat(DXGI_FORMAT Fmt, UINT32 BindFlags, VC7_BC_FORMAT *OutBc);
 UINT32 Vc7UmdDxgiFormatBpp(DXGI_FORMAT Fmt);
+BOOL Vc7UmdIsPlanarYuvFormat(DXGI_FORMAT Fmt);
+VOID Vc7UmdComputePlanarYuvLayout(
+    DXGI_FORMAT Fmt,
+    UINT32 Width,
+    UINT32 Height,
+    UINT32 ArraySize,
+    UINT32 *OutRowPitch,
+    UINT32 *OutPlane1Offset,
+    UINT32 *OutPlane1Pitch,
+    UINT32 *OutLayerStride,
+    UINT64 *OutTotalBytes);
 BOOL Vc7UmdDxgiToVertexFormat(DXGI_FORMAT Fmt, VC7_VERTEX_FORMAT *OutFmt, BOOL *OutIsBgra);
 ULONG Vc7UmdDxgiToD3dddiFormat(DXGI_FORMAT Fmt);
 DXGI_FORMAT Vc7UmdD3dddiToDxgiFormat(ULONG D3dddiFmt);
@@ -1216,6 +1284,12 @@ VOID    Vc7UmdEndPassIfReferencing(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *
 VOID    Vc7UmdMaterializePendingClear(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
 VOID    Vc7UmdFlushAllPendingClears(VC7_UMD_DEVICE *Dev);
 VOID    Vc7UmdForgetPendingClear(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *Res);
+BOOL    Vc7UmdEnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
+UINT32  Vc7UmdEstimateQtsBytes(UINT32 Width, UINT32 Height, UINT32 RtCount, UINT32 SampleCount);
+BOOL    Vc7UmdEnsureQtsCapacity(VC7_UMD_DEVICE *Dev, UINT32 ReqBytes);
+VOID    Vc7UmdClampPacketTargetBytes(const VC7_UMD_RESOURCE *RtRes, UINT32 RtMip, VC7_CMD_PACKET *Pkt);
+VOID    Vc7UmdEnsureBuiltinStageKeys(VC7_UMD_DEVICE *Dev);
+HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res);
 
 HRESULT Vc7UmdGpuBlitSubresource(
     VC7_UMD_DEVICE *Dev,
@@ -1287,6 +1361,103 @@ VOID APIENTRY Vc7SrvReadAfterWriteHazard(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HSHADERRESOURCEVIEW hView, D3D10DDI_HRESOURCE hResource);
 VOID APIENTRY Vc7ResourceReadAfterWriteHazard(
     D3D10DDI_HDEVICE hDevice, D3D10DDI_HRESOURCE hResource);
+
+/* =========================================================================
+ * D3D11VA Video Device, Views & Node 0 Hardware VideoProcessor (vc7umd_video.cpp)
+ * ========================================================================= */
+
+/* Private stream extension GUID for explicit SAND128 / P030 test/diagnostic tagging:
+ * {7C563731-5341-4E44-3132-385030333000} */
+static const GUID VC7_VP_STREAM_EXT_SAND128_GUID = {
+    0x7C563731u, 0x5341u, 0x4E44u,
+    { 0x31u, 0x32u, 0x38u, 0x50u, 0x30u, 0x33u, 0x30u, 0x00u }
+};
+
+typedef struct _VC7_VP_STREAM_EXT_SAND128 {
+    UINT32 TilingMode;         /* 0 = auto/linear, VC7_TILING_SAND128 (128) = SAND128 */
+    UINT32 IsP030;             /* 0 = 8-bit sand8, 1 = 10-bit P030 3-in-32b sand30 */
+    UINT32 YColStrideRows;     /* 128B column stride in rows for Plane 0 (0 = Height) */
+    UINT32 UVColStrideRows;    /* 128B column stride in rows for Plane 1 (0 = Height/2) */
+    UINT32 Plane1OffsetBytes;  /* Byte offset of Plane 1 UV from slice base (0 = auto) */
+} VC7_VP_STREAM_EXT_SAND128;
+
+typedef struct _VC7_UMD_VDOV {
+    UINT32            Magic;
+    VC7_UMD_RESOURCE *Resource;
+    GUID              DecodeProfile;
+    UINT              MipSlice;
+    UINT              FirstArraySlice;
+    UINT              ArraySize;
+} VC7_UMD_VDOV;
+
+HRESULT APIENTRY Vc7RetrieveSubObject(
+    D3D10DDI_HDEVICE hDevice,
+    _In_ UINT32 SubDeviceID,
+    _In_ SIZE_T ParamSize,
+    _In_reads_bytes_opt_(ParamSize) void *pParams,
+    _In_ SIZE_T OutputParamSize,
+    _Out_writes_bytes_(OutputParamSize) void *pOutputParamsBuffer);
+
+HRESULT Vc7UmdDetileSandToLinear(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *DstRes,
+    UINT32 DstSlice,
+    VC7_UMD_RESOURCE *SrcRes,
+    UINT32 SrcSlice);
+
+HRESULT Vc7UmdDetileSandToShadowUif(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res,
+    UINT32 SliceIndex);
+
+/* =========================================================================
+ * HEVC-WP5: D3D11VA Stateless HEVC Main & Main10 Decoder (vc7umd_hevc_dec.cpp)
+ * ========================================================================= */
+
+HRESULT Vc7UmdEnsureHevcDetileWindow(VC7_UMD_DEVICE *Dev, UINT64 MinBytes);
+HRESULT Vc7UmdWaitHevcFenceOnNode0(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT32 SliceIndex);
+HRESULT Vc7UmdWaitHevcFenceCpu(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, UINT32 SliceIndex);
+VOID    Vc7UmdQueryHevcDecoderCaps(VC7_UMD_DEVICE *Dev, D3DWDDM2_0DDI_VIDEO_CAPABILITY_DECODER_CAPS *Caps);
+
+VOID APIENTRY Vc7HevcGetVideoDecoderProfileCount(D3D10DDI_HDEVICE hDevice, UINT *pCount);
+VOID APIENTRY Vc7HevcGetVideoDecoderProfile(D3D10DDI_HDEVICE hDevice, UINT Index, GUID *pGuid);
+VOID APIENTRY Vc7HevcCheckVideoDecoderFormat(
+    D3D10DDI_HDEVICE hDevice, CONST GUID *pGuid, DXGI_FORMAT Format, BOOL *pSupported);
+VOID APIENTRY Vc7HevcGetVideoDecoderConfigCount(
+    D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDI_VIDEO_DECODER_DESC *pDesc, UINT *pCount);
+VOID APIENTRY Vc7HevcGetVideoDecoderConfig(
+    D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
+    UINT Index, D3D11_1DDI_VIDEO_DECODER_CONFIG *pConfig);
+VOID APIENTRY Vc7HevcGetVideoDecoderBufferTypeCount(
+    D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDI_VIDEO_DECODER_DESC *pDesc, UINT *pCount);
+VOID APIENTRY Vc7HevcGetVideoDecoderBufferInfo(
+    D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDI_VIDEO_DECODER_DESC *pDesc,
+    UINT Index, D3D11_1DDI_VIDEO_DECODER_BUFFER_INFO *pInfo);
+SIZE_T APIENTRY Vc7HevcCalcPrivateVideoDecoderSize(
+    D3D10DDI_HDEVICE hDevice, _In_ CONST D3D11_1DDIARG_CREATEVIDEODECODER *pCreate);
+HRESULT APIENTRY Vc7HevcCreateVideoDecoder(
+    D3D10DDI_HDEVICE hDevice, CONST D3D11_1DDIARG_CREATEVIDEODECODER *pCreate,
+    D3D11_1DDI_HDECODE hDecode, D3D11_1DDI_HRTDECODE hRTDecode);
+VOID APIENTRY Vc7HevcDestroyVideoDecoder(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode);
+HRESULT APIENTRY Vc7HevcVideoDecoderBeginFrame11_1(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    CONST D3D11_1DDIARG_VIDEODECODERBEGINFRAME *pBegin);
+HRESULT APIENTRY Vc7HevcVideoDecoderBeginFrame24Rs4(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    CONST D3DWDDM2_4DDIARG_VIDEODECODERBEGINFRAME_RS4_0 *pBegin);
+HRESULT APIENTRY Vc7HevcVideoDecoderBeginFrame24(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    CONST D3DWDDM2_4DDIARG_VIDEODECODERBEGINFRAME *pBegin);
+VOID APIENTRY Vc7HevcVideoDecoderEndFrame(D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode);
+HRESULT APIENTRY Vc7HevcVideoDecoderSubmitBuffers(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    UINT BufferCount, CONST D3D11_1DDI_VIDEO_DECODER_BUFFER_DESC *pBufs);
+HRESULT APIENTRY Vc7HevcVideoDecoderSubmitBuffers1(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    UINT BufferCount, CONST D3DWDDM2_0DDI_VIDEO_DECODER_BUFFER_DESC1 *pBufs);
+HRESULT APIENTRY Vc7HevcVideoDecoderSubmitBuffers2(
+    D3D10DDI_HDEVICE hDevice, D3D11_1DDI_HDECODE hDecode,
+    UINT BufferCount, CONST D3DWDDM2_4DDI_VIDEO_DECODER_BUFFER_DESC *pBufs);
 
 /* =========================================================================
  * DXGI Swapchain Presentation & Blt DDIs (vc7umd_dxgi.cpp)

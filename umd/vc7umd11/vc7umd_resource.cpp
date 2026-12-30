@@ -92,6 +92,21 @@ static void ComputeLinearSubresourceInfo(
     UINT32 *OutDepthPitch,
     UINT64 *OutTotalBytes)
 {
+    if (Vc7UmdIsPlanarYuvFormat(Res->DxgiFormat)) {
+        UINT32 rp = 0u, p1Off = 0u, p1Pitch = 0u, layerStride = 0u;
+        UINT64 total = 0ull;
+        UINT32 mw = MinifyDim(Res->Width, Mip);
+        UINT32 mh = MinifyDim(Res->Height, Mip);
+        UINT32 layers = (Res->ArraySize > 0u) ? Res->ArraySize : 1u;
+        Vc7UmdComputePlanarYuvLayout(Res->DxgiFormat, mw, mh, layers,
+                                     &rp, &p1Off, &p1Pitch, &layerStride, &total);
+        if (OutOffset)     { *OutOffset     = (UINT64)Layer * (UINT64)layerStride; }
+        if (OutRowPitch)   { *OutRowPitch   = rp; }
+        if (OutDepthPitch) { *OutDepthPitch = layerStride; }
+        if (OutTotalBytes) { *OutTotalBytes = total; }
+        return;
+    }
+
     UINT32 blockBytes = 0u;
     BOOL isBc = IsBcDxgiFormat(Res->DxgiFormat, NULL, &blockBytes);
     UINT32 bpp = isBc ? 0u : Vc7UmdDxgiFormatBpp(Res->DxgiFormat);
@@ -120,7 +135,7 @@ static void ComputeLinearSubresourceInfo(
             rows = by;
         } else {
             UINT32 rawRow = mw * bpp;
-            if (Res->IsPrimary && m == 0u) {
+            if (Res->IsPrimary && m == 0u && (rawRow & 63u) == 0u) {
                 /* Primary scanout matches StandardAllocation Width * Cpp */
                 rowPitch = rawRow;
             } else {
@@ -165,10 +180,33 @@ static HRESULT LockResourceBo(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo, BOOL DoNotWai
     D3DDDICB_LOCK2 lk;
     memset(&lk, 0, sizeof(lk));
     lk.hAllocation = Bo->hAllocation;
-    (void)DoNotWait;
     HRESULT hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lk);
+    if ((FAILED(hr) || !lk.pData) && !DoNotWait &&
+        (hr == (HRESULT)0xC01E010CL || hr == E_OUTOFMEMORY || hr == (HRESULT)0xC0000017L)) {
+        /* Under heavy system page trimming (e.g. Driver Verifier Force IRQL / MmTrim),
+         * VidMm Lock2 on large Segment 2 staging surfaces can transiently return
+         * STATUS_GRAPHICS_CANT_LOCK_MEMORY; re-pin residency and retry with brief backoff. */
+        for (UINT32 retry = 0u; retry < 6u && (FAILED(hr) || !lk.pData); ++retry) {
+            Sleep(2u + retry * 2u);
+            if (Dev->KTCallbacks.pfnMakeResidentCb && Dev->hPagingQueue) {
+                D3DDDI_MAKERESIDENT mr;
+                memset(&mr, 0, sizeof(mr));
+                mr.hPagingQueue   = Dev->hPagingQueue;
+                mr.NumAllocations = 1;
+                mr.AllocationList = &Bo->hAllocation;
+                HRESULT hrMr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
+                if ((SUCCEEDED(hrMr) || hrMr == E_PENDING || hrMr == STATUS_PENDING) &&
+                    mr.PagingFenceValue > 0ull) {
+                    (void)Vc7UmdWaitPagingFence(Dev, mr.PagingFenceValue);
+                }
+            }
+            memset(&lk, 0, sizeof(lk));
+            lk.hAllocation = Bo->hAllocation;
+            hr = Dev->KTCallbacks.pfnLock2Cb(Dev->hRTDevice.handle, &lk);
+        }
+    }
     if (FAILED(hr) || !lk.pData) {
-        return FAILED(hr) ? hr : E_FAIL;
+        return DoNotWait ? DXGI_DDI_ERR_WASSTILLDRAWING : E_OUTOFMEMORY;
     }
     Bo->CpuPtr = lk.pData;
     Bo->Locked = TRUE;
@@ -213,8 +251,19 @@ static HRESULT MakeResidentAndMapBo(
 
     HRESULT hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
     BOOL mrPending = (hr == E_PENDING || hr == STATUS_PENDING);
+    if (FAILED(hr) && !mrPending && Tier == Vc7TierCachedReadback) {
+        for (UINT32 retry = 0u; retry < 4u && FAILED(hr) && !mrPending; ++retry) {
+            Sleep(2u + retry * 2u);
+            memset(&mr, 0, sizeof(mr));
+            mr.hPagingQueue   = Dev->hPagingQueue;
+            mr.NumAllocations = 1;
+            mr.AllocationList = &OutBo->hAllocation;
+            hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
+            mrPending = (hr == E_PENDING || hr == STATUS_PENDING);
+        }
+    }
     if (FAILED(hr) && !mrPending) {
-        return hr;
+        return E_OUTOFMEMORY;
     }
     OutBo->Resident = TRUE;
     if (mrPending || mr.PagingFenceValue > 0) {
@@ -349,6 +398,34 @@ static VOID DestroyResourceAllocation(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res
     memset(bo, 0, sizeof(*bo));
 }
 
+static volatile LONG s_NextUmdHevcSlotId = 0x40000000L;
+
+static VOID LinkHevcDpbResource(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res || !Res->IsHevcDpb) return;
+    Res->HevcDpbPrev = NULL;
+    Res->HevcDpbNext = Dev->HevcDpbListHead;
+    if (Dev->HevcDpbListHead) {
+        Dev->HevcDpbListHead->HevcDpbPrev = Res;
+    }
+    Dev->HevcDpbListHead = Res;
+}
+
+static VOID UnlinkHevcDpbResource(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res || !Res->IsHevcDpb) return;
+    if (Res->HevcDpbPrev) {
+        Res->HevcDpbPrev->HevcDpbNext = Res->HevcDpbNext;
+    } else if (Dev->HevcDpbListHead == Res) {
+        Dev->HevcDpbListHead = Res->HevcDpbNext;
+    }
+    if (Res->HevcDpbNext) {
+        Res->HevcDpbNext->HevcDpbPrev = Res->HevcDpbPrev;
+    }
+    Res->HevcDpbPrev = NULL;
+    Res->HevcDpbNext = NULL;
+}
+
 static void CreateResourceCommon(
     VC7_UMD_DEVICE *Dev,
     CONST D3D10DDI_MIPINFO *pMipInfoList,
@@ -364,6 +441,7 @@ static void CreateResourceCommon(
     UINT SampleCount,
     DXGI_DDI_PRIMARY_DESC *pPrimaryDesc,
     UINT ByteStride,
+    D3D11_1DDI_VIDEO_DECODER_BUFFER_TYPE DecoderBufferType,
     D3D10DDI_HRESOURCE hResource,
     D3D10DDI_HRTRESOURCE hRTResource)
 {
@@ -385,8 +463,9 @@ static void CreateResourceCommon(
     res->BindFlags    = BindFlags;
     res->MapFlags     = MapFlags;
     res->MiscFlags    = MiscFlags;
-    res->DxgiFormat   = Format;
-    res->ByteStride   = ByteStride;
+    res->DxgiFormat        = Format;
+    res->ByteStride        = ByteStride;
+    res->DecoderBufferType = DecoderBufferType;
     res->Width        = (pMipInfoList[0].TexelWidth  > 0u) ? pMipInfoList[0].TexelWidth  : 1u;
     res->Height       = (pMipInfoList[0].TexelHeight > 0u) ? pMipInfoList[0].TexelHeight : 1u;
     res->Depth        = (pMipInfoList[0].TexelDepth  > 0u) ? pMipInfoList[0].TexelDepth  : 1u;
@@ -410,100 +489,186 @@ static void CreateResourceCommon(
     }
     const UINT kSharedDdiMiscMask =
         D3D10_DDI_RESOURCE_MISC_SHARED |
-        0x100u   /* SHARED_KEYEDMUTEX */ |
-        0x800u   /* RESTRICT_SHARED_RESOURCE / SHARED_NTHANDLE */ |
-        0x1000u  /* D3D11_1DDI_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE_DRIVER */ |
-        0x20000u /* D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE */;
-    res->IsShared = ((MiscFlags & kSharedDdiMiscMask) != 0u) ? TRUE : FALSE;
+        0x100u  /* SHARED_KEYEDMUTEX */ |
+        0x800u  /* RESTRICT_SHARED_RESOURCE / SHARED_NTHANDLE */ |
+        0x1000u /* D3D11_1DDI_RESOURCE_MISC_RESTRICT_SHARED_RESOURCE_DRIVER */ |
+        0x2000u /* D3DWDDM1_3DDI_RESOURCE_MISC_CROSS_ADAPTER */;
+    BOOL isBuffer = (Dimension == D3D10DDIRESOURCE_BUFFER ||
+                     Dimension == D3D11DDIRESOURCE_BUFFEREX);
+    BOOL isPlanarYuv = (!isBuffer && Vc7UmdIsPlanarYuvFormat(Format));
+    BOOL isOptFlipPrimary = (pPrimaryDesc != NULL &&
+                             (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u);
+    BOOL isDispFlip = ((isPlanarYuv &&
+                        (MiscFlags & 0x20000u /* D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE */) != 0u) ||
+                       isOptFlipPrimary);
+    res->IsShared = (((MiscFlags & kSharedDdiMiscMask) != 0u) || isDispFlip) ? TRUE : FALSE;
+
+    BOOL hasHvs6Mpo = (Dev->Adapter != NULL &&
+                       (Dev->Adapter->Info.FeatureFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u)
+                          ? TRUE : FALSE;
+    BOOL isMpoRgbFmt = (!isBuffer &&
+                        (Format == DXGI_FORMAT_B8G8R8A8_UNORM ||
+                         Format == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                         Format == DXGI_FORMAT_B8G8R8A8_UNORM_SRGB ||
+                         Format == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+                         Format == DXGI_FORMAT_R8G8B8A8_UNORM ||
+                         Format == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB ||
+                         Format == DXGI_FORMAT_R10G10B10A2_UNORM));
+    BOOL wantHevcDpb = (isPlanarYuv &&
+                        (BindFlags & D3D11_DDI_BIND_DECODER) != 0u &&
+                        Usage != D3D10_DDI_USAGE_STAGING &&
+                        (res->ArraySize >= 2u ||
+                         pPrimaryDesc == NULL ||
+                         (BindFlags & D3D10_DDI_BIND_RENDER_TARGET) == 0u) &&
+                        Dev->Adapter != NULL &&
+                        (Dev->Adapter->Info.FeatureFlags & VC7_FEAT_HEVC_NODE1) != 0u);
+    BOOL isSrvOnlyPrivateYuv = (isPlanarYuv &&
+                                !res->IsShared &&
+                                !isOptFlipPrimary &&
+                                (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0u &&
+                                (BindFlags & D3D10_DDI_BIND_RENDER_TARGET) == 0u);
+    BOOL isExactModePrimary = (pPrimaryDesc != NULL &&
+                               pPrimaryDesc->ModeDesc.Width > 0u &&
+                               pPrimaryDesc->ModeDesc.Height > 0u &&
+                               res->Width == pPrimaryDesc->ModeDesc.Width &&
+                               res->Height == pPrimaryDesc->ModeDesc.Height);
+    BOOL isValidRgbPrimaryShape = (!isBuffer &&
+                                   isMpoRgbFmt &&
+                                   Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
+                                   !res->IsCube &&
+                                   Usage == D3D10_DDI_USAGE_DEFAULT &&
+                                   res->SampleCount == 1u &&
+                                   res->MipLevels == 1u &&
+                                   res->ArraySize == 1u &&
+                                   isExactModePrimary);
+    /* Gate RGB MPO/flip-primary eligibility strictly on isOptFlipPrimary (pPrimaryDesc != NULL)
+     * so IDXGIFactoryMedia / flip swapchains promote to MPO3 & hit the Step 2a/3 ResizeBuffers
+     * fallback ladder, while offscreen XAML DISPLAYABLE_SURFACE tiles (pPrimaryDesc == NULL)
+     * stay in Segment 2 UIF. */
+    BOOL isDisplayableRgb = (!isBuffer &&
+                             isMpoRgbFmt &&
+                             Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
+                             !res->IsCube &&
+                             Usage == D3D10_DDI_USAGE_DEFAULT &&
+                             res->SampleCount == 1u &&
+                             res->MipLevels == 1u &&
+                             res->ArraySize == 1u &&
+                             isOptFlipPrimary);
+    BOOL wantMpoOverlay = (!isBuffer &&
+                           ((isPlanarYuv && !isSrvOnlyPrivateYuv) || isDisplayableRgb) &&
+                           Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
+                           !res->IsCube &&
+                           !wantHevcDpb &&
+                           hasHvs6Mpo &&
+                           Usage == D3D10_DDI_USAGE_DEFAULT &&
+                           res->SampleCount == 1u &&
+                           res->MipLevels == 1u &&
+                           res->ArraySize <= 2u) ? TRUE : FALSE;
 
     if (pPrimaryDesc != NULL) {
-        BOOL allowPrimary = TRUE;
-        if ((pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
-            /* DirectFlip-candidate / Flip-model swapchain backbuffer:
-             * Allow scanout primary status for full-mode non-sandboxed desktop flip chains
-             * (specifically dwm.exe's SYSTEM-integrity desktop swapchain so DWM flips via
-             * SetVidPnSourceAddress at 60 Hz with zero StagingSurface readback thrash), while
-             * declining direct scanout for sub-screen windowed swapchains, AppContainer
-             * sandboxes, and Low/Untrusted-Integrity sandboxes (e.g. msedge.exe GPU process
-             * running at Low Integrity with TokenIsAppContainer == 0). */
-            static volatile LONG s_isSandboxedProcess = -1;
-            LONG isSandboxed = s_isSandboxedProcess;
-            if (isSandboxed < 0) {
-                typedef BOOL (WINAPI *PFN_GetTokenInfo)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
-                BOOL detected = FALSE;
-                HMODULE hKb = GetModuleHandleW(L"kernelbase.dll");
-                if (!hKb) {
-                    hKb = GetModuleHandleW(L"kernel32.dll");
-                }
-                if (hKb) {
-                    PFN_GetTokenInfo pfn = (PFN_GetTokenInfo)(void *)GetProcAddress(hKb, "GetTokenInformation");
-                    if (pfn) {
-                        const HANDLE hCurrToken = (HANDLE)(LONG_PTR)-4; /* GetCurrentProcessToken() (Win8+) */
-                        DWORD flagVal = 0u, retLen = 0u;
-                        if (pfn(hCurrToken, (TOKEN_INFORMATION_CLASS)29 /* TokenIsAppContainer */,
-                                &flagVal, sizeof(flagVal), &retLen) && flagVal != 0u) {
-                            detected = TRUE;
-                        }
-                        if (!detected) {
-                            ULONG_PTR labelBuf[32]; /* 256B pointer-aligned TOKEN_MANDATORY_LABEL + SID */
-                            DWORD labelLen = 0u;
-                            if (pfn(hCurrToken, (TOKEN_INFORMATION_CLASS)25 /* TokenIntegrityLevel */,
-                                    labelBuf, (DWORD)sizeof(labelBuf), &labelLen) &&
-                                labelLen >= sizeof(TOKEN_MANDATORY_LABEL)) {
-                                const TOKEN_MANDATORY_LABEL *tml = (const TOKEN_MANDATORY_LABEL *)labelBuf;
-                                const UINT8 *bufStart = (const UINT8 *)labelBuf;
-                                const UINT8 *bufEnd   = bufStart + labelLen;
-                                const UINT8 *sidPtr   = (const UINT8 *)tml->Label.Sid;
-                                if (sidPtr != NULL &&
-                                    sidPtr >= bufStart &&
-                                    (SIZE_T)(bufEnd - sidPtr) >= offsetof(SID, SubAuthority)) {
-                                    const SID *sid = (const SID *)sidPtr;
-                                    if (sid->Revision == SID_REVISION &&
-                                        sid->SubAuthorityCount >= 1u &&
-                                        (SIZE_T)(bufEnd - sidPtr) >=
-                                            offsetof(SID, SubAuthority) +
-                                            (SIZE_T)sid->SubAuthorityCount * sizeof(DWORD) &&
-                                        sid->IdentifierAuthority.Value[0] == 0u &&
-                                        sid->IdentifierAuthority.Value[1] == 0u &&
-                                        sid->IdentifierAuthority.Value[2] == 0u &&
-                                        sid->IdentifierAuthority.Value[3] == 0u &&
-                                        sid->IdentifierAuthority.Value[4] == 0u &&
-                                        sid->IdentifierAuthority.Value[5] == 16u /* SECURITY_MANDATORY_LABEL_AUTHORITY */) {
-                                        DWORD rid = sid->SubAuthority[sid->SubAuthorityCount - 1u];
-                                        if (rid < (DWORD)SECURITY_MANDATORY_MEDIUM_RID) {
-                                            detected = TRUE;
+        BOOL canBeScanoutPrimary = (isValidRgbPrimaryShape || (wantMpoOverlay && isOptFlipPrimary));
+        if (!canBeScanoutPrimary) {
+            /* D3D11 runtime auto-attaches pPrimaryDesc (often with Flags == 0) to offscreen
+             * FBOs (e.g. 4K R16G16B16A16_FLOAT / RGBA8) and NV12/P010 DPB textures on display-
+             * connected devices when MULTIPLANE_OVERLAY | DISPLAY is advertised. Keep offscreen
+             * FBOs in native GPU UIF tiling (and HEVC DPBs in SAND128); only set NO_SCANOUT
+             * when DXGI_DDI_PRIMARY_OPTIONAL (0x1) was passed. */
+            res->IsPrimary = FALSE;
+            if ((pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
+                pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
+            } else {
+                pPrimaryDesc->DriverFlags = 0u;
+            }
+        } else {
+            BOOL allowPrimary = TRUE;
+            if ((pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
+                /* DirectFlip-candidate / Flip-model / MPO swapchain backbuffer:
+                 * When HVS6 MPO3 is active, permit scanout/flip eligibility on MPO-capable RGB & YUV
+                 * swapchains (if DXGK rejects Flags.Primary=1 on a shared NT-handle or sub-screen
+                 * surface, our 3-step pfnAllocateCb ladder keeps it Linear in Segment 1 with
+                 * FlagsWddm2.Overlay=1 so DWM still promotes it to HVS6 MPO3!). */
+                static volatile LONG s_isSandboxedProcess = -1;
+                LONG isSandboxed = s_isSandboxedProcess;
+                if (isSandboxed < 0) {
+                    typedef BOOL (WINAPI *PFN_GetTokenInfo)(HANDLE, TOKEN_INFORMATION_CLASS, LPVOID, DWORD, PDWORD);
+                    BOOL detected = FALSE;
+                    HMODULE hKb = GetModuleHandleW(L"kernelbase.dll");
+                    if (!hKb) {
+                        hKb = GetModuleHandleW(L"kernel32.dll");
+                    }
+                    if (hKb) {
+                        PFN_GetTokenInfo pfn = (PFN_GetTokenInfo)(void *)GetProcAddress(hKb, "GetTokenInformation");
+                        if (pfn) {
+                            const HANDLE hCurrToken = (HANDLE)(LONG_PTR)-4; /* GetCurrentProcessToken() (Win8+) */
+                            DWORD flagVal = 0u, retLen = 0u;
+                            if (pfn(hCurrToken, (TOKEN_INFORMATION_CLASS)29 /* TokenIsAppContainer */,
+                                    &flagVal, sizeof(flagVal), &retLen) && flagVal != 0u) {
+                                detected = TRUE;
+                            }
+                            if (!detected) {
+                                ULONG_PTR labelBuf[32]; /* 256B pointer-aligned TOKEN_MANDATORY_LABEL + SID */
+                                DWORD labelLen = 0u;
+                                if (pfn(hCurrToken, (TOKEN_INFORMATION_CLASS)25 /* TokenIntegrityLevel */,
+                                        labelBuf, (DWORD)sizeof(labelBuf), &labelLen) &&
+                                    labelLen >= sizeof(TOKEN_MANDATORY_LABEL)) {
+                                    const TOKEN_MANDATORY_LABEL *tml = (const TOKEN_MANDATORY_LABEL *)labelBuf;
+                                    const UINT8 *bufStart = (const UINT8 *)labelBuf;
+                                    const UINT8 *bufEnd   = bufStart + labelLen;
+                                    const UINT8 *sidPtr   = (const UINT8 *)tml->Label.Sid;
+                                    if (sidPtr != NULL &&
+                                        sidPtr >= bufStart &&
+                                        (SIZE_T)(bufEnd - sidPtr) >= offsetof(SID, SubAuthority)) {
+                                        const SID *sid = (const SID *)sidPtr;
+                                        if (sid->Revision == SID_REVISION &&
+                                            sid->SubAuthorityCount >= 1u &&
+                                            (SIZE_T)(bufEnd - sidPtr) >=
+                                                offsetof(SID, SubAuthority) +
+                                                (SIZE_T)sid->SubAuthorityCount * sizeof(DWORD) &&
+                                            sid->IdentifierAuthority.Value[0] == 0u &&
+                                            sid->IdentifierAuthority.Value[1] == 0u &&
+                                            sid->IdentifierAuthority.Value[2] == 0u &&
+                                            sid->IdentifierAuthority.Value[3] == 0u &&
+                                            sid->IdentifierAuthority.Value[4] == 0u &&
+                                            sid->IdentifierAuthority.Value[5] == 16u /* SECURITY_MANDATORY_LABEL_AUTHORITY */) {
+                                            DWORD rid = sid->SubAuthority[sid->SubAuthorityCount - 1u];
+                                            if (rid < (DWORD)SECURITY_MANDATORY_MEDIUM_RID) {
+                                                detected = TRUE;
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
                     }
+                    isSandboxed = detected ? 1 : 0;
+                    InterlockedExchange(&s_isSandboxedProcess, isSandboxed);
                 }
-                isSandboxed = detected ? 1 : 0;
-                InterlockedExchange(&s_isSandboxedProcess, isSandboxed);
+                if (!wantMpoOverlay) {
+                    if (pPrimaryDesc->ModeDesc.Width == 0u ||
+                        pPrimaryDesc->ModeDesc.Height == 0u ||
+                        (MiscFlags & 0x800u /* SHARED_NTHANDLE */) != 0u ||
+                        isSandboxed != 0 ||
+                        res->Width != pPrimaryDesc->ModeDesc.Width ||
+                        res->Height != pPrimaryDesc->ModeDesc.Height) {
+                        allowPrimary = FALSE;
+                    }
+                }
             }
-            if (isSandboxed != 0 ||
-                pPrimaryDesc->ModeDesc.Width == 0u ||
-                pPrimaryDesc->ModeDesc.Height == 0u ||
-                res->Width != pPrimaryDesc->ModeDesc.Width ||
-                res->Height != pPrimaryDesc->ModeDesc.Height) {
-                allowPrimary = FALSE;
+            if (allowPrimary) {
+                res->IsPrimary            = TRUE;
+                res->VidPnSourceId        = (pPrimaryDesc->VidPnSourceId < 2u)
+                                                ? pPrimaryDesc->VidPnSourceId
+                                                : 0u;
+                pPrimaryDesc->DriverFlags = 0u; /* Allow scanout & multi-buffer Flip */
+            } else {
+                res->IsPrimary            = FALSE;
+                pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
             }
-        }
-        if (allowPrimary) {
-            res->IsPrimary            = TRUE;
-            res->VidPnSourceId        = pPrimaryDesc->VidPnSourceId;
-            pPrimaryDesc->DriverFlags = 0u; /* Allow scanout & multi-buffer Flip */
-        } else {
-            res->IsPrimary            = FALSE;
-            pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
         }
     } else {
         res->IsPrimary = FALSE;
     }
 
-    BOOL isBuffer = (Dimension == D3D10DDIRESOURCE_BUFFER ||
-                     Dimension == D3D11DDIRESOURCE_BUFFEREX);
     if (isBuffer) {
         if (res->Width > 0x40000000u) {
             Vc7UmdSetError(Dev, E_OUTOFMEMORY);
@@ -536,7 +701,8 @@ static void CreateResourceCommon(
     if (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) {
         allocFlags |= VC7_ALLOC_FLAG_SHADER_RESOURCE;
     }
-    if (res->IsShared) {
+    if (res->IsShared || isOptFlipPrimary ||
+        (MiscFlags & 0x20000u /* D3DWDDM2_0DDI_RESOURCE_MISC_DISPLAYABLE_SURFACE */) != 0u) {
         allocFlags |= VC7_ALLOC_FLAG_SHARED;
     }
     if (res->IsCube) {
@@ -544,14 +710,90 @@ static void CreateResourceCommon(
     }
 
     UINT64 allocBytes = 4096ull;
-    if (res->IsPrimary) {
-        /* Rule 1: Display Primary -> Segment 1 Linear WC */
-        res->IsLinear = TRUE;
+    BOOL isHevcDpb = (wantHevcDpb && !res->IsPrimary);
+    if (isHevcDpb) {
+        /* HEVC-WP5: Hardware BRCM2716 SAND128 DPB texture (4 KB Seg 2 wrapper; KMD lazily
+         * allocates ArraySize independent 64B-aligned 40-bit contiguous SAND128+ColMV slices). */
+        res->IsHevcDpb  = TRUE;
+        res->IsLinear   = TRUE;
+        res->TilingMode = VC7_TILING_SAND128;
+        res->HevcAllocSlot = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId);
+        if (res->HevcAllocSlot == 0u) {
+            res->HevcAllocSlot = (UINT32)InterlockedIncrement(&s_NextUmdHevcSlotId);
+        }
+        allocFlags |= VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+
+        UINT32 colH    = AlignUp32(res->Height, 64u);
+        UINT32 numCols = (Format == DXGI_FORMAT_P010)
+            ? ((res->Width + 95u) / 96u)
+            : ((res->Width + 127u) / 128u);
+        UINT32 lumaBytes   = numCols * 128u * colH;
+        UINT32 chromaOff   = AlignUp32(lumaBytes, 4096u);
+        UINT32 chromaBytes = numCols * 128u * (colH / 2u);
+
+        res->SandCol128StrideRows   = colH;
+        res->SandUvCol128StrideRows = colH / 2u;
+        res->RowPitch               = colH;
+        res->Plane1OffsetBytes      = chromaOff;
+        res->Plane1PitchBytes       = colH / 2u;
+        res->SandSliceBindBytes     = AlignUp32(chromaOff + chromaBytes, 4096u);
+        res->DepthPitch             = res->SandSliceBindBytes;
+        res->SizeBytes              = 4096ull;
+        res->ShadowUifSingleSlice   = TRUE;
+        res->ShadowUifCachedSlice   = 0xFFFFFFFFu;
+        allocBytes                  = 4096ull;
+    } else if (isPlanarYuv) {
+        /* Multi-plane YUV (NV12 / P010): Linear contiguous Y (H rows) + UV (H/2 rows).
+         * Non-staging ArraySize <= 2 video surfaces prefer Segment 1 (HVS6 MPO3 ready)
+         * with automatic Segment 2 fallback if Segment 1 is full. */
+        res->IsLinear   = TRUE;
+        res->TilingMode = VC7_TILING_RASTER;
+        if (Usage == D3D10_DDI_USAGE_STAGING) {
+            allocFlags |= VC7_ALLOC_FLAG_STAGING;
+            if (MapFlags & D3D10_DDI_CPU_ACCESS_READ) {
+                tier = Vc7TierCachedReadback;
+                allocFlags |= VC7_ALLOC_FLAG_CPU_READBACK;
+            }
+        } else if (res->ArraySize <= 2u && !isSrvOnlyPrivateYuv) {
+            allocFlags |= VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+        }
+        UINT32 rp = 0u, p1Off = 0u, p1Pitch = 0u, layerStride = 0u;
+        UINT64 totalYuv = 0ull;
+        Vc7UmdComputePlanarYuvLayout(Format, res->Width, res->Height, res->ArraySize,
+                                     &rp, &p1Off, &p1Pitch, &layerStride, &totalYuv);
+        res->RowPitch          = rp;
+        res->Plane1OffsetBytes = p1Off;
+        res->Plane1PitchBytes  = p1Pitch;
+        res->DepthPitch        = layerStride;
+        res->SizeBytes         = totalYuv;
+        allocBytes             = AlignUp64(totalYuv, 4096ull);
+    } else if (res->IsPrimary || wantMpoOverlay) {
+        /* Rule 1: Display Primary or Displayable MPO3 RGB SwapChain -> Segment 1 Linear WC */
+        res->IsLinear   = TRUE;
+        res->TilingMode = VC7_TILING_RASTER;
         tier = Vc7TierWriteCombined;
+        if (!res->IsPrimary) {
+            allocFlags |= VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+        }
         UINT64 totalLinear = 0ull;
         ComputeLinearSubresourceInfo(res, 0u, 0u, NULL, &res->RowPitch, &res->DepthPitch, &totalLinear);
         res->SizeBytes = totalLinear;
         allocBytes = AlignUp64(totalLinear, 4096ull);
+    } else if (isBuffer && DecoderBufferType != D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN) {
+        /* D3D11VA Decoder Buffer (PicParams / Qmatrix / SliceControl / Bitstream):
+         * Keep a cached CPU heap buffer for zero-WC-read parsing & zero-syscall Map/Unmap,
+         * backed by a tiny 4 KB Seg 2 handle wrapper so d3d11.dll lifetime stays valid. */
+        res->IsLinear   = TRUE;
+        res->SizeBytes  = (UINT64)res->Width;
+        res->RowPitch   = res->Width;
+        res->DepthPitch = res->Width;
+        res->DecoderSysBuf = (UINT8 *)HeapAlloc(
+            GetProcessHeap(), HEAP_ZERO_MEMORY, (res->Width > 0u) ? (SIZE_T)res->Width : 64u);
+        if (!res->DecoderSysBuf) {
+            Vc7UmdSetError(Dev, E_OUTOFMEMORY);
+            return;
+        }
+        allocBytes = 4096ull;
     } else if (isBuffer) {
         /* Rule 1: Linear buffer (Staging read -> Tier 3 CachedReadback, else Tier 1 WC) */
         res->IsLinear = TRUE;
@@ -615,16 +857,21 @@ static void CreateResourceCommon(
     priv->Height        = res->Height;
     priv->PitchBytes    = res->RowPitch;
     priv->Format        = Vc7UmdDxgiToD3dddiFormat(Format);
-    priv->Layout        = res->IsLinear ? 0UL : 1UL; /* 0 = Linear, 1 = Uif */
+    priv->Layout        = res->IsHevcDpb ? 2UL : (res->IsLinear ? 0UL : 1UL); /* 0 = Linear, 1 = Uif, 2 = Sand128 */
     priv->VidPnSourceId = res->VidPnSourceId;
     priv->MipLevels     = (USHORT)res->MipLevels;
     priv->ArraySize     = (USHORT)((Dimension == D3D10DDIRESOURCE_TEXTURE3D) ? res->Depth : res->ArraySize);
     priv->DxgiFormat    = (ULONG)Format;
     if (res->IsLinear) {
-        priv->TilingMode            = VC7_TILING_RASTER;
+        priv->TilingMode            = res->TilingMode;
         priv->UifPaddedHeightBlocks = 0u;
         priv->LayerStrideBytes      = res->DepthPitch;
+        priv->Plane1OffsetBytes     = res->Plane1OffsetBytes;
+        priv->Plane1PitchBytes      = res->Plane1PitchBytes;
+        priv->ColorSpace            = 0u;
+        priv->ModifierCookie        = res->IsHevcDpb ? (ULONGLONG)res->HevcAllocSlot : 0ull;
     } else {
+        res->TilingMode             = res->Layout.Slices[0].Tiling;
         priv->TilingMode            = res->Layout.Slices[0].Tiling;
         priv->UifPaddedHeightBlocks = res->Layout.Slices[0].PaddedHeightUifBlocks;
         priv->LayerStrideBytes      = res->Layout.LayerStrideBytes;
@@ -652,7 +899,104 @@ static void CreateResourceCommon(
     allocCb.PrivateDriverDataSize = sizeof(*priv);
 
     HRESULT hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
+    if ((FAILED(hr) || !allocInfo.hAllocation) && !isHevcDpb && !isBuffer &&
+        res->IsPrimary && wantMpoOverlay &&
+        pPrimaryDesc != NULL && (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
+        /* Step 2a: If DXGK rejected Flags.Primary=1 (e.g. SHARED_NTHANDLE / sub-screen surface),
+         * retry Linear Segment 1 MPO backing keeping DriverFlags=0 (scanout/MPO eligible). */
+        res->IsPrimary            = FALSE;
+        pPrimaryDesc->DriverFlags = 0u;
+        priv->Flags               = (priv->Flags & ~VC7_ALLOC_FLAG_PRIMARY) |
+                                    VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
+        UINT64 totalLinRetry = 0ull;
+        ComputeLinearSubresourceInfo(res, 0u, 0u, NULL, &res->RowPitch, &res->DepthPitch, &totalLinRetry);
+        res->SizeBytes          = totalLinRetry;
+        allocBytes              = AlignUp64(totalLinRetry, 4096ull);
+        if (allocBytes == 0ull) allocBytes = 4096ull;
+        priv->SizeBytes         = allocBytes;
+        priv->PitchBytes        = res->RowPitch;
+        priv->LayerStrideBytes  = res->DepthPitch;
+
+        memset(&allocInfo, 0, sizeof(allocInfo));
+        allocInfo.pPrivateDriverData    = priv;
+        allocInfo.PrivateDriverDataSize = sizeof(*priv);
+        memset(&allocCb, 0, sizeof(allocCb));
+        allocCb.hResource             = hRTResource.handle;
+        allocCb.NumAllocations        = 1;
+        allocCb.pAllocationInfo2      = &allocInfo;
+        allocCb.pPrivateDriverData    = priv;
+        allocCb.PrivateDriverDataSize = sizeof(*priv);
+        hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
+
+        if (FAILED(hr) || !allocInfo.hAllocation) {
+            /* Step 2b: Retry Segment 1 Linear with NO_SCANOUT if D3D11 requires Flags.Primary=1 for DriverFlags=0 */
+            pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
+            memset(&allocInfo, 0, sizeof(allocInfo));
+            allocInfo.pPrivateDriverData    = priv;
+            allocInfo.PrivateDriverDataSize = sizeof(*priv);
+            memset(&allocCb, 0, sizeof(allocCb));
+            allocCb.hResource             = hRTResource.handle;
+            allocCb.NumAllocations        = 1;
+            allocCb.pAllocationInfo2      = &allocInfo;
+            allocCb.pPrivateDriverData    = priv;
+            allocCb.PrivateDriverDataSize = sizeof(*priv);
+            hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
+        }
+    }
+    if ((FAILED(hr) || !allocInfo.hAllocation) && !isHevcDpb && !isBuffer &&
+        ((priv->Flags & (VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT)) != 0u &&
+         (isPlanarYuv || wantMpoOverlay ||
+          (res->IsPrimary && pPrimaryDesc != NULL && (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u)))) {
+        /* Step 3: Automatic Segment 2 fallback when Segment 1 contiguous carveout is full */
+        res->IsPrimary = FALSE;
+        if (pPrimaryDesc != NULL && (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
+            pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
+        }
+        priv->Flags &= ~(VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT);
+
+        BOOL layoutOk = TRUE;
+        if (!isPlanarYuv) {
+            BOOL is3D = (Dimension == D3D10DDIRESOURCE_TEXTURE3D) ? TRUE : FALSE;
+            res->IsLinear = FALSE;
+            if (!Vc7V3dComputeImageLayout3DMsaa(
+                    res->Width, res->Height, res->Depth, res->MipLevels,
+                    res->ArraySize, res->IsCube ? true : false,
+                    is3D ? true : false, res->SampleCount,
+                    res->InternalFormat, true, &res->Layout)) {
+                layoutOk = FALSE;
+            } else {
+                res->RowPitch               = res->Layout.Slices[0].Stride;
+                res->DepthPitch             = is3D ? res->Layout.Slices[0].SizeBytes : res->Layout.LayerStrideBytes;
+                res->SizeBytes              = (UINT64)res->Layout.TotalBytes;
+                res->TilingMode             = res->Layout.Slices[0].Tiling;
+                allocBytes                  = AlignUp64(res->SizeBytes, 4096ull);
+                if (allocBytes == 0ull) allocBytes = 4096ull;
+                priv->SizeBytes             = allocBytes;
+                priv->PitchBytes            = res->RowPitch;
+                priv->Layout                = 1UL; /* Uif */
+                priv->TilingMode            = res->TilingMode;
+                priv->UifPaddedHeightBlocks = res->Layout.Slices[0].PaddedHeightUifBlocks;
+                priv->LayerStrideBytes      = res->Layout.LayerStrideBytes;
+            }
+        }
+        if (layoutOk) {
+            memset(&allocInfo, 0, sizeof(allocInfo));
+            allocInfo.pPrivateDriverData    = priv;
+            allocInfo.PrivateDriverDataSize = sizeof(*priv);
+            memset(&allocCb, 0, sizeof(allocCb));
+            allocCb.hResource             = hRTResource.handle;
+            allocCb.NumAllocations        = 1;
+            allocCb.pAllocationInfo2      = &allocInfo;
+            allocCb.pPrivateDriverData    = priv;
+            allocCb.PrivateDriverDataSize = sizeof(*priv);
+            hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
+        }
+    }
     if (FAILED(hr) || !allocInfo.hAllocation) {
+        if (res->DecoderSysBuf) {
+            HeapFree(GetProcessHeap(), 0, res->DecoderSysBuf);
+            res->DecoderSysBuf = NULL;
+        }
         Vc7UmdSetError(Dev, FAILED(hr) ? hr : E_OUTOFMEMORY);
         return;
     }
@@ -660,13 +1004,79 @@ static void CreateResourceCommon(
     res->hKMResource = allocCb.hKMResource;
 
     hr = MakeResidentAndMapBo(Dev, allocInfo.hAllocation, allocBytes, tier, &res->Bo);
+    if (FAILED(hr) && !isHevcDpb && !isBuffer &&
+        (priv->Flags & (VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT)) != 0u &&
+        (isPlanarYuv || wantMpoOverlay ||
+         (res->IsPrimary && pPrimaryDesc != NULL && (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u))) {
+        /* Segment 1 residency exhausted at MakeResident time -> fall back cleanly to Segment 2 */
+        DestroyResourceAllocation(Dev, res);
+        res->hKMResource = 0;
+        res->IsPrimary   = FALSE;
+        if (pPrimaryDesc != NULL && (pPrimaryDesc->Flags & 0x1u /* DXGI_DDI_PRIMARY_OPTIONAL */) != 0u) {
+            pPrimaryDesc->DriverFlags = 0x1u; /* DXGI_DDI_PRIMARY_DRIVER_FLAG_NO_SCANOUT */
+        }
+        priv->Flags &= ~(VC7_ALLOC_FLAG_PRIMARY | VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT);
+        BOOL layoutOk2 = TRUE;
+        if (!isPlanarYuv) {
+            BOOL is3D = (Dimension == D3D10DDIRESOURCE_TEXTURE3D) ? TRUE : FALSE;
+            res->IsLinear = FALSE;
+            if (!Vc7V3dComputeImageLayout3DMsaa(
+                    res->Width, res->Height, res->Depth, res->MipLevels,
+                    res->ArraySize, res->IsCube ? true : false,
+                    is3D ? true : false, res->SampleCount,
+                    res->InternalFormat, true, &res->Layout)) {
+                layoutOk2 = FALSE;
+            } else {
+                res->RowPitch               = res->Layout.Slices[0].Stride;
+                res->DepthPitch             = is3D ? res->Layout.Slices[0].SizeBytes : res->Layout.LayerStrideBytes;
+                res->SizeBytes              = (UINT64)res->Layout.TotalBytes;
+                res->TilingMode             = res->Layout.Slices[0].Tiling;
+                allocBytes                  = AlignUp64(res->SizeBytes, 4096ull);
+                if (allocBytes == 0ull) allocBytes = 4096ull;
+                priv->SizeBytes             = allocBytes;
+                priv->PitchBytes            = res->RowPitch;
+                priv->Layout                = 1UL;
+                priv->TilingMode            = res->TilingMode;
+                priv->UifPaddedHeightBlocks = res->Layout.Slices[0].PaddedHeightUifBlocks;
+                priv->LayerStrideBytes      = res->Layout.LayerStrideBytes;
+            }
+        }
+        if (layoutOk2) {
+            memset(&allocInfo, 0, sizeof(allocInfo));
+            allocInfo.pPrivateDriverData    = priv;
+            allocInfo.PrivateDriverDataSize = sizeof(*priv);
+            memset(&allocCb, 0, sizeof(allocCb));
+            allocCb.hResource             = hRTResource.handle;
+            allocCb.NumAllocations        = 1;
+            allocCb.pAllocationInfo2      = &allocInfo;
+            allocCb.pPrivateDriverData    = priv;
+            allocCb.PrivateDriverDataSize = sizeof(*priv);
+            hr = Dev->KTCallbacks.pfnAllocateCb(Dev->hRTDevice.handle, &allocCb);
+            if (SUCCEEDED(hr) && allocInfo.hAllocation) {
+                res->hKMResource = allocCb.hKMResource;
+                hr = MakeResidentAndMapBo(Dev, allocInfo.hAllocation, allocBytes, tier, &res->Bo);
+            } else if (SUCCEEDED(hr)) {
+                hr = E_OUTOFMEMORY;
+            }
+        }
+    }
     if (FAILED(hr)) {
+        if (res->DecoderSysBuf) {
+            HeapFree(GetProcessHeap(), 0, res->DecoderSysBuf);
+            res->DecoderSysBuf = NULL;
+        }
         DestroyResourceAllocation(Dev, res);
         Vc7UmdSetError(Dev, hr);
         return;
     }
 
     res->ActiveGpuVa = res->Bo.GpuVa;
+    if (tier == Vc7TierCachedReadback) {
+        res->CpuCacheDirty = TRUE;
+    }
+    if (res->IsHevcDpb) {
+        LinkHevcDpbResource(Dev, res);
+    }
 
     /* Separate S8 stencil UIF plane for D32_FLOAT_S8X24_UINT / R32G8X24_TYPELESS */
     if (!res->IsLinear && res->InternalFormat == VC7_FMT_D32_FLOAT_S8X24_UINT) {
@@ -695,16 +1105,34 @@ static void CreateResourceCommon(
 
     /* Upload pInitialDataUP if supplied */
     if (pInitialDataUP != NULL) {
+        VC7_UMD_BO tmpInitBo;
+        memset(&tmpInitBo, 0, sizeof(tmpInitBo));
+        BOOL useTmpTfu = FALSE;
+        VOID *uploadCpuPtr = NULL;
+
         hr = LockResourceBo(Dev, &res->Bo, FALSE);
-        if (FAILED(hr)) {
+        if (SUCCEEDED(hr) && res->Bo.CpuPtr) {
+            uploadCpuPtr = res->Bo.CpuPtr;
+        } else if (!isBuffer && res->IsLinear && (allocBytes & 3ull) == 0ull) {
+            /* Shareable Segment-1 surfaces have CpuVisible=0; stage into Seg2 WC + GPU TFU DMA */
+            hr = Vc7UmdBoCreate(Dev, allocBytes, Vc7TierWriteCombined, 0u, TRUE, TRUE, &tmpInitBo);
+            if (SUCCEEDED(hr) && tmpInitBo.CpuPtr) {
+                uploadCpuPtr = tmpInitBo.CpuPtr;
+                useTmpTfu    = TRUE;
+            }
+        }
+        if (FAILED(hr) || !uploadCpuPtr) {
+            if (tmpInitBo.hAllocation) {
+                Vc7UmdBoDestroy(Dev, &tmpInitBo);
+            }
             DestroyResourceAllocation(Dev, res);
-            Vc7UmdSetError(Dev, hr);
+            Vc7UmdSetError(Dev, FAILED(hr) ? hr : E_FAIL);
             return;
         }
 
         if (isBuffer) {
             if (pInitialDataUP[0].pSysMem && res->SizeBytes > 0) {
-                memcpy(res->Bo.CpuPtr, pInitialDataUP[0].pSysMem, (size_t)res->SizeBytes);
+                memcpy(uploadCpuPtr, pInitialDataUP[0].pSysMem, (size_t)res->SizeBytes);
                 if ((BindFlags & D3D10_DDI_BIND_CONSTANT_BUFFER) != 0u && res->SizeBytes <= 65536ull) {
                     res->CbShadow = (UINT8 *)HeapAlloc(GetProcessHeap(), 0, (SIZE_T)res->SizeBytes);
                     if (res->CbShadow) {
@@ -726,7 +1154,7 @@ static void CreateResourceCommon(
                         const UINT8 *sliceSrc = (const UINT8 *)up->pSysMem + (SIZE_T)z * slicePitch;
                         if (res->BcFormat != (VC7_BC_FORMAT)0) {
                             if (!Vc7V3dTranscodeBcToTiledUif(
-                                    res->Bo.CpuPtr, &res->Layout, mip, z,
+                                    uploadCpuPtr, &res->Layout, mip, z,
                                     res->BcFormat, sliceSrc, up->SysMemPitch)) {
                                 UnlockResourceBo(Dev, &res->Bo);
                                 DestroyResourceAllocation(Dev, res);
@@ -735,7 +1163,7 @@ static void CreateResourceCommon(
                             }
                         } else {
                             Vc7V3dUploadTiledLayer(
-                                res->Bo.CpuPtr, &res->Layout, mip, z,
+                                uploadCpuPtr, &res->Layout, mip, z,
                                 sliceSrc, up->SysMemPitch);
                         }
                     }
@@ -751,7 +1179,7 @@ static void CreateResourceCommon(
                         }
                         if (res->BcFormat != (VC7_BC_FORMAT)0) {
                             if (!Vc7V3dTranscodeBcToTiledUif(
-                                    res->Bo.CpuPtr, &res->Layout, mip, layer,
+                                    uploadCpuPtr, &res->Layout, mip, layer,
                                     res->BcFormat, up->pSysMem, up->SysMemPitch)) {
                                 UnlockResourceBo(Dev, &res->Bo);
                                 DestroyResourceAllocation(Dev, res);
@@ -760,7 +1188,7 @@ static void CreateResourceCommon(
                             }
                         } else {
                             Vc7V3dUploadTiledLayer(
-                                res->Bo.CpuPtr, &res->Layout, mip, layer,
+                                uploadCpuPtr, &res->Layout, mip, layer,
                                 up->pSysMem, up->SysMemPitch);
                         }
                     }
@@ -787,13 +1215,14 @@ static void CreateResourceCommon(
                     UINT32 mw = MinifyDim(res->Width, mip);
                     UINT32 mh = MinifyDim(res->Height, mip);
                     UINT32 md = is3D ? MinifyDim(res->Depth, mip) : 1u;
-                    UINT32 rows = isBc ? ((mh + 3u) / 4u) : mh;
+                    UINT32 rows = isBc ? ((mh + 3u) / 4u)
+                                       : (isPlanarYuv ? (mh + (mh + 1u) / 2u) : mh);
                     UINT32 copyRowBytes = isBc ? (((mw + 3u) / 4u) * blockBytes) : (mw * bpp);
                     UINT32 srcPitch = (up->SysMemPitch >= copyRowBytes) ? up->SysMemPitch : copyRowBytes;
                     UINT32 minSliceBytes = srcPitch * rows;
                     UINT32 srcSlicePitch = (up->SysMemSlicePitch >= minSliceBytes) ? up->SysMemSlicePitch : minSliceBytes;
                     for (UINT32 z = 0u; z < md; ++z) {
-                        UINT8 *dstBase = (UINT8 *)res->Bo.CpuPtr + subOff + (SIZE_T)z * dstDepthPitch;
+                        UINT8 *dstBase = (UINT8 *)uploadCpuPtr + subOff + (SIZE_T)z * dstDepthPitch;
                         const UINT8 *srcBase = (const UINT8 *)up->pSysMem + (SIZE_T)z * srcSlicePitch;
                         for (UINT32 y = 0u; y < rows; ++y) {
                             memcpy(dstBase + (SIZE_T)y * dstPitch,
@@ -806,7 +1235,42 @@ static void CreateResourceCommon(
         }
 
         ResourceWcBarrier();
-        UnlockResourceBo(Dev, &res->Bo);
+        if (useTmpTfu) {
+            UINT64 remDwords = allocBytes / 4ull;
+            UINT64 off = 0ull;
+            HRESULT hrTfu = S_OK;
+            while (remDwords > 0ull) {
+                UINT32 w = (remDwords >= 1024ull) ? 1024u : (UINT32)remDwords;
+                UINT32 h = (remDwords >= 1024ull) ? (UINT32)(remDwords / 1024ull) : 1u;
+                if (h > 4096u) h = 4096u;
+                VC7_CMD_PACKET pkt;
+                memset(&pkt, 0, sizeof(pkt));
+                pkt.Opcode                  = Vc7CmdTfuBlit;
+                pkt.SizeBytes               = sizeof(pkt);
+                pkt.u.TfuBlit.SrcGpuVa      = tmpInitBo.GpuVa + off;
+                pkt.u.TfuBlit.DstGpuVa      = res->Bo.GpuVa + off;
+                pkt.u.TfuBlit.WidthPx       = w;
+                pkt.u.TfuBlit.HeightPx      = h;
+                pkt.u.TfuBlit.SrcPitchBytes = w * 4u;
+                pkt.u.TfuBlit.DstPitchBytes = w * 4u;
+                hrTfu = Vc7UmdAppendPacket(Dev, &pkt);
+                if (FAILED(hrTfu)) break;
+                UINT64 moved = (UINT64)w * (UINT64)h;
+                off       += moved * 4ull;
+                remDwords -= moved;
+            }
+            if (SUCCEEDED(hrTfu)) {
+                hrTfu = Vc7UmdFlushCommandStream(Dev, TRUE);
+            }
+            Vc7UmdBoDestroy(Dev, &tmpInitBo);
+            if (FAILED(hrTfu)) {
+                DestroyResourceAllocation(Dev, res);
+                Vc7UmdSetError(Dev, hrTfu);
+                return;
+            }
+        } else {
+            UnlockResourceBo(Dev, &res->Bo);
+        }
         if (res->InternalFormat == VC7_FMT_D24_UNORM_S8_UINT || res->HasSeparateStencil) {
             res->StencilNonZero = TRUE;
         }
@@ -878,6 +1342,22 @@ static void CreateSrvCommon(
     srv->MipLevels       = mipCount;
     srv->FirstArraySlice = firstLayer;
     srv->ArraySize       = layerCount;
+
+    if (Vc7UmdIsPlanarYuvFormat(res->DxgiFormat)) {
+        /* Planar NV12/P010 SRV: R8_UNORM / R16_UNORM -> Plane 0 (Luma),
+         * R8G8_UNORM / R16G16_UNORM -> Plane 1 (Chroma UV at Plane1OffsetBytes). */
+        if (srv->ViewFormat == DXGI_FORMAT_R8G8_UNORM ||
+            srv->ViewFormat == DXGI_FORMAT_R8G8_UINT ||
+            srv->ViewFormat == DXGI_FORMAT_R16G16_UNORM ||
+            srv->ViewFormat == DXGI_FORMAT_R16G16_UINT) {
+            srv->PlaneIndex = 1u;
+        } else {
+            srv->PlaneIndex = 0u;
+        }
+        srv->NeedsLinearShadow = TRUE;
+        srv->TexStateValid     = FALSE;
+        return;
+    }
 
     if (res->IsLinear) {
         /* Rule 3: SRV on Linear surface -> lazily resolved via UIF shadow BO in WP3 */
@@ -960,10 +1440,29 @@ static void CreateRtvCommon(
     rtv->Width           = MinifyDim(res->Width, rtv->MipSlice);
     rtv->Height          = MinifyDim(res->Height, rtv->MipSlice);
 
-    if (res->IsLinear) {
+    if (Vc7UmdIsPlanarYuvFormat(res->DxgiFormat)) {
+        /* Planar NV12/P010 RTV: Plane 0 (Luma WxH) or Plane 1 (Chroma W/2 x H/2) */
+        UINT64 sliceBase = (UINT64)rtv->FirstArraySlice * (UINT64)res->DepthPitch;
+        if (rtv->ViewFormat == DXGI_FORMAT_R8G8_UNORM ||
+            rtv->ViewFormat == DXGI_FORMAT_R8G8_UINT ||
+            rtv->ViewFormat == DXGI_FORMAT_R16G16_UNORM ||
+            rtv->ViewFormat == DXGI_FORMAT_R16G16_UINT) {
+            rtv->PlaneIndex       = 1u;
+            rtv->Width            = (rtv->Width + 1u) / 2u;
+            rtv->Height           = (rtv->Height + 1u) / 2u;
+            rtv->RowPitch         = res->Plane1PitchBytes;
+            rtv->SliceOffsetBytes = (UINT32)(sliceBase + (UINT64)res->Plane1OffsetBytes);
+        } else {
+            rtv->PlaneIndex       = 0u;
+            rtv->RowPitch         = res->RowPitch;
+            rtv->SliceOffsetBytes = (UINT32)sliceBase;
+        }
+    } else if (res->IsLinear) {
         UINT64 off = 0ull;
-        ComputeLinearSubresourceInfo(res, rtv->MipSlice, rtv->FirstArraySlice, &off, NULL, NULL, NULL);
+        UINT32 rp  = 0u;
+        ComputeLinearSubresourceInfo(res, rtv->MipSlice, rtv->FirstArraySlice, &off, &rp, NULL, NULL);
         rtv->SliceOffsetBytes = (UINT32)off;
+        rtv->RowPitch         = rp;
     } else {
         UINT32 layerStride = res->Layout.Is3D
             ? res->Layout.Slices[rtv->MipSlice].SizeBytes
@@ -1270,9 +1769,49 @@ extern "C" VC7_PIXEL_FORMAT Vc7UmdDxgiToPixelFormat(
     case DXGI_FORMAT_BC3_UNORM_SRGB:
         if (OutBc) { *OutBc = VC7_BC3_UNORM; }
         return VC7_FMT_R8G8B8A8_SRGB;
+    case DXGI_FORMAT_NV12:
+        return VC7_FMT_R8_UNORM;
+    case DXGI_FORMAT_P010:
+        return VC7_FMT_R16_UNORM;
     default:
         return VC7_FMT_UNKNOWN;
     }
+}
+
+extern "C" BOOL Vc7UmdIsPlanarYuvFormat(DXGI_FORMAT Fmt)
+{
+    return (Fmt == DXGI_FORMAT_NV12 || Fmt == DXGI_FORMAT_P010) ? TRUE : FALSE;
+}
+
+extern "C" VOID Vc7UmdComputePlanarYuvLayout(
+    DXGI_FORMAT Fmt,
+    UINT32 Width,
+    UINT32 Height,
+    UINT32 ArraySize,
+    UINT32 *OutRowPitch,
+    UINT32 *OutPlane1Offset,
+    UINT32 *OutPlane1Pitch,
+    UINT32 *OutLayerStride,
+    UINT64 *OutTotalBytes)
+{
+    UINT32 w = (Width > 0u) ? Width : 2u;
+    UINT32 h = (Height > 0u) ? Height : 2u;
+    UINT32 layers = (ArraySize > 0u) ? ArraySize : 1u;
+    UINT32 plane0Bpp = (Fmt == DXGI_FORMAT_P010) ? 2u : 1u;
+    /* 128-byte pitch alignment satisfies 64B HVS6 linear pitch AND guarantees
+     * enough row width for synthetic 128B-column SAND128 frames at any width. */
+    UINT32 rowPitch = AlignUp32(w * plane0Bpp, 128u);
+    UINT32 chromaH  = (h + 1u) / 2u;
+    UINT32 plane1Off = rowPitch * h; /* Exact D3D11 Map() NV12/P010 contract */
+    UINT32 sliceBytes = rowPitch * (h + chromaH);
+    UINT32 layerStride = AlignUp32(sliceBytes, 64u);
+    UINT64 total = (UINT64)layerStride * (UINT64)layers;
+
+    if (OutRowPitch)     { *OutRowPitch     = rowPitch; }
+    if (OutPlane1Offset) { *OutPlane1Offset = plane1Off; }
+    if (OutPlane1Pitch)  { *OutPlane1Pitch  = rowPitch; }
+    if (OutLayerStride)  { *OutLayerStride  = layerStride; }
+    if (OutTotalBytes)   { *OutTotalBytes   = total; }
 }
 
 extern "C" UINT32 Vc7UmdDxgiFormatBpp(DXGI_FORMAT Fmt)
@@ -1284,6 +1823,7 @@ extern "C" UINT32 Vc7UmdDxgiFormatBpp(DXGI_FORMAT Fmt)
     case DXGI_FORMAT_R8_SINT:
     case DXGI_FORMAT_R8_TYPELESS:
     case DXGI_FORMAT_A8_UNORM:
+    case DXGI_FORMAT_NV12:
         return 1u;
     case DXGI_FORMAT_R8G8_UNORM:
     case DXGI_FORMAT_R8G8_SNORM:
@@ -1300,6 +1840,7 @@ extern "C" UINT32 Vc7UmdDxgiFormatBpp(DXGI_FORMAT Fmt)
     case DXGI_FORMAT_B5G6R5_UNORM:
     case DXGI_FORMAT_B5G5R5A1_UNORM:
     case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_P010:
         return 2u;
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
@@ -1453,12 +1994,16 @@ extern "C" ULONG Vc7UmdDxgiToD3dddiFormat(DXGI_FORMAT Fmt)
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
     case DXGI_FORMAT_R32G8X24_TYPELESS:       return (ULONG)D3DDDIFMT_D32F_LOCKABLE;
     case DXGI_FORMAT_B4G4R4A4_UNORM:          return (ULONG)D3DDDIFMT_A4R4G4B4;
+    case DXGI_FORMAT_NV12:                    return 0x3231564EUL; /* MAKEFOURCC('N','V','1','2') */
+    case DXGI_FORMAT_P010:                    return 0x30313050UL; /* MAKEFOURCC('P','0','1','0') */
     default:                                  return (ULONG)D3DDDIFMT_A8R8G8B8;
     }
 }
 
 extern "C" DXGI_FORMAT Vc7UmdD3dddiToDxgiFormat(ULONG D3dddiFmt)
 {
+    if (D3dddiFmt == 0x3231564EUL) { return DXGI_FORMAT_NV12; }
+    if (D3dddiFmt == 0x30313050UL) { return DXGI_FORMAT_P010; }
     switch ((D3DDDIFORMAT)D3dddiFmt) {
     case D3DDDIFMT_A8R8G8B8:       return DXGI_FORMAT_B8G8R8A8_UNORM;
     case D3DDDIFMT_X8R8G8B8:       return DXGI_FORMAT_B8G8R8X8_UNORM;
@@ -1484,10 +2029,12 @@ extern "C" DXGI_FORMAT Vc7UmdD3dddiToDxgiFormat(ULONG D3dddiFmt)
 extern "C" VOID APIENTRY Vc7CheckFormatSupport(
     D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, _Out_ UINT *pFormatCaps)
 {
-    (void)hDevice;
     if (!pFormatCaps) {
         return;
     }
+    VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
+    UINT32 featFlags = (dev && dev->Magic == VC7_UMD_DEVICE_MAGIC && dev->Adapter)
+        ? dev->Adapter->Info.FeatureFlags : 0u;
 
     const UINT kFullRtBlend =
         D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
@@ -1495,6 +2042,9 @@ extern "C" VOID APIENTRY Vc7CheckFormatSupport(
         D3D10_DDI_FORMAT_SUPPORT_BLENDABLE |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_RENDERTARGET |
         D3D10_DDI_FORMAT_SUPPORT_MULTISAMPLE_LOAD;
+    const UINT kVpIo =
+        D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_INPUT |
+        D3D11_1DDI_FORMAT_SUPPORT_VIDEO_PROCESSOR_OUTPUT;
     const UINT kFloat32Rt =
         D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
         D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
@@ -1507,12 +2057,21 @@ extern "C" VOID APIENTRY Vc7CheckFormatSupport(
 
     UINT caps = 0u;
     switch (Format) {
-    /* Full 2D + Cube + Mip + RenderTarget + Blendable + 4x MSAA + VB/Buffer */
+    /* Full 2D + Cube + Mip + RenderTarget + Blendable + 4x MSAA + VB/Buffer + VideoProcessor I/O */
     case DXGI_FORMAT_B8G8R8A8_UNORM:
     case DXGI_FORMAT_R8G8B8A8_UNORM:
+        caps = kFullRtBlend | kVpIo |
+               D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
+               D3D11_1DDI_FORMAT_SUPPORT_BUFFER |
+               D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        if ((featFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+        }
+        break;
+
     case DXGI_FORMAT_R16G16B16A16_FLOAT:
     case DXGI_FORMAT_R10G10B10A2_UNORM:
-        caps = kFullRtBlend |
+        caps = kFullRtBlend | kVpIo |
                D3D11_1DDI_FORMAT_SUPPORT_VERTEX_BUFFER |
                D3D11_1DDI_FORMAT_SUPPORT_BUFFER;
         break;
@@ -1522,7 +2081,25 @@ extern "C" VOID APIENTRY Vc7CheckFormatSupport(
     case DXGI_FORMAT_B8G8R8X8_UNORM:
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
     case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        caps = kFullRtBlend;
+        caps = kFullRtBlend | kVpIo | D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        if ((featFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY;
+        }
+        break;
+
+    /* Planar YUV 4:2:0 8-bit (NV12) & 10-bit (P010) */
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:
+        caps = D3D10_DDI_FORMAT_SUPPORT_SHADER_SAMPLE |
+               D3D10_DDI_FORMAT_SUPPORT_RENDERTARGET |
+               kVpIo;
+        if ((featFlags & VC7_FEAT_HEVC_NODE1) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_DECODER_OUTPUT;
+        }
+        if ((featFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0u) {
+            caps |= D3D11_1DDI_FORMAT_SUPPORT_MULTIPLANE_OVERLAY |
+                    D3D11_1DDI_FORMAT_SUPPORT_DISPLAY;
+        }
         break;
 
     /* Mandatory FL 10_1 UNORM / SNORM / FP16 blendable + 4x MSAA + VB/Buffer formats */
@@ -1829,6 +2406,7 @@ extern "C" VOID APIENTRY Vc7CreateResource11(
         pCreateResource->SampleDesc.Count,
         pCreateResource->pPrimaryDesc,
         pCreateResource->ByteStride,
+        pCreateResource->DecoderBufferType,
         hResource,
         hRTResource);
 }
@@ -1865,6 +2443,7 @@ extern "C" VOID APIENTRY Vc7CreateResource10(
         pCreateResource->SampleDesc.Count,
         pCreateResource->pPrimaryDesc,
         0u,
+        D3D11_1DDI_VIDEO_DECODER_BUFFER_UNKNOWN,
         hResource,
         hRTResource);
 }
@@ -1932,7 +2511,10 @@ extern "C" VOID APIENTRY Vc7OpenResource(
     res->IsOpened      = TRUE;
     res->IsPrimary     = ((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0u) ? TRUE : FALSE;
     res->IsCube        = ((priv.Flags & VC7_ALLOC_FLAG_CUBEMAP) != 0u) ? TRUE : FALSE;
-    res->IsLinear      = (priv.Layout == 0u) ? TRUE : FALSE;
+    res->IsLinear      = (priv.Layout == 0u || priv.Layout == 2u ||
+                          Vc7UmdIsPlanarYuvFormat(isV2 && priv.DxgiFormat != 0u
+                              ? (DXGI_FORMAT)priv.DxgiFormat
+                              : Vc7UmdD3dddiToDxgiFormat(priv.Format))) ? TRUE : FALSE;
     res->Usage         = D3D10_DDI_USAGE_DEFAULT;
     res->MiscFlags     = D3D10_DDI_RESOURCE_MISC_SHARED;
     res->VidPnSourceId = priv.VidPnSourceId;
@@ -1970,15 +2552,49 @@ extern "C" VOID APIENTRY Vc7OpenResource(
             Vc7UmdSetError(dev, E_FAIL);
             return;
         }
+        res->TilingMode = res->Layout.Slices[0].Tiling;
         res->RowPitch   = res->Layout.Slices[0].Stride;
         res->DepthPitch = res->Layout.LayerStrideBytes;
         res->SizeBytes  = (UINT64)res->Layout.TotalBytes;
     } else {
+        res->TilingMode = isV2 ? priv.TilingMode : VC7_TILING_RASTER;
         res->RowPitch   = priv.PitchBytes;
-        res->DepthPitch = (isV2 && priv.LayerStrideBytes > 0u)
-            ? priv.LayerStrideBytes
-            : (priv.PitchBytes * res->Height);
-        res->SizeBytes  = priv.SizeBytes;
+        if (Vc7UmdIsPlanarYuvFormat(res->DxgiFormat)) {
+            UINT32 defRp = 0u, defP1Off = 0u, defP1Pitch = 0u, defLayerStride = 0u;
+            UINT64 defTotal = 0ull;
+            Vc7UmdComputePlanarYuvLayout(res->DxgiFormat, res->Width, res->Height, res->ArraySize,
+                                         &defRp, &defP1Off, &defP1Pitch, &defLayerStride, &defTotal);
+            if (res->RowPitch == 0u) {
+                res->RowPitch = defRp;
+            }
+            res->Plane1OffsetBytes = (isV2 && priv.Plane1OffsetBytes > 0u) ? priv.Plane1OffsetBytes : defP1Off;
+            res->Plane1PitchBytes  = (isV2 && priv.Plane1PitchBytes  > 0u) ? priv.Plane1PitchBytes  : defP1Pitch;
+            res->DepthPitch        = (isV2 && priv.LayerStrideBytes  > 0u) ? priv.LayerStrideBytes  : defLayerStride;
+            res->SizeBytes         = (priv.SizeBytes > 0ull) ? priv.SizeBytes : defTotal;
+            if (res->TilingMode == VC7_TILING_SAND128) {
+                UINT32 colH = (isV2 && priv.PitchBytes > 0u) ? priv.PitchBytes : AlignUp32(res->Height, 16u);
+                UINT32 numCols = (res->DxgiFormat == DXGI_FORMAT_P010)
+                    ? ((res->Width + 95u) / 96u)
+                    : ((res->Width + 127u) / 128u);
+                res->SandCol128StrideRows   = colH;
+                res->SandUvCol128StrideRows = colH / 2u;
+                res->Plane1OffsetBytes      = (isV2 && priv.Plane1OffsetBytes > 0u)
+                    ? priv.Plane1OffsetBytes
+                    : AlignUp32(numCols * 128u * colH, 64u);
+                res->SandSliceBindBytes     = AlignUp32(res->Plane1OffsetBytes + numCols * 128u * (colH / 2u), 4096u);
+                if (isV2 && priv.ModifierCookie != 0ull) {
+                    res->IsHevcDpb            = TRUE;
+                    res->HevcAllocSlot        = (UINT32)priv.ModifierCookie;
+                    res->ShadowUifSingleSlice = TRUE;
+                    res->ShadowUifCachedSlice = 0xFFFFFFFFu;
+                }
+            }
+        } else {
+            res->DepthPitch = (isV2 && priv.LayerStrideBytes > 0u)
+                ? priv.LayerStrideBytes
+                : (priv.PitchBytes * res->Height);
+            res->SizeBytes  = priv.SizeBytes;
+        }
     }
 
     UINT64 alignedBytes = AlignUp64((priv.SizeBytes > 0ull) ? priv.SizeBytes : res->SizeBytes, 4096ull);
@@ -2051,12 +2667,32 @@ extern "C" VOID APIENTRY Vc7DestroyResource(D3D10DDI_HDEVICE hDevice, D3D10DDI_H
         HeapFree(GetProcessHeap(), 0, res->CbShadow);
         res->CbShadow = NULL;
     }
+    if (res->DecoderSysBuf) {
+        HeapFree(GetProcessHeap(), 0, res->DecoderSysBuf);
+        res->DecoderSysBuf = NULL;
+    }
 
-    /* Wait for any pending GPU work referencing this resource before unmapping/deallocating */
+    /* Wait for any pending Node 1 (HEVC) or Node 0 (V3D) GPU work referencing this resource */
+    BOOL waitedGpu = FALSE;
+    if (res->IsHevcDpb) {
+        (void)Vc7UmdFlushCommandStream(dev, TRUE);
+        waitedGpu = TRUE;
+    }
+    if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
+        (void)Vc7UmdWaitHevcFenceCpu(dev, res, 0xFFFFFFFFu);
+        waitedGpu = TRUE;
+    }
+    if (res->IsHevcDpb) {
+        UnlinkHevcDpbResource(dev, res);
+    }
     UINT64 waitFence = (res->LastWriteFence > res->LastReadFence)
         ? res->LastWriteFence : res->LastReadFence;
     if (waitFence > 0ull) {
         (void)Vc7UmdWaitFenceValue(dev, waitFence);
+        waitedGpu = TRUE;
+    }
+    if (waitedGpu) {
+        Sleep(1);
     }
 
     DestroyResourceAllocation(dev, res);
@@ -2076,6 +2712,46 @@ extern "C" VOID APIENTRY Vc7SetResourceMinLod(
 /* =========================================================================
  * ResourceMap / ResourceUnmap & Zero-Syscall DYNAMIC DISCARD Fast Path
  * ========================================================================= */
+
+extern "C" HRESULT Vc7UmdMaintainStagingCache(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res || !Dev->Adapter || !Dev->KTCallbacks.pfnEscapeCb) {
+        return E_INVALIDARG;
+    }
+    if (Res->Bo.Tier != Vc7TierCachedReadback || Res->Bo.SizeBytes == 0ull) {
+        return S_OK;
+    }
+    HRESULT hr = LockResourceBo(Dev, &Res->Bo, FALSE);
+    if (FAILED(hr) || !Res->Bo.CpuPtr) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    struct {
+        UINT32 Magic;
+        UINT32 Version;
+        UINT32 Op;
+        UINT32 Flags;
+        UINT64 UserVa;
+        UINT64 ByteLength;
+    } escPkt;
+    C_ASSERT(sizeof(escPkt) == 32);
+
+    escPkt.Magic      = 0x56433745u; /* VC7_ESCAPE_MAGIC */
+    escPkt.Version    = 1u;          /* VC7_ESCAPE_VERSION */
+    escPkt.Op         = 12u;         /* Vc7EscapeUserCacheMaintain */
+    escPkt.Flags      = 0u;
+    escPkt.UserVa     = (UINT64)(uintptr_t)Res->Bo.CpuPtr;
+    escPkt.ByteLength = Res->Bo.SizeBytes;
+
+    D3DDDICB_ESCAPE esc;
+    memset(&esc, 0, sizeof(esc));
+    esc.hDevice               = Dev->hRTDevice.handle;
+    esc.pPrivateDriverData    = &escPkt;
+    esc.PrivateDriverDataSize = sizeof(escPkt);
+    esc.hContext              = Dev->hContext;
+
+    return Dev->KTCallbacks.pfnEscapeCb(Dev->Adapter->hRTAdapter.handle, &esc);
+}
 
 static void MarkDynamicBufferDirty(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *Res)
 {
@@ -2125,6 +2801,14 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapDiscard(
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC || !res ||
         res->Magic != VC7_UMD_RESOURCE_MAGIC || !pMappedSubResource) {
         Vc7UmdSetError(dev, E_INVALIDARG);
+        return;
+    }
+
+    if (res->DecoderSysBuf != NULL) {
+        res->MapRefCount++;
+        pMappedSubResource->pData      = res->DecoderSysBuf;
+        pMappedSubResource->RowPitch   = (UINT)res->SizeBytes;
+        pMappedSubResource->DepthPitch = (UINT)res->SizeBytes;
         return;
     }
 
@@ -2272,6 +2956,14 @@ extern "C" VOID APIENTRY Vc7DynamicBufferMapNoOverwrite(
         return;
     }
 
+    if (res->DecoderSysBuf != NULL) {
+        res->MapRefCount++;
+        pMappedSubResource->pData      = res->DecoderSysBuf;
+        pMappedSubResource->RowPitch   = (UINT)res->SizeBytes;
+        pMappedSubResource->DepthPitch = (UINT)res->SizeBytes;
+        return;
+    }
+
     /* O(1) zero-copy, zero-syscall direct return for > 16 KB streaming DYNAMIC VB/IBs across frames */
     if (IsStreamingBoRingBuffer(res)) {
         if (!res->Bo.Locked || !res->Bo.CpuPtr) {
@@ -2353,6 +3045,13 @@ extern "C" VOID APIENTRY Vc7DynamicBufferUnmap(
         return;
     }
 
+    if (res->DecoderSysBuf != NULL) {
+        if (res->MapRefCount > 0u) {
+            res->MapRefCount--;
+        }
+        return;
+    }
+
     if (res->ArenaRenamed) {
         if (res->MappedViaCbShadow && res->CbShadow && res->ActiveCpuPtr && res->SizeBytes > 0ull) {
             memcpy(res->ActiveCpuPtr, res->CbShadow, (size_t)res->SizeBytes);
@@ -2389,6 +3088,14 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     }
 
     memset(pMappedSubResource, 0, sizeof(*pMappedSubResource));
+
+    if (res->DecoderSysBuf != NULL) {
+        res->MapRefCount++;
+        pMappedSubResource->pData      = res->DecoderSysBuf;
+        pMappedSubResource->RowPitch   = (UINT)res->SizeBytes;
+        pMappedSubResource->DepthPitch = (UINT)res->SizeBytes;
+        return;
+    }
 
     /* Route eligible DYNAMIC DISCARD / NOOVERWRITE buffers directly through zero-syscall arena or streaming BO ring path */
     BOOL isBuffer = (res->Dimension == D3D10DDIRESOURCE_BUFFER ||
@@ -2454,6 +3161,12 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
         return;
     }
 
+    if (res->Bo.Tier == Vc7TierCachedReadback && res->GpuWroteNeedsCacheInval) {
+        if (SUCCEEDED(Vc7UmdMaintainStagingCache(dev, res))) {
+            res->GpuWroteNeedsCacheInval = FALSE;
+        }
+    }
+
     /* Reset arena renaming if falling back to backing BO */
     Vc7UmdUntrackArenaRenamed(dev, res);
     res->ArenaRenamed     = FALSE;
@@ -2462,6 +3175,9 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
     res->ActiveCpuPtr     = res->Bo.CpuPtr;
     res->MapRefCount++;
     res->MapWasWrite  = (MapType != D3D10_DDI_MAP_READ);
+    if (res->MapWasWrite && res->Bo.Tier == Vc7TierCachedReadback) {
+        res->CpuCacheDirty = TRUE;
+    }
     if (res->MapWasWrite && isBuffer) {
         res->CbShadowValidBytes = (UINT32)res->SizeBytes;
         MarkDynamicBufferDirty(dev, res);
@@ -2504,6 +3220,13 @@ extern "C" VOID APIENTRY Vc7ResourceUnmap(
     VC7_UMD_RESOURCE *res = (VC7_UMD_RESOURCE *)hResource.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC || !res ||
         res->Magic != VC7_UMD_RESOURCE_MAGIC) {
+        return;
+    }
+
+    if (res->DecoderSysBuf != NULL) {
+        if (res->MapRefCount > 0u) {
+            res->MapRefCount--;
+        }
         return;
     }
 

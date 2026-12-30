@@ -51,6 +51,9 @@ static HRESULT PresentCommon(
 
     if (SrcRes) {
         Vc7UmdMaterializePendingClear(Dev, SrcRes);
+        if (SrcRes->LastHevcFence != 0 && SrcRes->LastHevcWriteFence > 0ull) {
+            (void)Vc7UmdWaitHevcFenceOnNode0(Dev, SrcRes, SrcSub);
+        }
     }
     if (DstRes && DstRes != SrcRes) {
         Vc7UmdMaterializePendingClear(Dev, DstRes);
@@ -411,39 +414,213 @@ static HRESULT __stdcall Vc7DxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1
     return S_OK;
 }
 
+static BOOL IsMpo3EnabledOnAdapter(const VC7_UMD_DEVICE *Dev)
+{
+    return (Dev != NULL && Dev->Adapter != NULL &&
+            (Dev->Adapter->Info.FeatureFlags & VC7_FEAT_HVS6_MPO_NV12_P010) != 0UL)
+        ? TRUE : FALSE;
+}
+
 static HRESULT __stdcall Vc7DxgiGetMpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS *p)
 {
-    (void)p;
-    return E_NOTIMPL; /* MPO3 activates in M3.2 */
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    if (!IsMpo3EnabledOnAdapter(dev)) {
+        p->MultiplaneOverlayCaps.MaxPlanes           = 0u;
+        p->MultiplaneOverlayCaps.NumCapabilityGroups = 0u;
+        return E_NOTIMPL;
+    }
+    p->MultiplaneOverlayCaps.MaxPlanes           = 3u;
+    p->MultiplaneOverlayCaps.NumCapabilityGroups = 2u;
+    return S_OK;
 }
 
 static HRESULT __stdcall Vc7DxgiGetMpoGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYGROUPCAPS *p)
 {
-    (void)p;
-    return E_NOTIMPL;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    if (!IsMpo3EnabledOnAdapter(dev)) {
+        return E_NOTIMPL;
+    }
+
+    const UINT baseCaps =
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_VERTICAL_FLIP |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_HORIZONTAL_FLIP |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_HIGH_FILTER |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_SHARED;
+
+    if (p->GroupIndex == 0u) {
+        p->MultiplaneOverlayGroupCaps.NumPlanes        = 2u;
+        p->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
+        p->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.125f;
+        p->MultiplaneOverlayGroupCaps.OverlayCaps      = baseCaps;
+        p->MultiplaneOverlayGroupCaps.StereoCaps       = 0u;
+        return S_OK;
+    }
+    if (p->GroupIndex == 1u) {
+        p->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
+        p->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
+        p->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.125f;
+        p->MultiplaneOverlayGroupCaps.OverlayCaps      = baseCaps | DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV;
+        p->MultiplaneOverlayGroupCaps.StereoCaps       = 0u;
+        return S_OK;
+    }
+    return E_INVALIDARG;
 }
 
 static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY *p)
 {
-    (void)p;
-    return E_NOTIMPL;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    if (!IsMpo3EnabledOnAdapter(dev)) {
+        return E_NOTIMPL;
+    }
+
+    DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+    memset(&cb, 0, sizeof(cb));
+    cb.pDXGIContext = p->pDXGIContext;
+    cb.hContext     = dev->hContext;
+
+    for (UINT i = 0u; i < p->PresentPlaneCount && p->pPresentPlanes != NULL; ++i) {
+        if (!p->pPresentPlanes[i].Enabled) {
+            continue;
+        }
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->pPresentPlanes[i].hResource);
+        if (res) {
+            Vc7UmdMaterializePendingClear(dev, res);
+            if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
+                (void)Vc7UmdWaitHevcFenceCpu(dev, res, p->pPresentPlanes[i].SubResourceIndex);
+            }
+            if (cb.AllocationInfoCount < DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS &&
+                res->Bo.hAllocation != 0) {
+                cb.AllocationInfo[cb.AllocationInfoCount].PresentAllocation = res->Bo.hAllocation;
+                cb.AllocationInfo[cb.AllocationInfoCount].SubResourceIndex  = p->pPresentPlanes[i].SubResourceIndex;
+                cb.AllocationInfoCount++;
+            }
+        }
+    }
+
+    (void)Vc7UmdEndPass(dev);
+    Vc7UmdFlushAllPendingClears(dev);
+    HRESULT hrFlush = Vc7UmdFlushCommandStream(dev, FALSE);
+    if (FAILED(hrFlush)) {
+        return hrFlush;
+    }
+
+    if (!dev->HasDXGICallbacks || !dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb) {
+        return S_OK;
+    }
+    return dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(dev->hRTDevice.handle, &cb);
+}
+
+static HRESULT PresentMpo1Common(
+    VC7_UMD_DEVICE *Dev,
+    VOID *pDXGIContext,
+    UINT PresentPlaneCount,
+    const DXGI_DDI_PRESENT_MULTIPLANE_OVERLAY1 *pPresentPlanes)
+{
+    if (!Dev) return E_INVALIDARG;
+    if (!IsMpo3EnabledOnAdapter(Dev)) {
+        return E_NOTIMPL;
+    }
+    if (PresentPlaneCount > DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS) {
+        return E_INVALIDARG;
+    }
+
+    DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO  planeInfos[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    DXGIDDI_MULTIPLANE_OVERLAY_PLANE_INFO *pPlaneInfos[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    HANDLE                                 ctxHandles[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    D3DKMT_HANDLE                          allocHandles[DXGI_DDI_MAX_MULTIPLANE_OVERLAY_ALLOCATIONS];
+    memset(planeInfos, 0, sizeof(planeInfos));
+
+    for (UINT i = 0u; i < PresentPlaneCount && pPresentPlanes != NULL; ++i) {
+        pPlaneInfos[i] = &planeInfos[i];
+        if (!pPresentPlanes[i].Enabled) {
+            continue;
+        }
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(pPresentPlanes[i].hResource);
+        if (res) {
+            Vc7UmdMaterializePendingClear(Dev, res);
+            if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
+                (void)Vc7UmdWaitHevcFenceCpu(Dev, res, pPresentPlanes[i].SubResourceIndex);
+            }
+            if (res->Bo.hAllocation != 0) {
+                ctxHandles[i]                 = Dev->hContext;
+                allocHandles[i]               = res->Bo.hAllocation;
+                planeInfos[i].ContextCount    = 1u;
+                planeInfos[i].pContextList    = &ctxHandles[i];
+                planeInfos[i].pAllocationList = &allocHandles[i];
+            }
+        }
+    }
+
+    (void)Vc7UmdEndPass(Dev);
+    Vc7UmdFlushAllPendingClears(Dev);
+    HRESULT hrFlush = Vc7UmdFlushCommandStream(Dev, FALSE);
+    if (FAILED(hrFlush)) {
+        return hrFlush;
+    }
+
+    if (!Dev->HasDXGICallbacks) {
+        return S_OK;
+    }
+
+    if (Dev->Interface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+        Dev->DXGICallbacks.pfnPresentMultiplaneOverlay1Cb != NULL) {
+        DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY1 cb1;
+        memset(&cb1, 0, sizeof(cb1));
+        cb1.pDXGIContext      = pDXGIContext;
+        cb1.PresentPlaneCount = (DWORD)PresentPlaneCount;
+        cb1.ppPresentPlanes   = (PresentPlaneCount > 0u) ? pPlaneInfos : NULL;
+        return Dev->DXGICallbacks.pfnPresentMultiplaneOverlay1Cb(Dev->hRTDevice.handle, &cb1);
+    }
+
+    if (Dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb != NULL) {
+        DXGIDDICB_PRESENT_MULTIPLANE_OVERLAY cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.pDXGIContext = pDXGIContext;
+        cb.hContext     = Dev->hContext;
+        for (UINT i = 0u; i < PresentPlaneCount && pPresentPlanes != NULL; ++i) {
+            if (pPresentPlanes[i].Enabled && planeInfos[i].ContextCount > 0u) {
+                cb.AllocationInfo[cb.AllocationInfoCount].PresentAllocation = allocHandles[i];
+                cb.AllocationInfo[cb.AllocationInfoCount].SubResourceIndex  = pPresentPlanes[i].SubResourceIndex;
+                cb.AllocationInfoCount++;
+            }
+        }
+        return Dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb(Dev->hRTDevice.handle, &cb);
+    }
+
+    return S_OK;
 }
 
 static HRESULT __stdcall Vc7DxgiPresentMpo1(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY1 *p)
 {
-    (void)p;
-    return E_NOTIMPL;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    return PresentMpo1Common(dev, p->pDXGIContext, p->PresentPlaneCount, p->pPresentPlanes);
 }
 
 static HRESULT __stdcall Vc7DxgiPresentMpo1_6_1(DXGI1_6_1_DDI_ARG_PRESENTMULTIPLANEOVERLAY *p)
 {
-    (void)p;
-    return E_NOTIMPL;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    return PresentMpo1Common(dev, p->pDXGIContext, p->PresentPlaneCount, p->pPresentPlanes);
 }
 
 static HRESULT __stdcall Vc7DxgiCheckPresentDuration(DXGI_DDI_ARG_CHECKPRESENTDURATIONSUPPORT *p)
 {
-    if (p) {
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (dev && IsMpo3EnabledOnAdapter(dev) && p->DesiredPresentDuration > 0u) {
+        /* Standard 60 Hz scanout interval (166667 x 100 ns) */
+        p->ClosestSmallerDuration = 166667u;
+        p->ClosestLargerDuration  = 166667u;
+    } else {
         p->ClosestSmallerDuration = 0u;
         p->ClosestLargerDuration  = 0u;
     }
@@ -463,8 +640,50 @@ static HRESULT __stdcall Vc7DxgiTrimResidencySet(DXGI_DDI_ARG_TRIMRESIDENCYSET *
 
 static HRESULT __stdcall Vc7DxgiCheckMpoColorSpace(DXGI_DDI_ARG_CHECKMULTIPLANEOVERLAYCOLORSPACESUPPORT *p)
 {
-    if (p) {
-        p->Supported = FALSE;
+    if (!p) return E_INVALIDARG;
+    p->Supported = FALSE;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev || !IsMpo3EnabledOnAdapter(dev)) {
+        return S_OK;
+    }
+
+    switch (p->Format) {
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        if (p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P709 ||
+            p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_STUDIO_G22_NONE_P709 ||
+            p->ColorSpace == D3DDDI_COLOR_SPACE_RGB_FULL_G22_NONE_P2020) {
+            p->Supported = TRUE;
+        }
+        break;
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_P010:
+        switch (p->ColorSpace) {
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_NONE_P709_X601:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601:
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709:
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G22_TOPLEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P709:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_LEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G24_TOPLEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_LEFT_P2020:
+        case D3DDDI_COLOR_SPACE_YCBCR_STUDIO_G2084_TOPLEFT_P2020:
+            p->Supported = TRUE;
+            break;
+        default:
+            break;
+        }
+        break;
+    default:
+        break;
     }
     return S_OK;
 }

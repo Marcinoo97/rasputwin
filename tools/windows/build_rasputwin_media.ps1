@@ -378,6 +378,7 @@ $requiredAssets = @(
     "$BundleDir\uefi\RPI_EFI.fd",
     "$BundleDir\uefi\config.txt",
     "$BundleDir\uefi\bcm2712-rpi-5-b.dtb",
+    "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb",
     "$BundleDir\uefi\overlays\nospi10.dtbo",
     "$BundleDir\uefi\RasPutWinUsbBoot.efi",
     "$BundleDir\tools\RasPutWinDriverCA.cer",
@@ -1257,6 +1258,7 @@ try {
         Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$mntBoot\RasPutWin\Firmware\RPI_EFI.fd" -Force
         Copy-Item "$BundleDir\uefi\config.txt" "$mntBoot\RasPutWin\Firmware\config.txt" -Force
         Copy-Item "$BundleDir\uefi\bcm2712-rpi-5-b.dtb" "$mntBoot\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" -Force
+        Copy-Item "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb" "$mntBoot\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
         Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$mntBoot\RasPutWin\Firmware\overlays\nospi10.dtbo" -Force
 
         Copy-Item "$BundleDir\tools\rasputwin_pe_launcher.exe" "$mntBoot\Windows\System32\rasputwin_pe_launcher.exe" -Force
@@ -1332,6 +1334,7 @@ if exist "X:\RasPutWin\Firmware\RPI_EFI.fd" (
     copy /Y "X:\RasPutWin\Firmware\RPI_EFI.fd" "S:\RPI_EFI.fd" >nul
     copy /Y "X:\RasPutWin\Firmware\config.txt" "S:\config.txt" >nul
     if exist "X:\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" copy /Y "X:\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" "S:\bcm2712-rpi-5-b.dtb" >nul
+    if exist "X:\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" copy /Y "X:\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" "S:\bcm2712d0-rpi-5-b.dtb" >nul
     if not exist "S:\overlays" mkdir "S:\overlays"
     if exist "X:\RasPutWin\Firmware\overlays\nospi10.dtbo" copy /Y "X:\RasPutWin\Firmware\overlays\nospi10.dtbo" "S:\overlays\nospi10.dtbo" >nul
 )
@@ -1429,6 +1432,7 @@ exit /b 0
         Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$osRas\Firmware\RPI_EFI.fd" -Force
         Copy-Item "$BundleDir\uefi\config.txt" "$osRas\Firmware\config.txt" -Force
         Copy-Item "$BundleDir\uefi\bcm2712-rpi-5-b.dtb" "$osRas\Firmware\bcm2712-rpi-5-b.dtb" -Force
+        Copy-Item "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb" "$osRas\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
         Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$osRas\Firmware\overlays\nospi10.dtbo" -Force
         if ($EnableLabRemoteAccess) {
             New-Item -ItemType Directory -Path "$osRas\OpenSSH-ARM64" -Force | Out-Null
@@ -1588,11 +1592,14 @@ try {
             if (Test-Path "$rasRoot\Firmware\bcm2712-rpi-5-b.dtb") {
                 Copy-Item "$rasRoot\Firmware\bcm2712-rpi-5-b.dtb" "$espLetter\bcm2712-rpi-5-b.dtb" -Force
             }
+            if (Test-Path "$rasRoot\Firmware\bcm2712d0-rpi-5-b.dtb") {
+                Copy-Item "$rasRoot\Firmware\bcm2712d0-rpi-5-b.dtb" "$espLetter\bcm2712d0-rpi-5-b.dtb" -Force
+            }
             if (Test-Path "$rasRoot\Firmware\overlays\nospi10.dtbo") {
                 New-Item -ItemType Directory -Path "$espLetter\overlays" -Force | Out-Null
                 Copy-Item "$rasRoot\Firmware\overlays\nospi10.dtbo" "$espLetter\overlays\nospi10.dtbo" -Force
             }
-            Write-FbLog "Synced RPI_EFI.fd + config.txt + bcm2712-rpi-5-b.dtb onto ESP ($espLetter)"
+            Write-FbLog "Synced RPI_EFI.fd + config.txt + bcm2712/bcm2712d0 DTBs onto ESP ($espLetter)"
         }
         & mountvol.exe $espLetter /D 2>$null | Out-Null
     }
@@ -1706,6 +1713,7 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
     Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$bootRoot\RPI_EFI.fd" -Force
     Copy-Item "$BundleDir\uefi\config.txt" "$bootRoot\config.txt" -Force
     Copy-Item "$BundleDir\uefi\bcm2712-rpi-5-b.dtb" "$bootRoot\bcm2712-rpi-5-b.dtb" -Force
+    Copy-Item "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb" "$bootRoot\bcm2712d0-rpi-5-b.dtb" -Force
     New-Item -ItemType Directory -Path "$bootRoot\overlays" -Force | Out-Null
     Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$bootRoot\overlays\nospi10.dtbo" -Force
     Copy-Item "$WorkDir\Install-ToUsbSsd.cmd" "$bootRoot\Install-ToUsbSsd.cmd" -Force
@@ -1755,6 +1763,7 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
     Copy-Item "$BundleDir\uefi\RPI_EFI.fd" "$setupRoot\RasPutWin\Firmware\RPI_EFI.fd" -Force
     Copy-Item "$BundleDir\uefi\config.txt" "$setupRoot\RasPutWin\Firmware\config.txt" -Force
     Copy-Item "$BundleDir\uefi\bcm2712-rpi-5-b.dtb" "$setupRoot\RasPutWin\Firmware\bcm2712-rpi-5-b.dtb" -Force
+    Copy-Item "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb" "$setupRoot\RasPutWin\Firmware\bcm2712d0-rpi-5-b.dtb" -Force
     Copy-Item "$BundleDir\uefi\overlays\nospi10.dtbo" "$setupRoot\RasPutWin\Firmware\overlays\nospi10.dtbo" -Force
     Copy-Item "$BundleDir\tools\rasputwin_config.exe" "$setupRoot\RasPutWin\Tools\rasputwin_config.exe" -Force
     Copy-Item "$BundleDir\tools\rasputwin_diag.exe" "$setupRoot\RasPutWin\Tools\rasputwin_diag.exe" -Force
@@ -1770,7 +1779,7 @@ if (($bcdOut -notmatch 'testsigning\s+Yes') -and (-not (Test-Path $flag))) {
     Start-Sleep -Seconds 2
 
     Write-Host "=== USB Verification ==="
-    Get-Item "$bootRoot\RPI_EFI.fd", "$bootRoot\config.txt", "$bootRoot\bcm2712-rpi-5-b.dtb", "$bootRoot\EFI\Boot\bootaa64.efi", "$bootRoot\EFI\Boot\winpe_bootaa64.efi", "$bootRoot\sources\boot.wim", "$setupRoot\sources\install.wim", "$setupRoot\sources\ei.cfg" |
+    Get-Item "$bootRoot\RPI_EFI.fd", "$bootRoot\config.txt", "$bootRoot\bcm2712-rpi-5-b.dtb", "$bootRoot\bcm2712d0-rpi-5-b.dtb", "$bootRoot\EFI\Boot\bootaa64.efi", "$bootRoot\EFI\Boot\winpe_bootaa64.efi", "$bootRoot\sources\boot.wim", "$setupRoot\sources\install.wim", "$setupRoot\sources\ei.cfg" |
         Select-Object FullName, Length | Format-Table -AutoSize | Out-String | Write-Host
     Write-Host "=== BCD ($bootRoot\efi\microsoft\boot\bcd) ==="
     & bcdedit.exe /store "$bootRoot\efi\microsoft\boot\bcd" /enum all | Out-String | Write-Host

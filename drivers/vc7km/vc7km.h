@@ -21,6 +21,7 @@
 #include <intrin.h>
 #include "../include/rasputwin_hw.h"
 #include "vc7_hw.h"
+#include "hw_hevc_rpivid.h"
 #include "vc7_escape.h"
 #include "vc7_drm_cmd.h"
 
@@ -35,13 +36,28 @@
 #define VC7_CURSOR_PITCH            (VC7_CURSOR_MAX_DIM * 4UL)
 #define VC7_CURSOR_BUF_BYTES        (VC7_CURSOR_PITCH * VC7_CURSOR_MAX_DIM)
 
-/* Per-channel 16-slot dlist ring buffer (prevents in-flight POS3 context corruption) */
+/* Per-channel 16-slot dlist ring buffer (prevents in-flight POS3/PPF/TPZ context corruption)
+ * Words [0x000..0x03F] hold resident PPF filter kernel tables (Mitchell-Netravali at 0x020).
+ * Ch0 ring: [64 .. 1088), Ch1 ring: [1088 .. 2112), BSOD handover slot: [2112 .. 2176). */
 #define VC7_DLIST_SLOT_WORDS        64UL
 #define VC7_DLIST_RING_SLOTS        16UL
-#define VC7_DLIST_BSOD_SLOT_WORD    32UL
+#define VC7_DLIST_BSOD_SLOT_WORD    2112UL
 #define VC7_DLIST_CH0_BASE_WORD     64UL
 #define VC7_DLIST_CH1_BASE_WORD     1088UL
-#define VC7_DLIST_MAX_PLANE_WORDS   20UL    /* Primary (9) + Cursor (9) + END (1) + pad */
+#define VC7_DLIST_MAX_PLANE_WORDS   64UL    /* Up to 3 MPO3 planes (incl. scaled YUV) + Cursor + END */
+
+/* HVS6 Multi-Plane Overlay 3 (MPO3) limits */
+#define VC7_MPO_MAX_PLANES          3UL
+#define VC7_MPO_MAX_RGB_PLANES      2UL
+#define VC7_MPO_MAX_YUV_PLANES      1UL
+#define VC7_DXGI_FMT_R8G8B8A8_UNORM      28UL
+#define VC7_DXGI_FMT_R8G8B8A8_UNORM_SRGB 29UL
+#define VC7_DXGI_FMT_B8G8R8A8_UNORM      87UL
+#define VC7_DXGI_FMT_B8G8R8X8_UNORM      88UL
+#define VC7_DXGI_FMT_B8G8R8A8_UNORM_SRGB 91UL
+#define VC7_DXGI_FMT_B8G8R8X8_UNORM_SRGB 93UL
+#define VC7_DXGI_FMT_NV12                103UL
+#define VC7_DXGI_FMT_P010                104UL
 
 /* Pre-allocated contiguous 4Kp60 scanout buffer per source (M1 KMDOD) */
 #define VC7_SOURCE_FB_MAX_BYTES     (VC7_MAX_WIDTH * VC7_MAX_HEIGHT * 4UL)
@@ -77,9 +93,15 @@
 #define VC7_NODE0_HW_CORE0          1L
 #define VC7_NODE0_HW_HUB            2L
 
-/* Non-paged software PT phys->CPU VA tracking table & Node 0 ring size */
+/* Active Node 1 (BRCM2716 HEVC) hardware phase hint for O(1) ISR dispatch */
+#define VC7_NODE1_HW_NONE           0L
+#define VC7_NODE1_HW_PHASE1         1L
+#define VC7_NODE1_HW_PHASE2         2L
+
+/* Non-paged software PT phys->CPU VA tracking table & Node 0/1 ring sizes */
 #define VC7_PT_MAP_CAPACITY         8192UL
 #define VC7_NODE0_RING_SIZE         128UL
+#define VC7_NODE1_RING_SIZE         32UL
 #define VC7_L1_PDE_COUNT            512UL   /* 9 bits: 512 x 8B = 4096 B (<= 4 KB VidMm rule) */
 #define VC7_L0_PTE_COUNT            1024UL  /* 10 bits: 1024 x 4B = 4096 B */
 #define VC7_USER_PDE_COUNT          ((ULONG)(VC7_USER_GPU_VA_LIMIT >> 22)) /* 504 user 4-MB PDEs */
@@ -147,13 +169,19 @@ typedef struct _VC7_TARGET_STATE {
     VC7_DISPLAY_TIMING Modes[VC7_MAX_PARSED_MODES];
     ULONG              ModeCount;
     VC7_DISPLAY_TIMING ActiveTiming;
-    ULONG              UpmHandle[2];    /* 0 = primary, 1 = cursor */
+    ULONG              UpmHandle[2];    /* 0 = legacy primary, 1 = cursor (fallback/BSOD) */
     ULONG              UpmBaseWord[2];
+    ULONG              UpmHandleBank;   /* Ping-pong 0/1 across 8-handle banks per channel */
+    ULONG              ActiveUpmHandles;
+    ULONG              ActiveUpmWords;
+    ULONG              ActiveLbmWords;
     volatile LONG      DlistSlotIndex;
     ULONG              LastLptrsSlot;
     volatile LONG      UpdatesSinceVsync;
     ULONG              SlotWords[VC7_DLIST_RING_SLOTS][VC7_DLIST_MAX_PLANE_WORDS];
     UCHAR              SlotWordCount[VC7_DLIST_RING_SLOTS];
+    UCHAR              SlotUpmBank[VC7_DLIST_RING_SLOTS];
+    ULONGLONG          SlotCtxWordMask[VC7_DLIST_RING_SLOTS];
     VC7_HDMI_ELD_INFO  EldInfo;
     VC7_HDMI_AUDIO_STREAM_CFG AudioCfg;
     BOOLEAN            AudioConfigured;
@@ -175,6 +203,35 @@ typedef struct _VC7_SCANOUT_SURFACE {
     ULONG        Layout; /* VC7_SCANOUT_LAYOUT */
 } VC7_SCANOUT_SURFACE, *PVC7_SCANOUT_SURFACE;
 
+typedef struct _VC7_HVS_PLANE_DESC {
+    BOOLEAN      Enabled;
+    ULONG        LayerIndex;
+    ULONGLONG    PresentId;
+    ULONGLONG    PhysAddrY;
+    ULONGLONG    PhysAddrUV;       /* Non-zero for 2-plane YUV420 (NV12 / P010 / P030) */
+    ULONG        PitchY;           /* Linear row pitch in bytes, or SAND128 Luma ColHeight rows */
+    ULONG        PitchUV;          /* Linear UV row pitch in bytes, or SAND128 Chroma ColHeight rows */
+    ULONG        SurfWidth;
+    ULONG        SurfHeight;
+    ULONG        DxgiFormat;       /* VC7_DXGI_FMT_* */
+    ULONG        TilingMode;       /* VC7_TILING_RASTER or VC7_TILING_SAND128 */
+    BOOLEAN      IsP030;           /* TRUE for 10-bit 3-in-32b P030 SAND128 (fmt=17) */
+    RECT         SrcRect;
+    RECT         DstRect;
+    RECT         ClipRect;
+    BOOLEAN      AlphaBlend;       /* Per-pixel premultiplied alpha */
+    BOOLEAN      HFlip;
+    BOOLEAN      VFlip;
+    ULONG        CscSlot;          /* 0..5 for YUV (CFC1 / PI_CMP) */
+    /* Dynamically assigned by Vc7Hvs6AssignChannelResources */
+    ULONG        UpmHandleY;
+    ULONG        UpmBaseY;
+    ULONG        UpmHandleUV;
+    ULONG        UpmBaseUV;
+    ULONG        LbmBase;
+    ULONG        LbmWords;
+} VC7_HVS_PLANE_DESC, *PVC7_HVS_PLANE_DESC;
+
 typedef struct _VC7_SOURCE_STATE {
     BOOLEAN          Active;
     BOOLEAN          Visible;
@@ -187,6 +244,14 @@ typedef struct _VC7_SOURCE_STATE {
     SIZE_T           ScanoutAllocBytes;
     VC7_SCANOUT_SURFACE PrimarySurface;
     PHYSICAL_ADDRESS CurrentPrimarySegOffset; /* Segment 1 offset for CrtcVsync notify */
+
+    /* HVS6 MPO3 per-layer persistent state (Layer 0 = top-most, Layer 2 = bottom-most) */
+    BOOLEAN          MpoFlipMode;
+    BOOLEAN          MpoActive;
+    ULONG            MpoActivePlaneCount;
+    VC7_HVS_PLANE_DESC MpoPlanes[VC7_MPO_MAX_PLANES];
+    ULONGLONG        MpoLastPresentId[VC7_MPO_MAX_PLANES];
+    BOOLEAN          MpoLayerSeen[VC7_MPO_MAX_PLANES];
 
     /* Path mapping */
     ULONG            AttachedTargetMask; /* bit 0 = HDMI0, bit 1 = HDMI1 */
@@ -223,6 +288,7 @@ typedef struct _VC7_PT_MAP_ENTRY {
 typedef struct _VC7_PROCESS_CTX {
     LIST_ENTRY ListEntry;
     HANDLE     DxgkProcessHandle;
+    HANDLE     ProcessId;
     BOOLEAN    IsSystemProcess;
     BOOLEAN    MultiRootPd;
     ULONGLONG  RootPdPhys;
@@ -241,9 +307,16 @@ typedef struct _VC7_DEVICE_CTX {
 } VC7_DEVICE_CTX, *PVC7_DEVICE_CTX;
 
 #define VC7_VALID_DIGEST_SLOTS      8UL
-#define VC7_SUBMIT_INLINE_PKTS      8UL
+#define VC7_SUBMIT_INLINE_PKTS      32UL
 #define VC7_KERNEL_PKT_CACHE_SLOTS  64UL
 #define VC7_RECENT_CTX_SLOTS        4UL
+#define VC7_VALID_SPAN_SLOTS        8UL
+
+typedef struct _VC7_VALID_VA_SPAN {
+    ULONGLONG BaseVa;
+    ULONGLONG EndVa;
+    BOOLEAN   Writeable;
+} VC7_VALID_VA_SPAN;
 
 typedef struct _VC7_VALID_DIGEST_ENTRY {
     ULONGLONG      CommandsVa;
@@ -267,13 +340,20 @@ typedef struct _VC7_KERNEL_PKT_CACHE_ENTRY {
 } VC7_KERNEL_PKT_CACHE_ENTRY;
 
 typedef struct _VC7_PKT_VALID_CACHE {
-    ULONGLONG LastQmaVa;
-    ULONG     LastQmsBytes;
-    ULONG     LastQtsVa;
-    ULONGLONG LastQtsLen;
-    ULONGLONG LastTargetVa;
-    ULONGLONG LastTargetBytes;
+    ULONGLONG         LastQmaVa;
+    ULONG             LastQmsBytes;
+    ULONG             LastQtsVa;
+    ULONGLONG         LastQtsLen;
+    ULONGLONG         LastTargetVa;
+    ULONGLONG         LastTargetBytes;
+    ULONG             NextSpanSlot;
+    VC7_VALID_VA_SPAN Spans[VC7_VALID_SPAN_SLOTS];
 } VC7_PKT_VALID_CACHE, *PVC7_PKT_VALID_CACHE;
+
+#define VC7_VALIDATE_STREAM_SCRATCH_BYTES \
+    (sizeof(VC7_CMD_STREAM_HEADER) + (VC7_CMD_MAX_PACKETS * sizeof(VC7_CMD_PACKET)))
+
+#define VC7_CMD_PAGE_CACHE_SLOTS 8UL
 
 typedef struct _VC7_GPU_CONTEXT {
     PVC7_DEVICE_CTX        Device;
@@ -287,18 +367,76 @@ typedef struct _VC7_GPU_CONTEXT {
     ULONGLONG              RootPdRawAddr;
     ULONGLONG              RootPdPhys;
     UINT                   RootPdNumEntries;
-    KSPIN_LOCK             DigestLock;
+    volatile LONG          DigestBusy;
     ULONG                  ValidDigestCursor;
     ULONG                  ValidDigestSeq;
     VC7_VALID_DIGEST_ENTRY ValidDigests[VC7_VALID_DIGEST_SLOTS];
     LONG                   PktValidCacheUnmapGen;
     ULONGLONG              PktValidCacheRootPd;
     VC7_PKT_VALID_CACHE    PktValidCache;
-    ULONGLONG              CmdPageGpuVa;
-    SIZE_T                 CmdPageVramOffset;
+    ULONG                  CmdPageNextSlot;
+    ULONGLONG              CmdPageGpuVa[VC7_CMD_PAGE_CACHE_SLOTS];
+    SIZE_T                 CmdPageVramOffset[VC7_CMD_PAGE_CACHE_SLOTS];
     ULONGLONG              CmdPageRootPd;
     LONG                   CmdPageUnmapGen;
+    volatile LONG          ValidateScratchBusy;
+    DECLSPEC_ALIGN(8) UCHAR ValidateStreamScratch[VC7_VALIDATE_STREAM_SCRATCH_BYTES];
+    volatile LONG          HevcPicScratchBusy;
+    PVOID                  HevcValidatePicScratch;
+    SIZE_T                 HevcValidatePicScratchBytes;
 } VC7_GPU_CONTEXT, *PVC7_GPU_CONTEXT;
+
+typedef struct _VC7_CONTIG_STANDBY_ENTRY {
+    PVOID               Virt;
+    PHYSICAL_ADDRESS    Phys;
+    SIZE_T              AlignedBytes;
+    MEMORY_CACHING_TYPE CacheType;
+} VC7_CONTIG_STANDBY_ENTRY;
+
+#define VC7_HEVC_STANDBY_SLOTS      48UL
+#define VC7_HEVC_STANDBY_MIN_BYTES  (5ULL * 1024ULL * 1024ULL)
+#define VC7_HEVC_STANDBY_MAX_BYTES  (448ULL * 1024ULL * 1024ULL)
+
+typedef struct _VC7_CONTIG_SLICE {
+    PVOID            Virt;
+    PHYSICAL_ADDRESS Phys;
+    PVOID            ChromaVirt;
+    PHYSICAL_ADDRESS ChromaPhys;
+    PVOID            ColMvVirt;
+    PHYSICAL_ADDRESS ColMvPhys;
+    SIZE_T           LumaAllocBytes;
+    SIZE_T           ChromaAllocBytes;
+    SIZE_T           ColMvAllocBytes;
+    SIZE_T           TotalBytes;
+    ULONG            LumaBytes;
+    ULONG            ChromaOffset;
+    ULONG            ChromaBytes;
+    ULONG            ColMvOffset;
+    ULONG            ColMvBytes;
+    ULONG            LumaColHeight;
+    ULONG            ChromaColHeight;
+    ULONG            ColMvStride64B;
+    BOOLEAN          Allocated;
+} VC7_CONTIG_SLICE, *PVC7_CONTIG_SLICE;
+
+static __forceinline ULONGLONG
+Vc7MapSliceRelOffToPhys(
+    _In_ ULONGLONG LumaPhys,
+    _In_ ULONGLONG ChromaPhys,
+    _In_ ULONGLONG ColMvPhys,
+    _In_ ULONG ChromaOff,
+    _In_ ULONG ColMvOff,
+    _In_ ULONGLONG RelOff
+)
+{
+    if (RelOff < (ULONGLONG)ChromaOff || ChromaPhys == 0ULL) {
+        return LumaPhys + RelOff;
+    }
+    if (RelOff < (ULONGLONG)ColMvOff || ColMvPhys == 0ULL) {
+        return ChromaPhys + (RelOff - (ULONGLONG)ChromaOff);
+    }
+    return ColMvPhys + (RelOff - (ULONGLONG)ColMvOff);
+}
 
 typedef struct _VC7_ALLOCATION {
     ULONG        Magic;
@@ -324,6 +462,16 @@ typedef struct _VC7_ALLOCATION {
     ULONG        Plane1PitchBytes;
     ULONG        ColorSpace;
     ULONGLONG    ModifierCookie;
+
+    /* HEVC-WP4: Lazy per-slice 38-bit contiguous SAND128 DPB backing (0 B boot carveout) */
+    LIST_ENTRY        HevcAllocLink;
+    BOOLEAN           HasContigSlices;
+    BOOLEAN           HevcLinkActive;
+    ULONG             HevcSlotId;
+    HANDLE            OwnerProcessId;
+    PVC7_PROCESS_CTX  OwnerProcess;
+    ULONG             ContigSliceCount;
+    PVC7_CONTIG_SLICE ContigSlices;
 } VC7_ALLOCATION, *PVC7_ALLOCATION;
 
 typedef enum _VC7_NODE0_STAGE {
@@ -345,6 +493,8 @@ typedef struct _VC7_NODE0_JOB {
     NTSTATUS       FaultStatus;
     UINT           SubmissionFenceId;
     ULONGLONG      RootPdPhys;
+    PVC7_PROCESS_CTX OwnerProcess;
+    HANDLE         OwnerProcessId;
     ULONGLONG      DeferredGpuVa;
     ULONGLONG      DeferredKernelEndVa;
     ULONG          DeferredSize;
@@ -355,9 +505,91 @@ typedef struct _VC7_NODE0_JOB {
     VC7_CMD_PACKET Packets[VC7_CMD_MAX_PACKETS];
 } VC7_NODE0_JOB, *PVC7_NODE0_JOB;
 
+typedef enum _VC7_NODE1_STAGE {
+    Vc7Node1StageIdle         = 0,
+    Vc7Node1StageWaitWork     = 1,
+    Vc7Node1StageWaitPhase1   = 2,
+    Vc7Node1StageWaitPhase2   = 3,
+    Vc7Node1StageTestHang     = 4,
+    Vc7Node1StagePrep         = 5,
+    Vc7Node1StageP1DoneWaitP2 = 6
+} VC7_NODE1_STAGE;
+
+typedef struct _VC7_NODE1_P2_SNAP {
+    ULONG     ScratchIdx;
+    ULONGLONG PuPhys;
+    ULONGLONG CoeffPhys;
+    ULONG     P2CtbHeight;
+    ULONG     P2PicSize;
+    ULONG     P2Config;
+    ULONG     P2CurrPoc;
+    ULONG     P2PuStride64B;
+    ULONG     P2CoeffStride64B;
+    ULONGLONG P2DstYPhys;
+    ULONG     P2DstYStride64B;
+    ULONGLONG P2DstCPhys;
+    ULONG     P2DstCStride64B;
+    ULONGLONG P2ColMvWrPhys;
+    ULONG     P2ColMvWrStride64B;
+    ULONGLONG P2ColMvRdPhys;
+    ULONG     P2ColMvRdStride64B;
+    ULONGLONG P2RefYPhys[VC7_HEVC_MAX_DPB_REFS];
+    ULONG     P2RefYStride64B[VC7_HEVC_MAX_DPB_REFS];
+    ULONGLONG P2RefCPhys[VC7_HEVC_MAX_DPB_REFS];
+    ULONG     P2RefCStride64B[VC7_HEVC_MAX_DPB_REFS];
+} VC7_NODE1_P2_SNAP, *PVC7_NODE1_P2_SNAP;
+
+typedef struct _VC7_NODE1_JOB {
+    BOOLEAN        InUse;
+    BOOLEAN        IsFaulted;
+    BOOLEAN        IsAborted;
+    BOOLEAN        DeferredFetch;
+    BOOLEAN        DeferredIsKernel;
+    BOOLEAN        RetriedScratchGrow;
+    BOOLEAN        Phase2Prepared;
+    NTSTATUS       FaultStatus;
+    UINT           SubmissionFenceId;
+    ULONGLONG      RootPdPhys;
+    PVC7_PROCESS_CTX OwnerProcess;
+    HANDLE         OwnerProcessId;
+    ULONGLONG      DeferredGpuVa;
+    ULONGLONG      DeferredKernelEndVa;
+    ULONG          DeferredSize;
+    ULONG          PacketCount;
+    ULONG          CurrentPacketIdx;
+    ULONG          Stage;       /* VC7_NODE1_STAGE */
+    VC7_CMD_PACKET Packets[VC7_CMD_MAX_PACKETS];
+
+    /* Snapshot of ping-pong Phase-1 / Phase-2 parameters populated during preparation (TOCTOU-free) */
+    ULONG          ScratchIdx;
+    ULONGLONG      P1PuPhys;
+    ULONGLONG      P1CoeffPhys;
+    ULONGLONG      P1CmdBufPhys;
+    ULONG          P2CtbHeight;
+    ULONG          P2PicSize;
+    ULONG          P2Config;
+    ULONG          P2CurrPoc;
+    ULONG          P2PuStride64B;
+    ULONG          P2CoeffStride64B;
+    ULONGLONG      P2DstYPhys;
+    ULONG          P2DstYStride64B;
+    ULONGLONG      P2DstCPhys;
+    ULONG          P2DstCStride64B;
+    ULONGLONG      P2ColMvWrPhys;
+    ULONG          P2ColMvWrStride64B;
+    ULONGLONG      P2ColMvRdPhys;
+    ULONG          P2ColMvRdStride64B;
+    ULONGLONG      P2RefYPhys[VC7_HEVC_MAX_DPB_REFS];
+    ULONG          P2RefYStride64B[VC7_HEVC_MAX_DPB_REFS];
+    ULONGLONG      P2RefCPhys[VC7_HEVC_MAX_DPB_REFS];
+    ULONG          P2RefCStride64B[VC7_HEVC_MAX_DPB_REFS];
+    ULONG          P1CmdCount;
+} VC7_NODE1_JOB, *PVC7_NODE1_JOB;
+
 #define VC7_NOTIFY_PEND_VSYNC0       0x1L
 #define VC7_NOTIFY_PEND_VSYNC1       0x2L
 #define VC7_NOTIFY_PEND_NODE0        0x4L
+#define VC7_NOTIFY_PEND_NODE1        0x8L
 
 struct _VC7_DEVICE_EXTENSION {
     PDEVICE_OBJECT            PhysicalDeviceObject;
@@ -417,9 +649,11 @@ struct _VC7_DEVICE_EXTENSION {
     ULONG                     V3dCore0Ident1;
     ULONG                     V3dCore0Ident2;
 
-    /* Post display GOP handoff state */
+    /* Post display GOP handoff state & non-empty black fallback plane */
     BOOLEAN                   HasPostDisplayInfo;
     DXGK_DISPLAY_INFORMATION  PostDisplayInfo;
+    PHYSICAL_ADDRESS          BlankPlanePhys;
+    PVOID                     BlankPlaneVirt;
 
     /* Synchronization */
     KSPIN_LOCK                HvsLock;
@@ -543,6 +777,9 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             Node0DpcRescan;
     volatile LONG             PendingNotifyFlags;
     PHYSICAL_ADDRESS          PendingVsyncPhys[VC7_MAX_DISPLAY_TARGETS];
+    ULONGLONG                 PendingVsyncQpc[VC7_MAX_DISPLAY_TARGETS];
+    BOOLEAN                   PendingVsyncUseMpo2[VC7_MAX_DISPLAY_TARGETS];
+    ULONG                     PendingMpoVsyncCount[VC7_MAX_DISPLAY_TARGETS];
     volatile LONG             DeferNode0Kick;
     BOOLEAN                   PendingNotifyCompleted;
     UINT                      PendingCompletedFenceId;
@@ -599,17 +836,74 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONGLONG         DpcCount;
     volatile LONG             MaxDpcTimeUs;
     volatile LONG             PrimaryFlips;
+    volatile LONG             MpoFlips;
+    volatile LONG             HvsMpoActivePlanes;
+    volatile LONG             HvsMpoPeakPlanes;
+    volatile LONG             MpoCheckCalls;
+    volatile LONG             MpoCheckRejected;
+    ULONG                     TestLbmBudgetOverride;
+    ULONG                     TestUpmBudgetOverride;
     PVOID volatile            LastValidCtx;
     PVOID volatile            RecentCtx[VC7_RECENT_CTX_SLOTS];
     PVOID volatile            RecentDigestPtr[VC7_RECENT_CTX_SLOTS];
     volatile LONG             RecentCtxCursor;
+    PVOID volatile            RecentMpoAlloc[VC7_RECENT_CTX_SLOTS];
+    volatile LONG             RecentMpoAllocCursor;
     volatile ULONGLONG        LastSignaledFenceCpuVa;
     KDPC                      DxgkNotifyDpc;
 
     /* Dual-display source state (hot flip fields) */
     VC7_SOURCE_STATE          Sources[VC7_MAX_DISPLAY_TARGETS];
 
+    /* Hot Node 1 (BRCM2716 HEVC) ISR/DPC & Node 0 SAND128 detile PTE bind state in Page 0 */
+    BOOLEAN                   Node1Ready;
+    BOOLEAN                   HevcIrqsEnabled;
+    KSPIN_LOCK                Node1Lock;
+    KSPIN_LOCK                HevcAllocLock;
+    volatile LONG             HevcContextCount;
+    volatile LONG             HevcActiveSlices;
+    PVC7_NODE1_JOB            Node1Ring;
+    ULONG                     Node1Head;
+    ULONG                     Node1Tail;
+    ULONG                     Node1ActiveSlot;
+    BOOLEAN                   Node1JobRunning;
+    BOOLEAN                   Node1Notifying;
+    BOOLEAN                   Node1P1Active;
+    BOOLEAN                   Node1P2Active;
+    ULONG                     Node1P1RingSlot;
+    ULONG                     Node1P2ScratchIdx;
+    ULONG                     Node1NextScratchIdx;
+    volatile LONG             Node1ActiveHw;
+    volatile LONG             PendingHevcIrq;
+    volatile LONG             DeferNode1Kick;
+    volatile ULONG            Node1LastSubmittedFence;
+    volatile ULONG            Node1LastCompletedFence;
+    volatile ULONG            Node1LastPreemptFence;
+    volatile LONG             Node1EngineHung;
+    BOOLEAN                   Node1PendingNotifyCompleted;
+    UINT                      Node1PendingCompletedFenceId;
+    BOOLEAN                   Node1PendingNotifyFaulted;
+    UINT                      Node1PendingFaultedFenceId;
+    NTSTATUS                  Node1PendingFaultStatus;
+    BOOLEAN                   Node1PendingNotifyPreempt;
+    BOOLEAN                   Node1PreemptPending;
+    UINT                      Node1PendingPreemptFenceId;
+    KDPC                      Node1Dpc;
+    BOOLEAN                   ActiveDetileBindValid;
+    BOOLEAN                   ActiveDetileReadOnly;
+    ULONG                     ActiveDetileSrcOff;
+    ULONG                     ActiveDetileChromaOff;
+    ULONG                     ActiveDetileColMvOff;
+    ULONGLONG                 ActiveDetileRootPd;
+    ULONGLONG                 ActiveDetileTargetVa;
+    ULONGLONG                 ActiveDetileByteLen;
+    ULONGLONG                 ActiveDetileSlicePhys;
+    ULONGLONG                 ActiveDetileChromaPhys;
+    ULONGLONG                 ActiveDetileColMvPhys;
+
     /* Cold / multi-KB bulk tables kept past Page 0 so hot ISR/DPC state stays in 1 DTLB page */
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 PendingMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
+    DXGK_MULTIPLANE_OVERLAY_VSYNC_INFO2 ActiveMpoVsyncInfo[VC7_MAX_DISPLAY_TARGETS][VC7_MPO_MAX_PLANES];
     VC7_KERNEL_PKT_CACHE_ENTRY KernelPktCache[VC7_KERNEL_PKT_CACHE_SLOTS];
     VC7_TARGET_STATE          Targets[VC7_MAX_DISPLAY_TARGETS];
     VC7_DISPLAY_TIMING        VidPnSavedTiming[VC7_MAX_DISPLAY_TARGETS];
@@ -625,6 +919,61 @@ struct _VC7_DEVICE_EXTENSION {
     PCALLBACK_OBJECT          AudioCallbackObj;
     PVOID                     AudioCallbackReg;
     VC7_HDMI_AUDIO_INTERFACE  AudioInterface;
+
+    /* HEVC-WP4: WDDM Node 1 PASSIVE_LEVEL / cold resource & telemetry state */
+    KMUTEX                    HevcResourceMutex;
+    LIST_ENTRY                HevcAllocList;
+    volatile LONG             HevcNextSlotId;
+    volatile LONGLONG         HevcAllocatedBytes;
+
+    /* Lazy Phase-1 PU/COEFF scratch ring (32 MB -> 64 MB), Command-FIFO & Bitstream staging */
+    PVOID                     HevcPuVirt;
+    PHYSICAL_ADDRESS          HevcPuPhys;
+    SIZE_T                    HevcPuBytes;
+    PVOID                     HevcCoeffVirt;
+    PHYSICAL_ADDRESS          HevcCoeffPhys;
+    SIZE_T                    HevcCoeffBytes;
+    PVOID                     HevcCmdBufVirt;
+    PHYSICAL_ADDRESS          HevcCmdBufPhys;
+    SIZE_T                    HevcCmdBufBytes;
+    PVOID                     HevcBsVirt;
+    PHYSICAL_ADDRESS          HevcBsPhys;
+    SIZE_T                    HevcBsBytes;
+    PVC7_HEVC_PIC_DESC        HevcPicDescScratch;
+    SIZE_T                    HevcPicDescScratchBytes;
+
+    /* Dynamic RPI_CLK_ID_HEVC clock governor (active boost -> 250 ms idle drop) */
+    ULONG                     HevcClockHz;
+    ULONG                     HevcMinClockHz;
+    ULONG                     HevcMaxClockHz;
+    volatile LONG             HevcClkReady;
+    volatile LONG             HevcClkDesiredBoost;
+    volatile LONG             HevcClkBoosted;
+    volatile LONG             HevcClkTimerArmed;
+    volatile LONG             HevcWorkQueued;
+    volatile LONG             HevcWorkFlags;
+    SIZE_T                    HevcWorkNeedBsBytes;
+    PEX_TIMER                 HevcClkIdleTimer;
+    PIO_WORKITEM              HevcWorkItem;
+
+    /* Node 1 telemetry counters */
+    volatile LONGLONG         Node1FramesDecoded;
+    volatile LONGLONG         Node1Phase1Errors;
+    volatile LONGLONG         Node1ScratchGrows;
+    volatile LONG             Node1TdrResetCount;
+    volatile ULONG            Node1LastCtbCount;
+    volatile ULONG            Node1LastP1Status;
+
+    /* Preallocated 4-MB (1024-page) MDL for low-TLBI Vc7MmuCacheMaintainGpuRange */
+    PVOID                     CacheMaintMdl;
+    volatile LONG             CacheMaintMdlBusy;
+
+    /* Driver-scoped >=5 MB contiguous physical block recycler (0 B at boot; 100% drained on StopDevice) */
+    KSPIN_LOCK                HevcStandbyLock;
+    volatile LONG             HevcStandbyEnabled;
+    SIZE_T                    HevcStandbyBytes;
+    ULONG                     HevcStandbyEvictCursor;
+    VC7_CONTIG_STANDBY_ENTRY  HevcStandby[VC7_HEVC_STANDBY_SLOTS];
 };
 
 /* Register inline accessors */
@@ -872,8 +1221,9 @@ VOID Vc7Hvs6HwInit(_Inout_ PVC7_DEVICE_EXTENSION Ext);
 VOID Vc7Hvs6StopChannel(_In_ PVC7_DEVICE_EXTENSION Ext, _In_ ULONG Channel);
 
 VOID Vc7Hvs6InitChannel(
-    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONG Channel,
+    _In_ ULONG SourceId,
     _In_ const VC7_DISPLAY_TIMING *Timing
 );
 
@@ -908,6 +1258,36 @@ BOOLEAN Vc7Hvs6CheckBudget(
     _In_ ULONG ActiveWidth0,
     _In_ ULONG ActiveWidth1,
     _In_ BOOLEAN ScaledPlane
+);
+
+ULONG Vc7Hvs6ColorSpaceToCscSlot(
+    _In_ D3DDDI_COLOR_SPACE_TYPE ColorSpace,
+    _In_ BOOLEAN IsYuv,
+    _Out_opt_ PBOOLEAN OutSupported
+);
+
+BOOLEAN Vc7Hvs6ValidateAndEstimatePlane(
+    _In_ const VC7_HVS_PLANE_DESC *Plane,
+    _In_ ULONG TargetW,
+    _In_ ULONG TargetH,
+    _Out_ PULONG OutDlistWords,
+    _Out_ PULONG OutUpmHandles,
+    _Out_ PULONG OutUpmWords,
+    _Out_ PULONG OutLbmWords
+);
+
+BOOLEAN Vc7Hvs6CheckMpoBudget(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ ULONG TargetId,
+    _In_reads_(PlaneCount) const VC7_HVS_PLANE_DESC *Planes,
+    _In_ ULONG PlaneCount,
+    _Out_opt_ PULONG OutFailingIdx
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Hvs6EscapeMpoTest(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_MPO_ESCAPE_PACKET MpoPkt
 );
 
 /* hw_hdmi20.c */
@@ -1147,6 +1527,16 @@ BOOLEAN Vc7MmuValidateUserRange(
     _In_ BOOLEAN RequireWrite
 );
 
+_IRQL_requires_max_(DISPATCH_LEVEL)
+BOOLEAN Vc7MmuValidateUserRangeCached(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG RootPdPhys,
+    _In_ ULONGLONG GpuVa,
+    _In_ ULONGLONG LengthBytes,
+    _In_ BOOLEAN RequireWrite,
+    _Inout_opt_ PVC7_PKT_VALID_CACHE Cache
+);
+
 VOID Vc7CacheCleanInvalidateRange(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ PVOID Va,
@@ -1276,6 +1666,107 @@ _IRQL_requires_max_(PASSIVE_LEVEL)
 NTSTATUS Vc7Node0ResetEngine(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _Out_opt_ PUINT OutLastAbortedFenceId
+);
+
+/* vc7_node1_hevc.c (HEVC-WP4 Node 1 BRCM2716 Engine, Lazy 38-Bit SAND128 Pool & Independent TDR) */
+_IRQL_requires_max_(PASSIVE_LEVEL)
+PVOID Vc7AllocContiguous38Bit(
+    _Inout_opt_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ SIZE_T Bytes,
+    _In_ MEMORY_CACHING_TYPE CacheType,
+    _Out_ PPHYSICAL_ADDRESS OutPhys
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1Initialize(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+VOID Vc7Node1EnableHwIrqs(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+VOID Vc7Node1DisableHwIrqs(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID Vc7Node1Shutdown(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1OnContextCreate(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID Vc7Node1OnContextDestroy(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1AllocContigSlices(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_ALLOCATION Alloc,
+    _Inout_ PVC7_ALLOC_PRIV Priv
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+VOID Vc7Node1FreeContigSlices(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_ALLOCATION Alloc
+);
+
+VOID Vc7Node1BindAllocProcessBySlot(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG AllocSlot,
+    _In_opt_ PVC7_PROCESS_CTX Process
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS Vc7Node1ExecuteDetileBind(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG RootPdPhys,
+    _In_opt_ const VC7_PROCESS_CTX *OwnerProcess,
+    _In_opt_ HANDLE OwnerProcessId,
+    _In_ const VC7_CMD_PACKET *Pkt
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS Vc7Node1ValidateDetileBind(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG RootPdPhys,
+    _In_opt_ PVC7_PROCESS_CTX OwnerProcess,
+    _In_opt_ HANDLE OwnerProcessId,
+    _In_ const VC7_CMD_PACKET *Pkt
+);
+
+BOOLEAN Vc7Node1HandleInterrupt(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Out_ PBOOLEAN OutQueueDpc
+);
+
+VOID Vc7Node1DpcProcess(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID Vc7Node1RequestKick(_Inout_ PVC7_DEVICE_EXTENSION Ext);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1ValidateSubmit(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ CONST DXGKARG_VALIDATESUBMITCOMMAND *Args
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS Vc7Node1SubmitVirtual(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ CONST DXGKARG_SUBMITCOMMANDVIRTUAL *Submit
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+NTSTATUS Vc7Node1Preempt(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ CONST DXGKARG_PREEMPTCOMMAND *Preempt
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1ResetEngine(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Out_opt_ PUINT OutLastAbortedFenceId
+);
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+NTSTATUS Vc7Node1EscapeDiag(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_NODE1_ESCAPE_PACKET Pkt
 );
 
 /* vc7_gdi.c (M2.1 Hardware & Kernel GDI Accelerator) */

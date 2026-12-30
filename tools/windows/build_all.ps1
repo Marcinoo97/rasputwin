@@ -53,9 +53,10 @@ Write-Host "=== [4/7] Building Pure StorPort NVMe Miniport (brcmnvme) ===" -Fore
 Write-Host "=== [5/7] Building Dual-HDMI WaveRT Audio (vc7aud + rasputwin_system) ===" -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot "build_vc7aud.ps1") -RepoRoot $RepoRoot -Analyze:$Analyze
 
-Write-Host "=== [6/7] Building VideoCore VII V3D 7.1 Core, D3D11 UMD & WDDM 2.7 KMD ===" -ForegroundColor Cyan
+Write-Host "=== [6/7] Building VideoCore VII V3D 7.1 Core, D3D11 UMD, Hardware HEVC MFT & WDDM 2.7 KMD ===" -ForegroundColor Cyan
 & (Join-Path $PSScriptRoot "build_vc7v3d.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
 & (Join-Path $PSScriptRoot "build_vc7umd11.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
+& (Join-Path $PSScriptRoot "build_vc7hevcmft.ps1") -RepoRoot $RepoRoot
 & (Join-Path $PSScriptRoot "build_vc7_gpu.ps1") -DriverName "vc7km" -RepoRoot $RepoRoot -Analyze:$Analyze
 
 Write-Host "=== [7/7] Building UEFI Boot Shims & Userland Utilities ===" -ForegroundColor Cyan
@@ -72,6 +73,7 @@ if ($BuildTests) {
     & (Join-Path $PSScriptRoot "build_vc7_m1_test.ps1") -RepoRoot $RepoRoot
     & (Join-Path $PSScriptRoot "build_vc7_m2_test.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
     & (Join-Path $PSScriptRoot "build_vc7_d3d11_test.ps1") -RepoRoot $RepoRoot -DepsRoot $DepsRoot
+    & (Join-Path $PSScriptRoot "build_vc7_m3_video_test.ps1") -RepoRoot $RepoRoot
 }
 
 if ($SyncBundle -or $CreateZip) {

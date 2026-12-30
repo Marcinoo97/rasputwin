@@ -173,6 +173,24 @@ foreach ($drv in $osDrivers) {
     $dstOs = Join-Path "$BundleDir\drivers_os" $drv
     $ver = Copy-DriverPackageClean -SrcDir $src -DstDir $dstOs -ExtraCompanionDir $companion
 
+    if ($drv -eq "vc7km") {
+        $vc7Fallbacks = @(
+            @{ Name = "vc7umd11.dll";   Alt = (Join-Path $RepoRoot "umd\vc7umd11\out\arm64\vc7umd11.dll") },
+            @{ Name = "vc7hevcmft.dll"; Alt = (Join-Path $RepoRoot "umd\vc7hevcmft\out\arm64\vc7hevcmft.dll") }
+        )
+        foreach ($vf in $vc7Fallbacks) {
+            $dstDll = Join-Path $dstOs $vf.Name
+            if (-not (Test-Path $dstDll) -and (Test-Path $vf.Alt)) {
+                Copy-Item -LiteralPath $vf.Alt -Destination $dstDll -Force
+            }
+        }
+        foreach ($reqFile in @("vc7km.inf", "vc7km.cat", "vc7km.sys", "vc7umd11.dll", "vc7hevcmft.dll")) {
+            if (-not (Test-Path (Join-Path $dstOs $reqFile))) {
+                throw "vc7km driver package in $dstOs is missing required payload '$reqFile'"
+            }
+        }
+    }
+
     $inWinPe = $winpeDrivers -contains $drv
     if ($inWinPe) {
         $dstPe = Join-Path "$BundleDir\drivers_winpe" $drv
@@ -216,6 +234,7 @@ $uefiMap = @(
     @{ Rel = "RPI_EFI.fd";             Candidates = @((Join-Path $UefiRoot "RPI_EFI.fd"), "$BundleDir\uefi\RPI_EFI.fd") },
     @{ Rel = "config.txt";             Candidates = @((Join-Path $UefiRoot "config.txt"), "$BundleDir\uefi\config.txt") },
     @{ Rel = "bcm2712-rpi-5-b.dtb";    Candidates = @((Join-Path $UefiRoot "bcm2712-rpi-5-b.dtb"), "$BundleDir\uefi\bcm2712-rpi-5-b.dtb") },
+    @{ Rel = "bcm2712d0-rpi-5-b.dtb";  Candidates = @((Join-Path $UefiRoot "bcm2712d0-rpi-5-b.dtb"), "$BundleDir\uefi\bcm2712d0-rpi-5-b.dtb") },
     @{ Rel = "overlays\nospi10.dtbo";  Candidates = @((Join-Path $UefiRoot "overlays\nospi10.dtbo"), "$BundleDir\uefi\overlays\nospi10.dtbo") },
     @{ Rel = "RasPutWinUsbBoot.efi";   Candidates = @((Join-Path $ToolsRoot "out\arm64\RasPutWinUsbBoot.efi"), (Join-Path $ToolsRoot "RasPutWinUsbBoot.efi"), (Join-Path $UefiRoot "RasPutWinUsbBoot.efi"), "$BundleDir\uefi\RasPutWinUsbBoot.efi") }
 )

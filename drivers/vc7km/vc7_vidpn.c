@@ -683,6 +683,29 @@ Vc7RecommendMonitorModes(
     return STATUS_SUCCESS;
 }
 
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static VOID
+Vc7WaitTargetVBlank(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG TargetId
+)
+{
+    if (Ext == NULL || TargetId >= VC7_MAX_DISPLAY_TARGETS ||
+        KeGetCurrentIrql() != PASSIVE_LEVEL ||
+        !Ext->Targets[TargetId].PoweredOn ||
+        Ext->Targets[TargetId].ActiveTiming.VActive == 0UL) {
+        return;
+    }
+    for (ULONG tries = 0UL; tries < 400UL; tries++) {
+        BOOLEAN inVBlank = FALSE;
+        (VOID)Vc7Hvs6GetScanLine(Ext, TargetId, &inVBlank);
+        if (inVBlank) {
+            break;
+        }
+        KeStallExecutionProcessor(50);
+    }
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Vc7SetVidPnSourceVisibility(
@@ -707,6 +730,7 @@ Vc7SetVidPnSourceVisibility(
                 ext->Sources[sid].Visible = vis;
                 for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                     if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 && ext->Targets[t].PoweredOn) {
+                        Vc7WaitTargetVBlank(ext, t);
                         Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
                     }
                 }
@@ -718,6 +742,7 @@ Vc7SetVidPnSourceVisibility(
 
         for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
             if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0 && ext->Targets[t].PoweredOn) {
+                Vc7WaitTargetVBlank(ext, t);
                 Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
             }
         }
@@ -765,9 +790,15 @@ Vc7CommitVidPn(
     if (pCommitVidPn->hFunctionalVidPn == NULL || pCommitVidPn->Flags.PathPoweredOff) {
         if (pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL) {
             for (ULONG sid = 0; sid < VC7_MAX_DISPLAY_TARGETS; sid++) {
-                ext->Sources[sid].Visible = FALSE;
+                ext->Sources[sid].Visible            = FALSE;
+                ext->Sources[sid].MpoFlipMode        = FALSE;
+                ext->Sources[sid].MpoActive          = FALSE;
+                ext->Sources[sid].MpoActivePlaneCount = 0UL;
+                RtlZeroMemory(ext->Sources[sid].MpoPlanes, sizeof(ext->Sources[sid].MpoPlanes));
+                RtlZeroMemory(ext->Sources[sid].MpoLayerSeen, sizeof(ext->Sources[sid].MpoLayerSeen));
                 for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                     if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0) {
+                        ext->PendingVsyncUseMpo2[t] = FALSE;
                         Vc7HdmiDisableOutput(ext, t, TRUE);
                     }
                 }
@@ -775,9 +806,15 @@ Vc7CommitVidPn(
             }
         } else if (pCommitVidPn->AffectedVidPnSourceId < VC7_MAX_DISPLAY_TARGETS) {
             ULONG sid = pCommitVidPn->AffectedVidPnSourceId;
-            ext->Sources[sid].Visible = FALSE;
+            ext->Sources[sid].Visible            = FALSE;
+            ext->Sources[sid].MpoFlipMode        = FALSE;
+            ext->Sources[sid].MpoActive          = FALSE;
+            ext->Sources[sid].MpoActivePlaneCount = 0UL;
+            RtlZeroMemory(ext->Sources[sid].MpoPlanes, sizeof(ext->Sources[sid].MpoPlanes));
+            RtlZeroMemory(ext->Sources[sid].MpoLayerSeen, sizeof(ext->Sources[sid].MpoLayerSeen));
             for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                 if ((ext->Sources[sid].AttachedTargetMask & (1UL << t)) != 0) {
+                    ext->PendingVsyncUseMpo2[t] = FALSE;
                     Vc7HdmiDisableOutput(ext, t, TRUE);
                 }
             }
@@ -894,6 +931,15 @@ Vc7CommitVidPn(
                 BOOLEAN geomChanged = (ext->Sources[s].Width != srcW[s] ||
                                        ext->Sources[s].Height != srcH[s] ||
                                        ext->Sources[s].Rotation != sourceRot[s]);
+                if (geomChanged ||
+                    s == pCommitVidPn->AffectedVidPnSourceId ||
+                    pCommitVidPn->AffectedVidPnSourceId == D3DDDI_ID_ALL) {
+                    ext->Sources[s].MpoFlipMode         = FALSE;
+                    ext->Sources[s].MpoActive           = FALSE;
+                    ext->Sources[s].MpoActivePlaneCount = 0UL;
+                    RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+                    RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+                }
                 ext->Sources[s].Active      = TRUE;
                 ext->Sources[s].Visible     = TRUE;
                 ext->Sources[s].Width       = srcW[s];
@@ -940,10 +986,38 @@ Vc7CommitVidPn(
         }
     }
 
+    /* 1. Quiesce disabled / DPMS-off targets first and pre-configure max display clocks
+     *    before starting any target so enabling Target 1 never shifts Target 0 scanout. */
+    {
+        ULONG maxClk = 0UL;
+        ULONG hsmHz  = 0UL;
+        for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
+            if (!targetKeepAlive[t]) {
+                RtlZeroMemory(&ext->VidPnSavedTiming[t], sizeof(ext->VidPnSavedTiming[t]));
+                Vc7HdmiDisableOutput(ext, t, TRUE);
+                continue;
+            }
+            if (ext->Targets[t].DpmsOff && !ext->Targets[t].VirtualConnected && ext->Targets[t].Connected) {
+                ext->VidPnSavedTiming[t] = targetTimingMap[t];
+                ext->Targets[t].ActiveTiming = targetTimingMap[t];
+                Vc7HdmiDisableOutput(ext, t, TRUE);
+                continue;
+            }
+            if (!ext->Targets[t].VirtualConnected && ext->Targets[t].Connected &&
+                targetTimingMap[t].PixelClockHz > maxClk) {
+                maxClk = targetTimingMap[t].PixelClockHz;
+            }
+        }
+        if (maxClk > 0UL) {
+            (VOID)Vc7MboxConfigureDisplayClocks(ext, maxClk, &hsmHz);
+            if (hsmHz > 0UL) {
+                ext->HsmClockHz = hsmHz;
+            }
+        }
+    }
+
     for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
         if (!targetKeepAlive[t]) {
-            RtlZeroMemory(&ext->VidPnSavedTiming[t], sizeof(ext->VidPnSavedTiming[t]));
-            Vc7HdmiDisableOutput(ext, t, TRUE);
             continue;
         }
         ULONG sid = targetSourceMap[t];
@@ -954,11 +1028,11 @@ Vc7CommitVidPn(
         if (ext->Targets[t].VirtualConnected || !ext->Targets[t].Connected) {
             Vc7EnableVirtualTargetMode(ext, t, sid, &targetTimingMap[t]);
         } else if (ext->Targets[t].DpmsOff) {
-            ext->Targets[t].ActiveTiming = targetTimingMap[t];
-            Vc7HdmiDisableOutput(ext, t, TRUE);
+            continue;
         } else if (ext->Targets[t].PoweredOn &&
             RtlCompareMemory(&ext->Targets[t].ActiveTiming, &targetTimingMap[t], sizeof(VC7_DISPLAY_TIMING)) ==
                 sizeof(VC7_DISPLAY_TIMING)) {
+            Vc7WaitTargetVBlank(ext, t);
             Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !ext->Sources[sid].Visible);
         } else {
             (VOID)Vc7HdmiEnableMode(ext, t, sid, &targetTimingMap[t]);
@@ -1010,6 +1084,7 @@ Vc7UpdateActiveVidPnPresentPath(
         }
     }
     if (ext->Targets[tid].PoweredOn) {
+        Vc7WaitTargetVBlank(ext, tid);
         Vc7Hvs6UpdateChannelPlanes(ext, tid, sid, !ext->Sources[sid].Visible);
     }
     Vc7ReleaseModeLock(ext);
@@ -1045,6 +1120,7 @@ Vc7VidPnApplyAllTargets(
         if (Ext->Targets[t].PoweredOn && Ext->Targets[t].Connected && !Ext->Targets[t].VirtualConnected) {
             ULONG sid = ((Ext->Sources[0].AttachedTargetMask & (1UL << t)) != 0) ? 0UL : 1UL;
             if (sid < VC7_MAX_DISPLAY_TARGETS && Ext->Sources[sid].Active) {
+                Vc7WaitTargetVBlank(Ext, t);
                 Vc7Hvs6UpdateChannelPlanes(Ext, t, sid, !Ext->Sources[sid].Visible);
             }
         }

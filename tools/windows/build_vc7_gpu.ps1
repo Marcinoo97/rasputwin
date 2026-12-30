@@ -98,6 +98,8 @@ Copy-Item -Path (Join-Path $SrcDir "$DriverName.inf") -Destination (Join-Path $O
 
 $umdDllOut = $null
 $umdPdbOut = $null
+$mftDllOut = $null
+$mftPdbOut = $null
 if ($DriverName -ieq "vc7km") {
     $umdSrcDir = Join-Path $RepoRoot "umd\vc7umd11\out\arm64"
     $umdDllSrc = Join-Path $umdSrcDir "vc7umd11.dll"
@@ -114,17 +116,42 @@ if ($DriverName -ieq "vc7km") {
         $umdPdbOut = Join-Path $OutDir "vc7umd11.pdb"
         Copy-Item -Path $umdPdbSrc -Destination $umdPdbOut -Force
     }
+
+    $mftSrcDir = Join-Path $RepoRoot "umd\vc7hevcmft\out\arm64"
+    $mftDllSrc = Join-Path $mftSrcDir "vc7hevcmft.dll"
+    $mftPdbSrc = Join-Path $mftSrcDir "vc7hevcmft.pdb"
+    if (-not (Test-Path $mftDllSrc)) {
+        Write-Host "=== Prebuilt vc7hevcmft.dll not found; invoking build_vc7hevcmft.ps1 ===" -ForegroundColor Cyan
+        & powershell -NoProfile -ExecutionPolicy Bypass -File (Join-Path $PSScriptRoot "build_vc7hevcmft.ps1") -RepoRoot $RepoRoot -SymStoreDir $SymStoreDir
+        if ($LASTEXITCODE -ne 0) { throw "build_vc7hevcmft.ps1 failed ($LASTEXITCODE)" }
+    }
+    if (-not (Test-Path $mftDllSrc)) { throw "vc7hevcmft.dll still missing at $mftDllSrc" }
+    $mftDllOut = Join-Path $OutDir "vc7hevcmft.dll"
+    Copy-Item -Path $mftDllSrc -Destination $mftDllOut -Force
+    if (Test-Path $mftPdbSrc) {
+        $mftPdbOut = Join-Path $OutDir "vc7hevcmft.pdb"
+        Copy-Item -Path $mftPdbSrc -Destination $mftPdbOut -Force
+    }
 }
 
 Write-Host "=== [3/4] Running InfVerif & Inf2Cat ===" -ForegroundColor Cyan
 if (Test-Path $infVerif) {
-    Invoke-QuietTool -FilePath $infVerif -ToolArgs @("/v", (Join-Path $OutDir "$DriverName.inf")) -FailureContext "InfVerif /v on $DriverName.inf"
+    $infVerifOut = & $infVerif /v (Join-Path $OutDir "$DriverName.inf") 2>&1
+    $infVerifExit = $LASTEXITCODE
+    ($infVerifOut -join "`n").Trim() | Write-Host
+    if ($infVerifExit -ne 0) {
+        throw "InfVerif /v failed on $DriverName.inf (exit $infVerifExit)"
+    }
+    if (($infVerifOut | Out-String) -match "WARNING|ERROR") {
+        throw "InfVerif /v reported warnings/errors on $DriverName.inf"
+    }
 }
 Invoke-Inf2Cat -Inf2CatExe $inf2Cat -DriverDir $OutDir
 
 Write-Host "=== [4/4] Signing & Archiving Symbols ===" -ForegroundColor Cyan
 $signFiles = @("$OutDir\$DriverName.sys")
 if ($umdDllOut) { $signFiles += $umdDllOut }
+if ($mftDllOut) { $signFiles += $mftDllOut }
 $signFiles += "$OutDir\$DriverName.cat"
 Invoke-QuietTool -FilePath $signTool -ToolArgs (@("sign", "/q", "/sm", "/s", "My", "/sha1", $cert.Thumbprint, "/fd", "SHA256") + $signFiles) -FailureContext "signtool sign $DriverName"
 
@@ -140,7 +167,13 @@ if ($SymStoreDir -and (Test-Path $symStore)) {
     if ($umdPdbOut) {
         & $symStore add /f $umdPdbOut /s $SymStoreDir /t "RasPutWin" /c "vc7umd11" | Out-Null
     }
-    Write-Host "Archived $DriverName + vc7umd11 symbols -> $SymStoreDir" -ForegroundColor DarkGray
+    if ($mftDllOut) {
+        & $symStore add /f $mftDllOut /s $SymStoreDir /t "RasPutWin" /c "vc7hevcmft" | Out-Null
+    }
+    if ($mftPdbOut) {
+        & $symStore add /f $mftPdbOut /s $SymStoreDir /t "RasPutWin" /c "vc7hevcmft" | Out-Null
+    }
+    Write-Host "Archived $DriverName + vc7umd11 + vc7hevcmft symbols -> $SymStoreDir" -ForegroundColor DarkGray
 }
 Write-ArtifactSummary -LiteralPaths @($OutDir)
 Write-Host "=== BUILD SUCCESS: $DriverName ===" -ForegroundColor Green

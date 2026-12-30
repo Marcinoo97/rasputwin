@@ -2041,7 +2041,7 @@ static int RunStressChildProcess(int ChildIdx, LPCWSTR ReadyEventName, LPCWSTR R
     /* Strictly verify hardware vc7umd11.dll and ZERO D3D10Warp.dll fallback */
     if (GetModuleHandleW(L"vc7umd11.dll") == NULL ||
         GetModuleHandleW(L"d3d10warp.dll") != NULL ||
-        fl != D3D_FEATURE_LEVEL_10_1) {
+        (fl != D3D_FEATURE_LEVEL_11_0 && fl != D3D_FEATURE_LEVEL_10_1)) {
         rc = 12;
         goto signal_and_exit;
     }
@@ -2458,7 +2458,7 @@ int RunFullD3d11Mode(int argc, wchar_t **argv)
     }
     BOOL dirid13Ok = (hUmd != NULL &&
                       wcsstr(umdPath, L"DriverStore\\FileRepository\\vc7km.inf_arm64_") != NULL);
-    BOOL fl101Ok   = (fl == D3D_FEATURE_LEVEL_10_1);
+    BOOL fl101Ok   = (fl == D3D_FEATURE_LEVEL_11_0 || fl == D3D_FEATURE_LEVEL_10_1);
 
     printf("[FULL-1/7] Hardware Device: '%ls' (VID=0x%04X DID=0x%04X FL=0x%X), UMD='%ls' -> %s\n",
            desc.Description, desc.VendorId, desc.DeviceId, (unsigned)fl, umdPath,

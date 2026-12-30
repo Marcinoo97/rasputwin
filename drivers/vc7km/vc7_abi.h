@@ -184,8 +184,10 @@ typedef enum _VC7_CMD_OPCODE {
     Vc7CmdTestHang     = 6,  /* Gated by AllowTdrFaultInject registry flag */
     Vc7CmdPagingCopy   = 7,  /* KMD-internal ONLY (rejected from user mode) */
     Vc7CmdPagingFill   = 8,  /* KMD-internal ONLY (rejected from user mode) */
-    Vc7CmdSignalFence  = 9,  /* KMD-internal ONLY (rejected from user mode) */
-    Vc7CmdTimestamp    = 10  /* M2.3/M4: Write 64-bit QPC GPU timestamp to validated 8B user GPU VA */
+    Vc7CmdSignalFence    = 9,  /* KMD-internal ONLY (rejected from user mode) */
+    Vc7CmdTimestamp      = 10, /* M2.3/M4: Write 64-bit QPC GPU timestamp to validated 8B user GPU VA */
+    Vc7CmdHevcDecode     = 11, /* HEVC-WP4: Node 1 BRCM2716 stateless HEVC frame decode */
+    Vc7CmdHevcDetileBind = 12  /* HEVC-WP4: Node 0 KMD ContigSlice -> Segment 2 GPU VA PTE bind helper */
 } VC7_CMD_OPCODE;
 
 typedef enum _VC7_GDI_SUBOP {
@@ -304,6 +306,26 @@ typedef struct _VC7_CMD_PACKET {
             ULONG     Cookie;
         } TestHang;
 
+        struct {
+            ULONGLONG PicDescGpuVa;     /* +0x00: Validated GPU VA of VC7_HEVC_PIC_DESC */
+            ULONGLONG BitstreamGpuVa;   /* +0x08: Validated GPU VA of slice NAL bitstream buffer */
+            ULONG     BitstreamBytes;   /* +0x10: Total byte length of bitstream buffer */
+            ULONG     PicDescBytes;     /* +0x14: Byte length of VC7_HEVC_PIC_DESC (header + slices) */
+            ULONG     OutputAllocSlot;  /* +0x18: Process-scoped contiguous SAND128 DPB allocation slot */
+            ULONG     OutputSubslice;   /* +0x1C: Subslice index (< Alloc->ArraySize) */
+            ULONGLONG ReservedHevc[4];  /* +0x20..+0x3F: Reserved 0 (total 64B <= 80B union) */
+        } HevcDecode;
+
+        struct {
+            ULONGLONG TargetGpuVa;      /* +0x00: 4KB-aligned user Segment 2 GPU VA window */
+            ULONGLONG ByteLength;       /* +0x08: 4KB-aligned byte span to map */
+            ULONG     SourceAllocSlot;  /* +0x10: Process-scoped contiguous SAND128 DPB allocation slot */
+            ULONG     SourceSubslice;   /* +0x14: Subslice index (< Alloc->ArraySize) */
+            ULONG     SourceByteOffset; /* +0x18: 4KB-aligned offset inside ContigSlice */
+            ULONG     BindFlags;        /* +0x1C: VC7_HEVC_BIND_FLAG_* */
+            ULONGLONG ReservedBind[4];  /* +0x20..+0x3F: Reserved 0 (total 64B <= 80B union) */
+        } HevcDetileBind;
+
         ULONGLONG Raw[10];
     } u;
 } VC7_CMD_PACKET, *PVC7_CMD_PACKET;
@@ -330,5 +352,143 @@ typedef struct _VC7_DMA_PRIV {
     ULONG     Flags;
     ULONGLONG LastEndCpuVa;
 } VC7_DMA_PRIV, *PVC7_DMA_PRIV;
+
+/* =========================================================================
+ * HEVC-WP4: Node 1 (BRCM2716) Picture & Slice Descriptor Contract
+ * ========================================================================= */
+
+#define VC7_HEVC_PIC_DESC_MAGIC                 0x50483756UL /* 'V7HP' */
+#define VC7_HEVC_PIC_DESC_VERSION               1UL
+#define VC7_HEVC_MAX_DPB_REFS                   16UL
+#define VC7_HEVC_MAX_SLICES                     600UL
+#define VC7_HEVC_MAX_TILE_COLS                  20UL
+#define VC7_HEVC_MAX_TILE_ROWS                  22UL
+#define VC7_HEVC_MAX_SLICE_REFS                 15UL
+
+#define VC7_HEVC_BIND_FLAG_READONLY             (1UL << 0)
+#define VC7_HEVC_BIND_FLAG_UNBIND               (1UL << 1)
+
+/* Picture-level SPS/PPS flags in VC7_HEVC_PIC_DESC.PicFlags */
+#define VC7_HEVC_PIC_FLAG_AMP_ENABLED               (1UL << 0)
+#define VC7_HEVC_PIC_FLAG_PCM_ENABLED               (1UL << 1)
+#define VC7_HEVC_PIC_FLAG_SCALING_LIST_ENABLED      (1UL << 2)
+#define VC7_HEVC_PIC_FLAG_STRONG_INTRA_SMOOTHING    (1UL << 3)
+#define VC7_HEVC_PIC_FLAG_CU_QP_DELTA_ENABLED       (1UL << 4)
+#define VC7_HEVC_PIC_FLAG_TRANSQUANT_BYPASS_ENABLED (1UL << 5)
+#define VC7_HEVC_PIC_FLAG_TRANSFORM_SKIP_ENABLED    (1UL << 6)
+#define VC7_HEVC_PIC_FLAG_SIGN_DATA_HIDING_ENABLED  (1UL << 7)
+#define VC7_HEVC_PIC_FLAG_CONSTRAINED_INTRA_PRED    (1UL << 8)
+#define VC7_HEVC_PIC_FLAG_TILES_ENABLED             (1UL << 9)
+#define VC7_HEVC_PIC_FLAG_ENTROPY_CODING_SYNC       (1UL << 10)
+#define VC7_HEVC_PIC_FLAG_LOOP_FILTER_ACROSS_TILES  (1UL << 11)
+#define VC7_HEVC_PIC_FLAG_IS_REFERENCE              (1UL << 12)
+#define VC7_HEVC_PIC_FLAG_TEMPORAL_MVP_ENABLED      (1UL << 13)
+
+/* Flags in VC7_HEVC_DPB_REF.Flags */
+#define VC7_HEVC_REF_FLAG_VALID                 (1UL << 0)
+#define VC7_HEVC_REF_FLAG_LONG_TERM             (1UL << 1)
+
+typedef struct _VC7_HEVC_DPB_REF {
+    ULONG     AllocSlot;    /* Process-scoped contiguous SAND128 DPB allocation slot */
+    ULONG     Subslice;     /* Array slice index (< Alloc->ArraySize) */
+    LONG      Poc;          /* 32-bit signed PicOrderCntVal */
+    ULONG     Flags;        /* VC7_HEVC_REF_FLAG_* */
+} VC7_HEVC_DPB_REF, *PVC7_HEVC_DPB_REF;
+
+typedef struct _VC7_HEVC_SCALING_MATRIX {
+    UCHAR     ScalingList4x4[6][16];    /* Raster order */
+    UCHAR     ScalingList8x8[6][64];    /* Raster order */
+    UCHAR     ScalingList16x16[6][64];  /* 8x8 raster base (expanded 2x2 by KMD) */
+    UCHAR     ScalingList32x32[2][64];  /* 8x8 raster base [0]=IntraY, [1]=InterY (expanded 4x4) */
+    UCHAR     ScalingListDc16x16[6];
+    UCHAR     ScalingListDc32x32[2];
+} VC7_HEVC_SCALING_MATRIX, *PVC7_HEVC_SCALING_MATRIX;
+
+typedef struct _VC7_HEVC_WP_ENTRY {
+    SHORT     LumaWeight;
+    SHORT     LumaOffset;
+    SHORT     CbWeight;
+    SHORT     CbOffset;
+    SHORT     CrWeight;
+    SHORT     CrOffset;
+    UCHAR     LumaPresent;
+    UCHAR     ChromaPresent;
+    UCHAR     Reserved[2];
+} VC7_HEVC_WP_ENTRY, *PVC7_HEVC_WP_ENTRY;
+
+/* Per-slice flags in VC7_HEVC_SLICE_DESC.Flags */
+#define VC7_HEVC_SLICE_FLAG_DEPENDENT           (1UL << 0)
+#define VC7_HEVC_SLICE_FLAG_SAO_LUMA            (1UL << 1)
+#define VC7_HEVC_SLICE_FLAG_SAO_CHROMA          (1UL << 2)
+#define VC7_HEVC_SLICE_FLAG_CABAC_INIT          (1UL << 3)
+#define VC7_HEVC_SLICE_FLAG_COLLOCATED_FROM_L0  (1UL << 4)
+#define VC7_HEVC_SLICE_FLAG_DEBLOCK_DISABLED    (1UL << 5)
+#define VC7_HEVC_SLICE_FLAG_LOOP_ACROSS_SLICES  (1UL << 6)
+#define VC7_HEVC_SLICE_FLAG_MVD_L1_ZERO         (1UL << 7)
+#define VC7_HEVC_SLICE_FLAG_WEIGHTED_PRED       (1UL << 8)
+
+typedef struct _VC7_HEVC_SLICE_DESC {
+    ULONG     BitstreamOffset;     /* Byte offset in BitstreamGpuVa to 2-byte NAL header (no start code) */
+    ULONG     BitstreamLength;     /* Byte length of slice NAL payload */
+    ULONG     CabacByteOffset;     /* Byte offset from BitstreamOffset to byte-aligned CABAC start */
+    ULONG     SliceSegmentAddr;    /* slice_segment_address (CTB raster index) */
+    ULONG     Flags;               /* VC7_HEVC_SLICE_FLAG_* */
+    UCHAR     SliceType;           /* 0 = B, 1 = P, 2 = I */
+    UCHAR     NumRefIdxL0Active;   /* 0..15 */
+    UCHAR     NumRefIdxL1Active;   /* 0..15 */
+    UCHAR     MaxNumMergeCand;     /* 0 (I) or 1..5 (P/B) */
+    CHAR      SliceQpY;            /* Unclamped/clamped SliceQpY (without QpBdOffsetY) */
+    CHAR      SliceCbQpOffset;     /* -12..+12 */
+    CHAR      SliceCrQpOffset;     /* -12..+12 */
+    CHAR      TcOffsetDiv2;        /* -6..+6 */
+    CHAR      BetaOffsetDiv2;      /* -6..+6 */
+    UCHAR     LumaLog2WeightDenom; /* 0..7 */
+    UCHAR     ChromaLog2WeightDenom; /* 0..7 */
+    UCHAR     Reserved0;
+    UCHAR     RefIdxL0[VC7_HEVC_MAX_SLICE_REFS]; /* DPB slot index 0..15 */
+    UCHAR     RefIdxL1[VC7_HEVC_MAX_SLICE_REFS]; /* DPB slot index 0..15 */
+    USHORT    Reserved1;
+    VC7_HEVC_WP_ENTRY WpL0[VC7_HEVC_MAX_SLICE_REFS];
+    VC7_HEVC_WP_ENTRY WpL1[VC7_HEVC_MAX_SLICE_REFS];
+} VC7_HEVC_SLICE_DESC, *PVC7_HEVC_SLICE_DESC;
+
+typedef struct _VC7_HEVC_PIC_DESC {
+    ULONG     Magic;                   /* VC7_HEVC_PIC_DESC_MAGIC ('V7HP') */
+    ULONG     Version;                 /* VC7_HEVC_PIC_DESC_VERSION (1) */
+    ULONG     TotalBytes;              /* sizeof(VC7_HEVC_PIC_DESC) + (SliceCount - 1) * sizeof(VC7_HEVC_SLICE_DESC) */
+    ULONG     PicFlags;                /* VC7_HEVC_PIC_FLAG_* */
+
+    ULONG     PicWidth;                /* Pixels (16..4096, even) */
+    ULONG     PicHeight;               /* Pixels (16..4096, even) */
+    UCHAR     Log2MinLumaCbSize;       /* 3..6 */
+    UCHAR     Log2MaxLumaCbSize;       /* 4..6 (CTB size = 16, 32, or 64) */
+    UCHAR     Log2MinLumaTbSize;       /* 2..5 */
+    UCHAR     Log2MaxLumaTbSize;       /* 2..5 */
+    UCHAR     BitDepthLuma;            /* 8 or 10 */
+    UCHAR     BitDepthChroma;          /* 8 or 10 */
+    UCHAR     MaxTransformHierarchyDepthIntra; /* 0..4 */
+    UCHAR     MaxTransformHierarchyDepthInter; /* 0..4 */
+    UCHAR     PcmBitDepthLuma;         /* 8 or 10 */
+    UCHAR     PcmBitDepthChroma;       /* 8 or 10 */
+    UCHAR     Log2MinPcmCbSize;        /* 3..5 */
+    UCHAR     Log2MaxPcmCbSize;        /* 3..5 */
+    UCHAR     Log2MinCuQpDeltaSize;    /* 3..6 */
+    CHAR      PpsCbQpOffset;           /* -12..+12 */
+    CHAR      PpsCrQpOffset;           /* -12..+12 */
+    UCHAR     NumTileColumns;          /* 1..20 */
+    UCHAR     NumTileRows;             /* 1..22 */
+    UCHAR     CollocatedRefDpbIdx;     /* 0..15, or 0xFF if none */
+    USHORT    Reserved0;
+    LONG      CurrPoc;                 /* 32-bit signed PicOrderCntVal */
+    ULONG     SliceCount;              /* 1..VC7_HEVC_MAX_SLICES */
+
+    USHORT    TileColWidthCtb[VC7_HEVC_MAX_TILE_COLS];
+    USHORT    TileRowHeightCtb[VC7_HEVC_MAX_TILE_ROWS];
+
+    VC7_HEVC_DPB_REF DpbRefs[VC7_HEVC_MAX_DPB_REFS];
+    VC7_HEVC_SCALING_MATRIX ScalingMatrix;
+
+    VC7_HEVC_SLICE_DESC Slices[1];     /* Variable-length: SliceCount entries */
+} VC7_HEVC_PIC_DESC, *PVC7_HEVC_PIC_DESC;
 
 #endif /* _VC7_ABI_H_ */

@@ -10,11 +10,14 @@
       2. Native ARM64 execution of the Direct3D 11 UMD + V3D 7.1.6 QPU shader
          compiler + BLAKE3 / WDDM 2.2 ShaderCache offline test suite
          (vc7_d3d11_test.exe --ci-offline --dll vc7umd11.dll).
-      3. Complete ga_bundle + RasPutWin-Bundle-ARM64.zip structural audit:
-         all 21 OS drivers + 9 WinPE boot drivers + rasputwin_fixeddisk + UEFI
-         assets + userland tools present, PE Machine == 0xAA64 (ARM64) on every
-         PE image, Valid Authenticode SHA-256 signatures chaining to the bundled
-         RasPutWinDriverCA.cer, and zero PowerShell syntax errors across tools\.
+      3. Native ARM64 execution of the Hardware HEVC MFT + frozen VC7 ABI
+         offline verification suite (vc7_m3_video_test.exe --ci-offline --mft vc7hevcmft.dll).
+      4. Complete ga_bundle + RasPutWin-Bundle-ARM64.zip structural audit:
+         all 21 OS drivers (including vc7km.sys + vc7umd11.dll + vc7hevcmft.dll) +
+         9 WinPE boot drivers + rasputwin_fixeddisk + UEFI assets + userland tools
+         present, PE Machine == 0xAA64 (ARM64) on every PE image, Valid Authenticode
+         SHA-256 signatures chaining to the bundled RasPutWinDriverCA.cer, and zero
+         PowerShell syntax errors across tools\.
 
     SPDX-License-Identifier: BSD-2-Clause-Patent
 #>
@@ -32,7 +35,7 @@ if (-not $RepoRoot) {
 if (-not $BundleDir) { $BundleDir = Join-Path $RepoRoot "ga_bundle" }
 if (-not $ZipPath)   { $ZipPath   = Join-Path $RepoRoot "RasPutWin-Bundle-ARM64.zip" }
 
-Write-Host "=== [1/4] PowerShell AST Syntax Gate Across All Scripts ===" -ForegroundColor Cyan
+Write-Host "=== [1/5] PowerShell AST Syntax Gate Across All Scripts ===" -ForegroundColor Cyan
 $psScripts = Get-ChildItem -Path (Join-Path $RepoRoot "tools\windows") -Filter "*.ps1" -Recurse -File
 foreach ($s in $psScripts) {
     $tokens = $null
@@ -49,7 +52,7 @@ $isArm64Host = ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") -or ($env:PROCESSOR_ARC
 $toolsOut = Join-Path $RepoRoot "tools\windows\out\arm64"
 
 if ($isArm64Host) {
-    Write-Host "=== [2/4] Running Native ARM64 Portable Core Unit Tests (test_portable_core.exe) ===" -ForegroundColor Cyan
+    Write-Host "=== [2/5] Running Native ARM64 Portable Core Unit Tests (test_portable_core.exe) ===" -ForegroundColor Cyan
     $unitExe = Join-Path $toolsOut "test_portable_core.exe"
     if (-not (Test-Path $unitExe)) { throw "Missing $unitExe" }
     Push-Location $RepoRoot
@@ -60,7 +63,7 @@ if ($isArm64Host) {
         Pop-Location
     }
 
-    Write-Host "=== [3/4] Running Native ARM64 D3D11 UMD & V3D 7.1.6 QPU Shader Suite ===" -ForegroundColor Cyan
+    Write-Host "=== [3/5] Running Native ARM64 D3D11 UMD & V3D 7.1.6 QPU Shader Suite ===" -ForegroundColor Cyan
     $d3dTestExe = Join-Path $toolsOut "vc7_d3d11_test.exe"
     $umdDll     = Join-Path $BundleDir "drivers_os\vc7km\vc7umd11.dll"
     if (-not (Test-Path $umdDll)) {
@@ -75,11 +78,30 @@ if ($isArm64Host) {
     if ($rc -ne 0 -or (($smokeOut -join "`n") -notmatch "CI_OFFLINE_SMOKE:\s*PASS")) {
         throw "vc7_d3d11_test.exe --ci-offline failed (exit=$rc)"
     }
+
+    Write-Host "=== [4/5] Running Native ARM64 Hardware HEVC MFT & Video ABI Suite ===" -ForegroundColor Cyan
+    $m3TestExe = Join-Path $toolsOut "vc7_m3_video_test.exe"
+    $mftDll    = Join-Path $BundleDir "drivers_os\vc7km\vc7hevcmft.dll"
+    if (-not (Test-Path $mftDll)) {
+        $mftDll = Join-Path $RepoRoot "drivers\vc7km\out\arm64\vc7hevcmft.dll"
+    }
+    if (-not (Test-Path $mftDll)) {
+        $mftDll = Join-Path $RepoRoot "umd\vc7hevcmft\out\arm64\vc7hevcmft.dll"
+    }
+    if (-not (Test-Path $m3TestExe)) { throw "Missing $m3TestExe" }
+    if (-not (Test-Path $mftDll))    { throw "Missing $mftDll" }
+
+    $m3SmokeOut = (& $m3TestExe --ci-offline --mft $mftDll 2>&1)
+    $m3Rc = $LASTEXITCODE
+    $m3SmokeOut | ForEach-Object { Write-Host $_ }
+    if ($m3Rc -ne 0 -or (($m3SmokeOut -join "`n") -notmatch "M3_VIDEO_CI_OFFLINE_SMOKE:\s*PASS")) {
+        throw "vc7_m3_video_test.exe --ci-offline failed (exit=$m3Rc)"
+    }
 } else {
     Write-Warning "Host is not ARM64 ($env:PROCESSOR_ARCHITECTURE); skipping native ARM64 EXE execution."
 }
 
-Write-Host "=== [4/4] Auditing ga_bundle, PE 0xAA64 Headers, Authenticode Signatures & Zip ===" -ForegroundColor Cyan
+Write-Host "=== [5/5] Auditing ga_bundle, vc7km UMD/MFT Package, PE 0xAA64 Headers, Authenticode & Zip ===" -ForegroundColor Cyan
 if (-not (Test-Path (Join-Path $BundleDir "bundle_manifest.json"))) {
     throw "Missing $BundleDir\bundle_manifest.json"
 }
@@ -90,6 +112,53 @@ if (-not (Test-Path $ZipPath)) {
 $manifest = Get-Content (Join-Path $BundleDir "bundle_manifest.json") -Raw | ConvertFrom-Json
 if ($manifest.driver_count -ne 21) {
     throw "Expected 21 OS drivers in bundle_manifest.json, found $($manifest.driver_count)"
+}
+
+$vc7PkgDir = Join-Path $BundleDir "drivers_os\vc7km"
+foreach ($vc7Req in @("vc7km.inf", "vc7km.cat", "vc7km.sys", "vc7umd11.dll", "vc7hevcmft.dll")) {
+    $vc7Path = Join-Path $vc7PkgDir $vc7Req
+    if (-not (Test-Path $vc7Path)) {
+        throw "Missing required vc7km payload in ga_bundle: $vc7Path"
+    }
+    $relReq = "drivers_os/vc7km/$vc7Req"
+    if (-not ($manifest.files | Where-Object { $_.path -eq $relReq })) {
+        throw "bundle_manifest.json is missing entry for '$relReq'"
+    }
+}
+$vc7InfText = Get-Content (Join-Path $vc7PkgDir "vc7km.inf") -Raw
+if ($vc7InfText -notmatch 'DriverVer\s*=\s*[^,\r\n]+,\s*0\.4\.0\.0') {
+    throw "Expected vc7km.inf DriverVer 0.4.0.0 in $vc7PkgDir\vc7km.inf"
+}
+
+foreach ($dtbReq in @("bcm2712-rpi-5-b.dtb", "bcm2712d0-rpi-5-b.dtb")) {
+    $dtbPath = Join-Path $BundleDir "uefi\$dtbReq"
+    if (-not (Test-Path $dtbPath)) {
+        throw "Missing required DTB payload in ga_bundle: $dtbPath"
+    }
+    $relDtb = "uefi/$dtbReq"
+    if (-not ($manifest.files | Where-Object { $_.path -eq $relDtb })) {
+        throw "bundle_manifest.json is missing entry for '$relDtb'"
+    }
+}
+
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zipCheck = [System.IO.Compression.ZipFile]::OpenRead($ZipPath)
+try {
+    foreach ($zipEntryReq in @(
+        "drivers_os/vc7km/vc7km.inf",
+        "drivers_os/vc7km/vc7km.cat",
+        "drivers_os/vc7km/vc7km.sys",
+        "drivers_os/vc7km/vc7umd11.dll",
+        "drivers_os/vc7km/vc7hevcmft.dll",
+        "uefi/bcm2712-rpi-5-b.dtb",
+        "uefi/bcm2712d0-rpi-5-b.dtb"
+    )) {
+        if (-not ($zipCheck.Entries | Where-Object { $_.FullName -eq $zipEntryReq })) {
+            throw "RasPutWin-Bundle-ARM64.zip is missing required entry '$zipEntryReq'"
+        }
+    }
+} finally {
+    $zipCheck.Dispose()
 }
 
 $caCerPath = Join-Path $BundleDir "tools\RasPutWinDriverCA.cer"

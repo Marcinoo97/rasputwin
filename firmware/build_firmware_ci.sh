@@ -89,19 +89,20 @@ if [ "${FD_SIZE}" -lt 1048576 ] || [ "${FD_SIZE}" -gt 4194304 ]; then
 fi
 
 # Verify EDK2 Firmware Volume '_FVH' signature exists inside RPI_EFI.fd
-python3 - "${BUILT_FD}" "${OUT_STAGE}/bcm2712-rpi-5-b.dtb" "${OUT_STAGE}/overlays/nospi10.dtbo" "${OUT_STAGE}/config.txt" << 'PY'
+python3 - "${BUILT_FD}" "${OUT_STAGE}/bcm2712-rpi-5-b.dtb" "${OUT_STAGE}/bcm2712d0-rpi-5-b.dtb" "${OUT_STAGE}/overlays/nospi10.dtbo" "${OUT_STAGE}/config.txt" << 'PY'
 import struct, sys
 
-fd_path, dtb_path, dtbo_path, cfg_path = sys.argv[1:5]
+fd_path, dtb_c1_path, dtb_d0_path, dtbo_path, cfg_path = sys.argv[1:6]
 fd = open(fd_path, "rb").read()
 assert b"_FVH" in fd, "Missing EDK2 _FVH Firmware Volume signature in RPI_EFI.fd!"
 assert b"RasPutWin" in fd or b"RPi5" in fd or len(fd) >= 0x1F0000, "Unexpected RPI_EFI.fd layout!"
 
-for p in (dtb_path, dtbo_path):
+for p in (dtb_c1_path, dtb_d0_path, dtbo_path):
     blob = open(p, "rb").read()
     magic, total_sz = struct.unpack(">II", blob[:8])
     assert magic == 0xD00DFEED, f"Invalid FDT magic in {p}: 0x{magic:08X}"
     assert total_sz == len(blob), f"FDT size mismatch in {p}: header={total_sz} actual={len(blob)}"
+    assert len(blob) <= 0x20000, f"FDT exceeds 128 KB 0x1f0000..0x210000 window in {p}: {len(blob)}"
 
 cfg = open(cfg_path, "r", encoding="utf-8").read()
 for req in ("armstub=RPI_EFI.fd", "device_tree_address=0x1f0000", "os_check=0", "dtoverlay=nospi10"):
@@ -123,5 +124,5 @@ g++ -std=c++17 -O2 -Wall -Wextra -Werror \
 (cd "${REPO_ROOT}" && "${TEST_BIN}")
 rm -f "${TEST_BIN}"
 
-sha256sum "${OUT_STAGE}/RPI_EFI.fd" "${OUT_STAGE}/bcm2712-rpi-5-b.dtb" "${OUT_STAGE}/overlays/nospi10.dtbo" "${OUT_STAGE}/config.txt"
+sha256sum "${OUT_STAGE}/RPI_EFI.fd" "${OUT_STAGE}/bcm2712-rpi-5-b.dtb" "${OUT_STAGE}/bcm2712d0-rpi-5-b.dtb" "${OUT_STAGE}/overlays/nospi10.dtbo" "${OUT_STAGE}/config.txt"
 echo "=== FIRMWARE BUILD & VERIFICATION SUCCEEDED ==="

@@ -169,6 +169,15 @@ Vc7FreeSourceScanoutBuffers(
     _Inout_ PVC7_DEVICE_EXTENSION Ext
 )
 {
+    if (Ext->BlankPlaneVirt != NULL) {
+        MmFreeContiguousMemorySpecifyCache(
+            Ext->BlankPlaneVirt,
+            1920ULL * 1080ULL * 4ULL,
+            MmWriteCombined
+        );
+        Ext->BlankPlaneVirt          = NULL;
+        Ext->BlankPlanePhys.QuadPart = 0;
+    }
     for (ULONG s = 0; s < VC7_MAX_DISPLAY_TARGETS; s++) {
         if (Ext->Sources[s].ScanoutVirt != NULL) {
             MmFreeContiguousMemorySpecifyCache(
@@ -417,6 +426,28 @@ Vc7SynthVsyncTimerCallback(
         if (ext->FullWddmMode && ext->Node0Ready) {
             LONG vsBit = (t == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
             ext->PendingVsyncPhys[t] = ext->Sources[sid].CurrentPrimarySegOffset;
+            ext->PendingVsyncQpc[t]  = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
+            if (ext->Sources[sid].MpoFlipMode) {
+                ULONG n = 0UL;
+                for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                    if (ext->Sources[sid].MpoLayerSeen[l] || ext->Sources[sid].MpoPlanes[l].Enabled) {
+                        ext->PendingMpoVsyncInfo[t][n].LayerIndex  = l;
+                        ext->PendingMpoVsyncInfo[t][n].PresentId   = ext->Sources[sid].MpoLastPresentId[l];
+                        ext->PendingMpoVsyncInfo[t][n].Flags.Value = 0U;
+                        n++;
+                    }
+                }
+                if (n == 0UL) {
+                    ext->PendingMpoVsyncInfo[t][0].LayerIndex  = 0UL;
+                    ext->PendingMpoVsyncInfo[t][0].PresentId   = ext->Sources[sid].MpoLastPresentId[0];
+                    ext->PendingMpoVsyncInfo[t][0].Flags.Value = 0U;
+                    n = 1UL;
+                }
+                ext->PendingMpoVsyncCount[t] = n;
+                ext->PendingVsyncUseMpo2[t]  = TRUE;
+            } else {
+                ext->PendingVsyncUseMpo2[t] = FALSE;
+            }
             __dmb(_ARM64_BARRIER_ISHST);
             (VOID)InterlockedOr(&ext->PendingNotifyFlags, vsBit);
             queueNotifyDpc = TRUE;
@@ -1077,6 +1108,16 @@ Vc7StartDevice(
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
+    for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
+        ext->Sources[s].MpoFlipMode         = FALSE;
+        ext->Sources[s].MpoActive           = FALSE;
+        ext->Sources[s].MpoActivePlaneCount = 0UL;
+        RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+        RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
+        RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+        ext->PendingVsyncUseMpo2[s]  = FALSE;
+        ext->PendingMpoVsyncCount[s] = 0UL;
+    }
 
     RtlZeroMemory(&devInfo, sizeof(devInfo));
     status = DxgkInterface->DxgkCbGetDeviceInformation(DxgkInterface->DeviceHandle, &devInfo);
@@ -1217,6 +1258,18 @@ Vc7StartDevice(
                 VC7_POOL_TAG
             );
         }
+        ext->BlankPlaneVirt = Vc7AllocContiguous40Bit(
+            1920ULL * 1080ULL * 4ULL,
+            MmWriteCombined,
+            &ext->BlankPlanePhys
+        );
+        if (ext->BlankPlaneVirt != NULL) {
+            PULONG bp = (PULONG)ext->BlankPlaneVirt;
+            for (SIZE_T px = 0; px < (1920ULL * 1080ULL); px++) {
+                bp[px] = 0xFF000000UL;
+            }
+            __dsb(_ARM64_BARRIER_SY);
+        }
     }
 
     /* Preserve visible GOP splash/desktop image into Source 0 for flicker-free takeover */
@@ -1299,6 +1352,16 @@ Vc7StartDevice(
             Vc7UnmapAllMmio(ext);
             return status;
         }
+        status = Vc7Node1Initialize(ext);
+        if (!NT_SUCCESS(status)) {
+            Vc7TraceSlot(ext, 4, VC7_TRACE_RED);
+            Vc7Node0Shutdown(ext);
+            Vc7TfuShutdown(ext);
+            Vc7MmuFullShutdown(ext);
+            Vc7FreeSourceScanoutBuffers(ext);
+            Vc7UnmapAllMmio(ext);
+            return status;
+        }
     }
 
     if (!ext->BugCheckRegistered && ext->Sources[0].ScanoutVirt != NULL) {
@@ -1371,13 +1434,19 @@ Vc7StopDevice(
         }
         if (ext->FullWddmMode) {
             ext->Node0Ready = FALSE;
+            ext->Node1Ready = FALSE;
             (VOID)InterlockedExchange(&ext->Node0ActiveHw, VC7_NODE0_HW_NONE);
+            (VOID)InterlockedExchange(&ext->Node1ActiveHw, VC7_NODE1_HW_NONE);
             (VOID)InterlockedExchange(&ext->DxgkDpcPending, 0L);
             (VOID)InterlockedExchange(&ext->PendingNotifyFlags, 0L);
             (VOID)InterlockedExchange(&ext->V3dHubActiveIrqMask, 0);
             (VOID)InterlockedExchange(&ext->V3dCoreActiveIrqMask, 0);
             (VOID)KeRemoveQueueDpc(&ext->Node0Dpc);
+            (VOID)KeRemoveQueueDpc(&ext->Node1Dpc);
             (VOID)KeRemoveQueueDpc(&ext->DxgkNotifyDpc);
+            if (hadMmio) {
+                Vc7Node1DisableHwIrqs(ext);
+            }
             if (hadMmio && InterlockedCompareExchange(&ext->V3dMmioActive, 0, 0) != 0) {
                 Vc7MmioWrite32(ext, Vc7MmioV3dHub, V3D_HUB_INT_MSK_SET, 0xFFFFFFFFUL);
                 Vc7MmioWrite32(ext, Vc7MmioV3dHub, V3D_HUB_INT_CLR, 0xFFFFFFFFUL);
@@ -1405,6 +1474,7 @@ Vc7StopDevice(
 
         Vc7AcquireModeLock(ext);
         if (ext->FullWddmMode) {
+            Vc7Node1Shutdown(ext);
             Vc7Node0Shutdown(ext);
         }
         Vc7TfuShutdown(ext);
@@ -1499,6 +1569,7 @@ Vc7PollPvTargetVsyncIsr(
     (VOID)InterlockedIncrement64(&Ext->VsyncCount[TargetId]);
 
     if (Ext->FullWddmMode) {
+        ULONGLONG vsyncOsQpc;
         ULONG sid = 0UL;
         if ((Ext->Sources[0].AttachedTargetMask & (1UL << TargetId)) != 0) {
             sid = 0UL;
@@ -1510,21 +1581,73 @@ Vc7PollPvTargetVsyncIsr(
         if (!Ext->OsVsyncInterruptEnabled || !Ext->DesiredPvVsync[TargetId]) {
             return TRUE;
         }
+        /* Stamp MPO2 GpuClockCounter in the exact OS QPC domain calibrated by Vc7CalibrateGpuClock */
+        vsyncOsQpc = (ULONGLONG)KeQueryPerformanceCounter(NULL).QuadPart;
         if (Ext->Node0Ready) {
-            /* Hand off CRTC_VSYNC to DxgkNotifyDpc on CPU 3 via atomic PendingNotifyFlags */
+            /* Hand off CRTC_VSYNC (or CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) to DxgkNotifyDpc on CPU 3 */
             LONG vsBit = (TargetId == 0UL) ? VC7_NOTIFY_PEND_VSYNC0 : VC7_NOTIFY_PEND_VSYNC1;
             Ext->PendingVsyncPhys[TargetId] = Ext->Sources[sid].CurrentPrimarySegOffset;
+            Ext->PendingVsyncQpc[TargetId]  = vsyncOsQpc;
+            if (Ext->Sources[sid].MpoFlipMode) {
+                ULONG n = 0UL;
+                for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                    if (Ext->Sources[sid].MpoLayerSeen[l] || Ext->Sources[sid].MpoPlanes[l].Enabled) {
+                        Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
+                        Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   = Ext->Sources[sid].MpoLastPresentId[l];
+                        Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                        n++;
+                    }
+                }
+                if (n == 0UL) {
+                    Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
+                    Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   = Ext->Sources[sid].MpoLastPresentId[0];
+                    Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+                    n = 1UL;
+                }
+                Ext->PendingMpoVsyncCount[TargetId] = n;
+                Ext->PendingVsyncUseMpo2[TargetId]  = TRUE;
+            } else {
+                Ext->PendingVsyncUseMpo2[TargetId] = FALSE;
+            }
             __dmb(_ARM64_BARRIER_ISHST);
             (VOID)InterlockedOr(&Ext->PendingNotifyFlags, vsBit);
             *OutQueueNotifyDpc = TRUE;
             return TRUE;
         }
         RtlZeroMemory(OutNotify, sizeof(*OutNotify));
-        OutNotify->InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
-        OutNotify->CrtcVsync.VidPnTargetId        = TargetId;
-        OutNotify->CrtcVsync.PhysicalAddress      = Ext->Sources[sid].CurrentPrimarySegOffset;
-        OutNotify->CrtcVsync.PhysicalAdapterMask  = 1UL;
-        OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        if (Ext->Sources[sid].MpoFlipMode) {
+            ULONG n = 0UL;
+            for (ULONG l = 0UL; l < VC7_MPO_MAX_PLANES; l++) {
+                if (Ext->Sources[sid].MpoLayerSeen[l] || Ext->Sources[sid].MpoPlanes[l].Enabled) {
+                    Ext->PendingMpoVsyncInfo[TargetId][n].LayerIndex  = l;
+                    Ext->PendingMpoVsyncInfo[TargetId][n].PresentId   = Ext->Sources[sid].MpoLastPresentId[l];
+                    Ext->PendingMpoVsyncInfo[TargetId][n].Flags.Value = 0U;
+                    n++;
+                }
+            }
+            if (n == 0UL) {
+                Ext->PendingMpoVsyncInfo[TargetId][0].LayerIndex  = 0UL;
+                Ext->PendingMpoVsyncInfo[TargetId][0].PresentId   = Ext->Sources[sid].MpoLastPresentId[0];
+                Ext->PendingMpoVsyncInfo[TargetId][0].Flags.Value = 0U;
+                n = 1UL;
+            }
+            OutNotify->InterruptType = DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.VidPnTargetId = TargetId;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.PhysicalAdapterMask = 1UL;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.MultiPlaneOverlayVsyncInfoCount = n;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.pMultiPlaneOverlayVsyncInfo =
+                &Ext->PendingMpoVsyncInfo[TargetId][0];
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuFrequency =
+                (Ext->QpcFrequency > 0ULL) ? Ext->QpcFrequency : 54000000ULL;
+            OutNotify->CrtcVsyncWithMultiPlaneOverlay2.GpuClockCounter = vsyncOsQpc;
+            OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        } else {
+            OutNotify->InterruptType                  = DXGK_INTERRUPT_CRTC_VSYNC;
+            OutNotify->CrtcVsync.VidPnTargetId        = TargetId;
+            OutNotify->CrtcVsync.PhysicalAddress      = Ext->Sources[sid].CurrentPrimarySegOffset;
+            OutNotify->CrtcVsync.PhysicalAdapterMask  = 1UL;
+            OutNotify->Flags.ValidPhysicalAdapterMask = 1U;
+        }
     } else {
         RtlZeroMemory(OutNotify, sizeof(*OutNotify));
         OutNotify->InterruptType                  = DXGK_INTERRUPT_DISPLAYONLY_VSYNC;
@@ -1546,13 +1669,12 @@ Vc7InterruptRoutine(
     BOOLEAN hasDxgkNotify = FALSE;
     BOOLEAN queueNotifyDpc = FALSE;
     BOOLEAN queueNode0Dpc = FALSE;
+    BOOLEAN queueNode1Dpc = FALSE;
     BOOLEAN queueHpdDpc = FALSE;
     DXGKARGCB_NOTIFY_INTERRUPT_DATA notify;
     ULONGLONG nowQpc;
     ULONGLONG cntStart;
     ULONGLONG cntEnd;
-    UNREFERENCED_PARAMETER(MessageNumber);
-
     if (ext == NULL || !ext->Started) {
         return FALSE;
     }
@@ -1562,69 +1684,82 @@ Vc7InterruptRoutine(
     nowQpc   = cntStart;
 
     {
-        LONG activeHw    = ext->Node0ActiveHw;
         ULONG firstT     = ext->PvNextTargetHint & 1UL;
-        BOOLEAN isDue[VC7_MAX_DISPLAY_TARGETS]    = { FALSE, FALSE };
         BOOLEAN polledPv[VC7_MAX_DISPLAY_TARGETS] = { FALSE, FALSE };
         BOOLEAN polledCore = FALSE;
         BOOLEAN polledHub  = FALSE;
-        LONGLONG lateness[VC7_MAX_DISPLAY_TARGETS] = { 0LL, 0LL };
-        ULONGLONG defPer = (ext->QpcFrequency > 0ULL) ? (ext->QpcFrequency / 60ULL) : 900000ULL;
+        BOOLEAN polledHevc = FALSE;
 
-        /* 1. Fast AXI V3D Core 0 check first (~0.4 us) when Core 0 is active (85%+ of IRQs) */
-        if (activeHw == VC7_NODE0_HW_CORE0 && ext->FullWddmMode && ext->Node0Ready) {
-            BOOLEAN n0QueueDpc = FALSE;
-            polledCore = TRUE;
-            if (Vc7Node0HandleCoreInterrupt(ext, &n0QueueDpc)) {
-                handled       = TRUE;
-                queueNode0Dpc = n0QueueDpc;
-            }
-        } else if (activeHw == VC7_NODE0_HW_HUB && ext->FullWddmMode && ext->Node0Ready) {
-            BOOLEAN n0QueueDpc = FALSE;
-            polledHub = TRUE;
-            if (Vc7Node0HandleHubInterrupt(ext, &n0QueueDpc)) {
-                handled       = TRUE;
-                queueNode0Dpc = n0QueueDpc;
+        /* 0. Direct O(1) dispatch by WDDM interrupt resource index (Vc7Irq* 0..7) when provided */
+        if (ext->FullWddmMode) {
+            if (MessageNumber == (ULONG)Vc7IrqV3dCore0 && ext->Node0Ready) {
+                BOOLEAN n0QueueDpc = FALSE;
+                polledCore = TRUE;
+                if (Vc7Node0HandleCoreInterrupt(ext, &n0QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode0Dpc = n0QueueDpc;
+                }
+            } else if (MessageNumber == (ULONG)Vc7IrqV3dHub && ext->Node0Ready) {
+                BOOLEAN n0QueueDpc = FALSE;
+                polledHub = TRUE;
+                if (Vc7Node0HandleHubInterrupt(ext, &n0QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode0Dpc = n0QueueDpc;
+                }
+            } else if (MessageNumber == (ULONG)Vc7IrqHevc && ext->Node1Ready && ext->HevcIrqsEnabled) {
+                BOOLEAN n1QueueDpc = FALSE;
+                polledHevc = TRUE;
+                if (Vc7Node1HandleInterrupt(ext, &n1QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode1Dpc = n1QueueDpc;
+                }
+            } else if (MessageNumber == (ULONG)Vc7IrqPv0 && ext->PvVsyncEnabled[0]) {
+                polledPv[0] = TRUE;
+                if (Vc7PollPvTargetVsyncIsr(ext, 0UL, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
+                    handled = TRUE;
+                }
+            } else if (MessageNumber == (ULONG)Vc7IrqPv1 && ext->PvVsyncEnabled[1]) {
+                polledPv[1] = TRUE;
+                if (Vc7PollPvTargetVsyncIsr(ext, 1UL, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
+                    handled = TRUE;
+                }
             }
         }
 
-        /* 2. Phase-locked PixelValve VSync check (~1.04 ms pre-VSync window) */
-        if (!handled) {
-            for (ULONG t = 0; t < VC7_MAX_DISPLAY_TARGETS; t++) {
-                if (ext->PvVsyncEnabled[t] && !polledPv[t]) {
-                    ULONGLONG gridLast = (ext->PvLastVsyncQpc[t] != 0ULL)
-                                             ? ext->PvLastVsyncQpc[t]
-                                             : ext->PvRawVsyncQpc[t];
-                    ULONGLONG per      = (ext->PvPeriodEstQpc[t] > 0ULL)
-                                             ? ext->PvPeriodEstQpc[t]
-                                             : defPer;
-                    if (gridLast == 0ULL || nowQpc < gridLast) {
-                        isDue[t]    = TRUE;
-                        lateness[t] = (LONGLONG)per;
-                    } else {
-                        ULONGLONG dueTicks = per - (per >> 4);
-                        lateness[t]        = (LONGLONG)(nowQpc - (gridLast + per));
-                        if ((nowQpc - gridLast) >= dueTicks) {
-                            isDue[t] = TRUE;
-                        }
-                    }
+        /* 1. Check all fast 500-960 MHz AXI engine interrupt status registers (~0.35 us each)
+         *    unconditionally BEFORE touching slow 27 MHz Display APB PixelValve bridges (~8-12 us). */
+        if (!handled && ext->FullWddmMode) {
+            if (ext->Node0Ready && !polledCore) {
+                BOOLEAN n0QueueDpc = FALSE;
+                polledCore = TRUE;
+                if (Vc7Node0HandleCoreInterrupt(ext, &n0QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode0Dpc = n0QueueDpc;
                 }
             }
-
-            if (isDue[0] && isDue[1]) {
-                firstT = (lateness[1] > lateness[0]) ? 1UL : 0UL;
-            } else if (isDue[1]) {
-                firstT = 1UL;
-            } else if (isDue[0]) {
-                firstT = 0UL;
+            if (!handled && ext->Node0Ready && !polledHub) {
+                BOOLEAN n0QueueDpc = FALSE;
+                polledHub = TRUE;
+                if (Vc7Node0HandleHubInterrupt(ext, &n0QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode0Dpc = n0QueueDpc;
+                }
             }
+            if (!handled && ext->Node1Ready && ext->HevcIrqsEnabled && !polledHevc) {
+                BOOLEAN n1QueueDpc = FALSE;
+                polledHevc = TRUE;
+                if (Vc7Node1HandleInterrupt(ext, &n1QueueDpc)) {
+                    handled       = TRUE;
+                    queueNode1Dpc = n1QueueDpc;
+                }
+            }
+        }
 
+        /* 2. Poll enabled PixelValve VSync targets only when no fast AXI engine asserted */
+        if (!handled) {
             for (ULONG step = 0; step < VC7_MAX_DISPLAY_TARGETS; step++) {
                 ULONG t = firstT ^ step;
-                if (isDue[t] && !polledPv[t]) {
-                    if (step == 1UL && activeHw != VC7_NODE0_HW_NONE) {
-                        break;
-                    }
+                if (ext->PvVsyncEnabled[t] && !polledPv[t]) {
                     polledPv[t] = TRUE;
                     if (Vc7PollPvTargetVsyncIsr(ext, t, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
                         handled = TRUE;
@@ -1634,32 +1769,7 @@ Vc7InterruptRoutine(
             }
         }
 
-        /* 3. Remaining V3D 7.1.6 block (MMU fault / TFU / Core 0) */
-        if (!handled && ext->FullWddmMode && ext->Node0Ready) {
-            BOOLEAN n0QueueDpc = FALSE;
-            if (!polledCore && Vc7Node0HandleCoreInterrupt(ext, &n0QueueDpc)) {
-                handled       = TRUE;
-                queueNode0Dpc = n0QueueDpc;
-            } else if (!polledHub && Vc7Node0HandleHubInterrupt(ext, &n0QueueDpc)) {
-                handled       = TRUE;
-                queueNode0Dpc = n0QueueDpc;
-            }
-        }
-
-        /* 4. Fallback poll for any enabled PixelValve not yet polled above */
-        if (!handled) {
-            for (ULONG step = 0; step < VC7_MAX_DISPLAY_TARGETS; step++) {
-                ULONG t = firstT ^ step;
-                if (ext->PvVsyncEnabled[t] && !polledPv[t]) {
-                    if (Vc7PollPvTargetVsyncIsr(ext, t, nowQpc, &notify, &hasDxgkNotify, &queueNotifyDpc)) {
-                        handled = TRUE;
-                        break;
-                    }
-                }
-            }
-        }
-
-        /* 5. Slow 27 MHz AON APB HPD check strictly last when no V3D or PV source asserted */
+        /* 3. Slow 27 MHz AON APB HPD check strictly last when no AXI or PV source asserted */
         if (!handled && ext->HpdIrqEnabled &&
             InterlockedCompareExchange(&ext->PendingHpdWork, 0, 0) == 0) {
             ULONG aonMask = Vc7MmioRead32NoFence(ext, Vc7MmioAonIntc, L2_2711_CPU_MASK_STATUS);
@@ -1695,6 +1805,17 @@ Vc7InterruptRoutine(
             }
         } else {
             (VOID)KeInsertQueueDpc(&ext->Node0Dpc, NULL, NULL);
+        }
+    }
+    if (queueNode1Dpc) {
+        if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
+            (VOID)InterlockedExchange(&ext->DeferNode1Kick, 1L);
+            if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L &&
+                InterlockedExchange(&ext->DeferNode1Kick, 0L) != 0L) {
+                (VOID)KeInsertQueueDpc(&ext->Node1Dpc, NULL, NULL);
+            }
+        } else {
+            (VOID)KeInsertQueueDpc(&ext->Node1Dpc, NULL, NULL);
         }
     }
     if (queueNotifyDpc &&
@@ -1733,8 +1854,31 @@ Vc7DpcRoutine(
     (VOID)InterlockedIncrement(&ext->InDxgkDpc);
     __prefetch((const void *)&ext->Node0Lock);
     __prefetch((const void *)&ext->Node0Tail);
+    __prefetch((const void *)&ext->Sources[0]);
+    __prefetch((const void *)&ext->Sources[0].MpoPlanes[0]);
+    __prefetch((const void *)&ext->Sources[0].MpoPlanes[1]);
+    __prefetch((const void *)&ext->Sources[0].MpoLastPresentId[0]);
+    for (ULONG ma = 0UL; ma < VC7_RECENT_CTX_SLOTS; ma++) {
+        const void *mAlloc = (const void *)ext->RecentMpoAlloc[ma];
+        if (mAlloc != NULL) {
+            __prefetch(mAlloc);
+        }
+    }
     if (ext->Node0Ring != NULL) {
         __prefetch((const void *)&ext->Node0Ring[ext->Node0Tail % VC7_NODE0_RING_SIZE]);
+    }
+    if (ext->HevcContextCount > 0L && ext->Node1Ring != NULL) {
+        ULONG n1Tail = ext->Node1Tail;
+        const UCHAR *n1Slot0 = (const UCHAR *)&ext->Node1Ring[n1Tail % VC7_NODE1_RING_SIZE];
+        const UCHAR *n1Slot1 = (const UCHAR *)&ext->Node1Ring[(n1Tail + 1UL) % VC7_NODE1_RING_SIZE];
+        __prefetch((const void *)&ext->Node1Lock);
+        __prefetch((const void *)&ext->Node1Tail);
+        __prefetch((const void *)n1Slot0);
+        __prefetch((const void *)(n1Slot0 + 64));
+        __prefetch((const void *)(n1Slot0 + 128));
+        __prefetch((const void *)n1Slot1);
+        __prefetch((const void *)(n1Slot1 + 64));
+        __prefetch((const void *)(n1Slot1 + 128));
     }
     __isb(_ARM64_BARRIER_SY);
     cntStart = Vc7ReadCntpct();
@@ -1757,6 +1901,9 @@ Vc7DpcRoutine(
             }
             if (InterlockedExchange(&ext->DeferNode0Kick, 0L) != 0L && ext->Node0Ready) {
                 (VOID)KeInsertQueueDpc(&ext->Node0Dpc, NULL, NULL);
+            }
+            if (InterlockedExchange(&ext->DeferNode1Kick, 0L) != 0L && ext->Node1Ready) {
+                (VOID)KeInsertQueueDpc(&ext->Node1Dpc, NULL, NULL);
             }
         }
         if (ext->FullWddmMode && ext->Node0Ready &&
@@ -2230,6 +2377,71 @@ Vc7RunEscapePattern(
     return status;
 }
 
+static LONG
+Vc7UserCacheExceptionFilter(
+    _In_ ULONG Code
+)
+{
+    UNREFERENCED_PARAMETER(Code);
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+_IRQL_requires_max_(PASSIVE_LEVEL)
+static NTSTATUS
+Vc7MaintainUserCacheRange(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONGLONG UserVa,
+    _In_ ULONGLONG ByteLength
+)
+{
+    ULONG line;
+    ULONG_PTR cur;
+    ULONG_PTR end;
+
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) {
+        return STATUS_INVALID_DEVICE_STATE;
+    }
+    if (UserVa < 0x10000ULL || ByteLength == 0ULL ||
+        ByteLength > (256ULL * 1024ULL * 1024ULL) ||
+        UserVa >= (ULONGLONG)MmUserProbeAddress ||
+        ByteLength > ((ULONGLONG)MmUserProbeAddress - UserVa)) {
+        return STATUS_INVALID_PARAMETER;
+    }
+
+    line = (Ext->DcacheLineBytes >= 16UL) ? Ext->DcacheLineBytes : 64UL;
+    cur  = (ULONG_PTR)UserVa;
+    end  = cur + (SIZE_T)ByteLength;
+
+    __try {
+        ProbeForRead((PVOID)cur, (SIZE_T)ByteLength, 1);
+        __dsb(_ARM64_BARRIER_SY);
+        while (cur < end) {
+            ULONG_PTR pageEnd  = (cur + PAGE_SIZE) & ~((ULONG_PTR)PAGE_SIZE - 1ULL);
+            ULONG_PTR chunkEnd = (end < pageEnd) ? end : pageEnd;
+            ULONG_PTR clStart  = cur & ~((ULONG_PTR)line - 1ULL);
+            volatile UCHAR touch = *(volatile const UCHAR *)cur;
+            (VOID)touch;
+            for (ULONG sp = 0UL;
+                 sp < 64UL &&
+                 (ReadAcquire(&Ext->InDxgkDpc) != 0L ||
+                  ReadAcquire(&Ext->DxgkDpcPending) != 0L ||
+                  ReadAcquire(&Ext->PendingNotifyFlags) != 0L);
+                 sp++) {
+                KeStallExecutionProcessor(10);
+            }
+            for (ULONG_PTR addr = clStart; addr < chunkEnd; addr += line) {
+                (VOID)__sys(ARM64_SYSINSTR(1, 3, 7, 14, 1) /* DC CIVAC */, (__int64)addr);
+            }
+            cur = chunkEnd;
+        }
+        __dsb(_ARM64_BARRIER_SY);
+    } __except (Vc7UserCacheExceptionFilter(GetExceptionCode())) {
+        return GetExceptionCode();
+    }
+
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_
 NTSTATUS
 Vc7Escape(
@@ -2243,11 +2455,22 @@ Vc7Escape(
     if (ext == NULL || pEscape == NULL || pEscape->pPrivateDriverData == NULL) {
         return STATUS_INVALID_PARAMETER;
     }
-    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), ExGetPreviousMode())) {
-        return STATUS_PRIVILEGE_NOT_HELD;
-    }
     if (!ext->Started || ext->Removing) {
         return STATUS_DEVICE_NOT_READY;
+    }
+
+    if (pEscape->PrivateDriverDataSize >= sizeof(VC7_USER_CACHE_ESCAPE)) {
+        VC7_USER_CACHE_ESCAPE uc;
+        RtlCopyMemory(&uc, pEscape->pPrivateDriverData, sizeof(uc));
+        if (uc.Magic == VC7_ESCAPE_MAGIC &&
+            uc.Version == VC7_ESCAPE_VERSION &&
+            uc.Op == Vc7EscapeUserCacheMaintain) {
+            return Vc7MaintainUserCacheRange(ext, uc.UserVa, uc.ByteLength);
+        }
+    }
+
+    if (!SeSinglePrivilegeCheck(RtlConvertLongToLuid(SE_LOAD_DRIVER_PRIVILEGE), ExGetPreviousMode())) {
+        return STATUS_PRIVILEGE_NOT_HELD;
     }
     if (pEscape->PrivateDriverDataSize < sizeof(VC7_ESCAPE_PACKET)) {
         return STATUS_BUFFER_TOO_SMALL;
@@ -2271,6 +2494,12 @@ Vc7Escape(
         (VOID)InterlockedExchange64(&ext->TfuBlitCount, 0);
         (VOID)InterlockedExchange(&ext->MaxIsrTimeUs, 0);
         (VOID)InterlockedExchange(&ext->MaxDpcTimeUs, 0);
+        (VOID)InterlockedExchange(&ext->PrimaryFlips, 0);
+        (VOID)InterlockedExchange(&ext->MpoFlips, 0);
+        (VOID)InterlockedExchange(&ext->MpoCheckCalls, 0);
+        (VOID)InterlockedExchange(&ext->MpoCheckRejected, 0);
+        (VOID)InterlockedExchange(&ext->HvsMpoPeakPlanes,
+                                  InterlockedCompareExchange(&ext->HvsMpoActivePlanes, 0, 0));
         return STATUS_SUCCESS;
 
     case Vc7EscapeDrawPattern:
@@ -2457,6 +2686,26 @@ Vc7Escape(
         return Vc7HdmiAudioEscapeTest(ext, ap);
     }
 
+    case Vc7EscapeMpoDiag: {
+        PVC7_MPO_ESCAPE_PACKET mp;
+        if (pEscape->PrivateDriverDataSize < sizeof(VC7_MPO_ESCAPE_PACKET)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        mp = (PVC7_MPO_ESCAPE_PACKET)pEscape->pPrivateDriverData;
+        (VOID)Vc7FillEscapeTelemetry(ext, &mp->Base);
+        return Vc7Hvs6EscapeMpoTest(ext, mp);
+    }
+
+    case Vc7EscapeNode1Diag: {
+        PVC7_NODE1_ESCAPE_PACKET np;
+        if (pEscape->PrivateDriverDataSize < sizeof(VC7_NODE1_ESCAPE_PACKET)) {
+            return STATUS_BUFFER_TOO_SMALL;
+        }
+        np = (PVC7_NODE1_ESCAPE_PACKET)pEscape->pPrivateDriverData;
+        (VOID)Vc7FillEscapeTelemetry(ext, &np->Base);
+        return Vc7Node1EscapeDiag(ext, np);
+    }
+
     default:
         return STATUS_NOT_SUPPORTED;
     }
@@ -2553,11 +2802,22 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
     Vc7AcquireModeLock(ext);
     ext->Started                  = FALSE;
     ext->Node0Ready               = FALSE;
+    ext->Node1Ready               = FALSE;
     ext->OsVsyncSourceEnabled[0]  = FALSE;
     ext->OsVsyncSourceEnabled[1]  = FALSE;
     ext->DesiredPvVsync[0]        = FALSE;
     ext->DesiredPvVsync[1]        = FALSE;
     ext->OsVsyncInterruptEnabled  = FALSE;
+    for (ULONG s = 0UL; s < VC7_MAX_DISPLAY_TARGETS; s++) {
+        ext->Sources[s].MpoFlipMode         = FALSE;
+        ext->Sources[s].MpoActive           = FALSE;
+        ext->Sources[s].MpoActivePlaneCount = 0UL;
+        RtlZeroMemory(ext->Sources[s].MpoPlanes, sizeof(ext->Sources[s].MpoPlanes));
+        RtlZeroMemory(ext->Sources[s].MpoLastPresentId, sizeof(ext->Sources[s].MpoLastPresentId));
+        RtlZeroMemory(ext->Sources[s].MpoLayerSeen, sizeof(ext->Sources[s].MpoLayerSeen));
+        ext->PendingVsyncUseMpo2[s]  = FALSE;
+        ext->PendingMpoVsyncCount[s] = 0UL;
+    }
     {
         KIRQL vsIrql;
         KeAcquireSpinLock(&ext->SynthVsyncLock, &vsIrql);
@@ -2576,7 +2836,9 @@ Vc7StopDeviceAndReleasePostDisplayOwnership(
         Vc7AonSetHpdInterrupt(ext, FALSE);
     }
     if (ext->FullWddmMode) {
+        Vc7Node1DisableHwIrqs(ext);
         (VOID)KeRemoveQueueDpc(&ext->Node0Dpc);
+        (VOID)KeRemoveQueueDpc(&ext->Node1Dpc);
         (VOID)KeRemoveQueueDpc(&ext->DxgkNotifyDpc);
     }
     (VOID)KeRemoveQueueDpc(&ext->HvsFlipDpc);
@@ -2821,7 +3083,9 @@ Vc7ControlInterrupt(
 
     Vc7TraceSlot(ext, 19, VC7_TRACE_YELLOW);
     if (InterruptType == DXGK_INTERRUPT_DISPLAYONLY_VSYNC ||
-        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC) {
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC ||
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY ||
+        InterruptType == DXGK_INTERRUPT_CRTC_VSYNC_WITH_MULTIPLANE_OVERLAY2) {
         ext->OsVsyncSourceEnabled[0] = EnableInterrupt;
         ext->OsVsyncSourceEnabled[1] = EnableInterrupt;
         Vc7RecomputeDesiredVsync(ext);

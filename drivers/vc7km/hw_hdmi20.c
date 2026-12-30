@@ -983,9 +983,11 @@ Vc7HdmiProbeTarget(
     }
 
     /* Ensure HDMI state-machine clock (M2MC) is enabled & >= min_rate before touching HDMI registers */
-    (VOID)Vc7MboxConfigureDisplayClocks(Ext, 148500000UL, &hsmHz);
-    if (hsmHz > 0) {
-        Ext->HsmClockHz = hsmHz;
+    if (Ext->HsmClockHz == 0UL) {
+        (VOID)Vc7MboxConfigureDisplayClocks(Ext, 148500000UL, &hsmHz);
+        if (hsmHz > 0UL) {
+            Ext->HsmClockHz = hsmHz;
+        }
     }
 
     if (TargetId == 1 && Ext->HsmClockHz == 0 && !tgt->HpdForceOverride) {
@@ -1817,8 +1819,8 @@ Vc7HdmiEnableMode(
     }
 
     /* 5. Commit HVS6 dlist & start HVS channel */
-    Vc7Hvs6InitChannel(Ext, TargetId, Timing);
-    Vc7Hvs6UpdateChannelPlanes(Ext, TargetId, SourceId, FALSE);
+    tgt->DpmsOff = FALSE;
+    Vc7Hvs6InitChannel(Ext, TargetId, SourceId, Timing);
 
     /* 6. Configure PixelValve (ppc = 1 on BCM2712 progressive) */
     Vc7MmioWrite32(Ext, pv, PV_HORZA, ((Timing->HBackPorch & 0xFFFFUL) << 16) | (Timing->HSyncWidth & 0xFFFFUL));

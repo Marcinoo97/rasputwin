@@ -31,6 +31,7 @@
 | **Onboard Wi-Fi** | 5 GHz VHT80 4S TX / 2.4 GHz WPA3 Down | `216.1 Mbps` / **`37.1 Mbps`** | `260.6 Mbps` / `30.7 Mbps` | **`83.0%` / `120.8%`** | [§2.7 Onboard Wi-Fi](BENCHMARKS_DETAILED.md#27-category-7-onboard-cyw43455-80211ac-wi-fi) |
 | **2D Web & Display** | Chrome 159 MotionMark 1.3.1 / 60s VSync | `513.9 @ 60fps` / **`60.00 fps`** | `554.9 @ 60fps` / **`60.00 fps`** | **`92.6%` / `100.0%`** | [§2.8 Chrome 159 2D Suite](BENCHMARKS_DETAILED.md#28-category-8-2d-display--clean-google-chrome-159-benchmarks) |
 | **VideoCore VII 3D** | Chrome 159 Aquarium 20k / Geometry / VSBM | **`25.15`** / **`161.3`** / **`4.04 fps`** | `14.97` / `88.3` / `3.96 fps` | **`168.0%` / `182.7%` / `102.0%`** | [§2.9 Chrome 159 3D Suite](BENCHMARKS_DETAILED.md#29-category-9-videocore-vii-3d-graphics-in-clean-google-chrome-159) |
+| **4Kp60 HEVC Video** | `4Kp60` 10-bit `MPO3` / `120 Mbps` *Jellyfish* | **`60.00 fps` (`4.2%` CPU)** / **`0` drops (`5.5%` CPU)** | `60.00 fps` (`V4L2` + `DRM`) | **`100.0%`** (`123.5 fps` raw) | [§2.5 4Kp60 Hardware HEVC](#25-4kp60-8-bit--10-bit-hardware-hevc-video-decode) |
 
 ---
 
@@ -70,6 +71,20 @@ Tested wireless-only 10–15 feet from a TP-Link Omada EAP773 Wi-Fi 7 access poi
 - **Locked 60 Hz scanout:** Holds `3,600 / 3,600` frames at **`60.00 fps`** with zero dropped frames over 60 seconds and tighter `p99` pacing than Wayland on Raspberry Pi OS: `16.73 ms` vs `17.34 ms`.
 - **2D MotionMark 1.3.1:** Achieves **`92.6%` overall parity** at `513.88` vs `554.88`, leading in 4 of 8 subtests including *Multiply*, *Canvas Arcs*, *Images*, and *Suits*.
 - **3D WebGL & QPU compute:** Outpaces Mesa on Raspberry Pi OS by **`+68.0%`** in 20,000-fish WebGL Aquarium at `25.15` vs `14.97 fps` and **`+82.7%`** in GPUScore Geometry Stress at `161.3` vs `88.3 fps`, while matching heavy PBR fragment shading at `95.5%` and leading Volume Shader raymarching at `4.04` vs `3.96 fps`.
+
+### 2.5 4Kp60 8-Bit & 10-Bit Hardware HEVC Video Decode
+
+Starting in `vc7km` `0.4.0.0`, RasPutWin enables the `BCM2712` stateless `BRCM2716` HEVC hardware decoder (`WDDM 2.7` `Node 1`), `D3D11VA` `HEVC_VLD_Main` / `HEVC_VLD_Main10` + `Node 0` `VideoProcessorBlt` (`vc7umd11.dll`), an inbox `dirid 13` asynchronous Hardware Media Foundation Transform (`vc7hevcmft.dll`), and zero-copy 2-plane `HVS6` Multi-Plane Overlays (`MPO3` across `NV12`, `P010`, and `SAND128`):
+
+| 4K (`3840×2160`) Reference Clip | Profile & Bitrate | CPU Software Decode (`0.3.8.3`, `Hwdec=no`) | Hardware `D3D11VA` + `HVS6 MPO3` (`0.4.0.0`, `Planes=2`) | Raw Hardware Decode Ceiling |
+| :--- | :--- | :--- | :--- | ---: |
+| `bbb_4kp30_8bit_15m.mp4` (`30 fps`) | `Main` L5.0, `15.25 Mbps` | `89.6%` CPU · `398 / 900` drops (`44.2%`) | **`3.00%` CPU · `0` drops** (`4.76%` in `mpv` `vo_gpu`) | **`138.9 fps`** (`4.6×`) |
+| `bbb_4kp60_8bit_22m.mp4` (`60 fps`) | `Main` L5.1, `22.39 Mbps` | `87.0%` CPU · `855 / 1,800` drops (`47.5%`) | **`5.25%` CPU · `0` drops** (`9.18%` in `mpv` `vo_gpu`) | **`148.3 fps`** (`2.5×`) |
+| `bbb_4kp60_10bit_25m.mp4` (`60 fps`) | `Main 10` L5.1, `25.62 Mbps` | `90.1%` CPU · `637+` drops (`~14.5 fps` stall) | **`4.21%` CPU · `0` drops** (`9.11%` in `mpv` `vo_gpu`) | **`123.5 fps`** (`2.1×`) |
+| `jellyfish_4k_hevc_10bit_120m.mkv` (`30 fps`) | `Main 10` L5.1, `119.85 Mbps` | `99.96%` CPU · `328 / 900` drops (`~12 fps`) | **`5.54%` CPU · `0` drops** (`8.56%` in `mpv` `vo_gpu`) | **`69.5 fps`** (`2.3×`) |
+
+- **Zero Store codec packs needed:** Clean Retail GA Windows 11 26H2 plays 4Kp60 8-bit and 10-bit `.mp4` / `.mkv` HEVC out of the box in inbox Windows *Media Player*, *Photos*, `IMFMediaEngine`, Google Chrome `<video>`, VLC (`3.0.24+` ARM64), `mpv --hwdec=d3d11va`, and `ffmpeg -hwaccel d3d11va` *(note: Microsoft Edge gates HTML5 H.265 demuxing on Microsoft's Store `HEVC Video Extensions` package)*.
+- **Zero boot RAM carveout:** Contiguous 38-bit `SAND128` DPB slices and `BRCM2716` `PU`/`COEFF` scratch buffers allocate lazily when the first HEVC decoder opens (`0 B` reserved at idle desktop) and release cleanly on close.
 
 ---
 

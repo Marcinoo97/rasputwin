@@ -6,7 +6,7 @@
  *   - OpenAdapter10_2 (sole DLL export)
  *   - CloseAdapter
  *   - GetSupportedVersions (WDDM 2.2 -> 2.0 -> 11.1 -> 11.0 -> 10.1 -> 10.0)
- *   - GetCaps (FL 9_3, SM 4.0/CS 4.x, FreeThreaded, TBDR, UMA non-coherent _CCA=0,
+ *   - GetCaps (FL 11_0, SM 5.0/CS 5.0, FreeThreaded, TBDR, UMA non-coherent _CCA=0,
  *              31-bit GPU VA, WDDM 2.2 Runtime Shader Cache)
  *
  * Copyright (c) 2026, RasPutWin Project.
@@ -124,7 +124,8 @@ extern "C" HRESULT APIENTRY Vc7GetCaps(
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_2) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11_1DDI_3DPIPELINELEVEL_9_3) |
             D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_0) |
-            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1);
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_10_1) |
+            D3D11DDI_ENCODE_3DPIPELINESUPPORT_CAP(D3D11DDI_3DPIPELINELEVEL_11_0);
         return S_OK;
     }
 
@@ -155,7 +156,10 @@ extern "C" HRESULT APIENTRY Vc7GetCaps(
         if (pData->DataSize < sizeof(D3D11_1DDI_D3D11_OPTIONS_DATA)) {
             return E_INVALIDARG;
         }
+        /* WDDM 1.2+ UMD (D3DWDDM2_2_DDI_SUPPORTED) with NV12/P010 format support
+         * causes d3d11.dll to advertise D3D11_FEATURE_DATA_D3D11_OPTIONS.ExtendedResourceSharing = TRUE. */
         D3D11_1DDI_D3D11_OPTIONS_DATA *opts = (D3D11_1DDI_D3D11_OPTIONS_DATA *)pData->pData;
+        memset(opts, 0, sizeof(*opts));
         opts->OutputMergerLogicOp = FALSE;
         opts->AssignDebugBinarySupport = FALSE;
         return S_OK;

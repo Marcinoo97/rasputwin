@@ -72,7 +72,7 @@ UEFI, ACPI, and ARM SMC / TPM 2.0 CRB interfaces (`ACPI\MSFT0101`). It is built 
    - **Complete Corresponding Source in Tree:** `firmware/third_party/wolfssl/` (together with `firmware/third_party/ms-tpm-20-ref/`, `firmware/third_party/arm-trusted-firmware/`, and `firmware/ftpm-el3/`, providing 100% offline reproducible source for `BL31`; full GPLv3 text at `firmware/third_party/wolfssl/COPYING` and `LICENSING`).
    - **License:** `GPL-3.0-or-later` (compiled into `libftpm_el3.a` and linked solely inside the standalone EL3 Secure Monitor `BL31` binary embedded in `firmware/out/RPI_EFI.fd`; zero wolfSSL code is used in or linked with any Windows kernel or user-mode driver).
    - **Copyright:** Copyright (C) 2006-2026 wolfSSL Inc.
-5. **Raspberry Pi 5 Device Tree Blob (`bcm2712-rpi-5-b.dtb` & `overlays/nospi10.dtbo`):**
+5. **Raspberry Pi 5 Device Tree Blobs (`bcm2712-rpi-5-b.dtb`, `bcm2712d0-rpi-5-b.dtb` & `overlays/nospi10.dtbo`):**
    - **Upstream:** https://github.com/raspberrypi/firmware
    - **License:** `BSD-3-Clause` / `GPL-2.0` dual-licensed upstream Devicetree source.
    - **Copyright:** Copyright (c) Raspberry Pi Ltd / Broadcom.

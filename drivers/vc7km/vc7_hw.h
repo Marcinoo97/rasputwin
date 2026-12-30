@@ -210,10 +210,21 @@ typedef enum _VC7_IRQ_SLOT {
 #define HVS_PIXEL_FORMAT_RGBA8888     7UL
 #define HVS_PIXEL_FORMAT_YCBCR_YUV420_2PLANE 9UL
 #define HVS_PIXEL_FORMAT_YCBCR_10BIT  17UL
+#define HVS_PIXEL_FORMAT_YCBCR_P010   24UL
 #define HVS_PIXEL_ORDER_RGBA          0UL
 #define HVS_PIXEL_ORDER_BGRA          1UL
 #define HVS_PIXEL_ORDER_ARGB          2UL /* Windows little-endian B8G8R8X8 / B8G8R8A8 */
 #define HVS_PIXEL_ORDER_ABGR          3UL
+
+#define HVS_SCL_MODE_PPF              0UL
+#define HVS_SCL_MODE_TPZ              3UL
+#define HVS_SCL_MODE_PPF_H            4UL
+#define HVS_SCL_MODE_PPF_V            5UL
+
+/* Resident PPF filter kernel offsets in HVS6 Dlist SRAM [0x000..0x03F] */
+#define VC7_DLIST_KERNEL_SYMCUBIC     0x001UL
+#define VC7_DLIST_KERNEL_MITCHELL     0x020UL
+#define VC7_DLIST_KERNEL_NEAREST      0x02DUL
 
 #define SCALER6_POS0_START_Y(v)       (((ULONG)(v) & 0x1FFFUL) << 16)
 #define SCALER6_POS0_HFLIP            (1UL << 15)
@@ -223,6 +234,8 @@ typedef enum _VC7_IRQ_SLOT {
 #define SCALER6_CTL2_ALPHA_MODE_FIXED (1UL << 30)
 #define SCALER6_CTL2_ALPHA_PREMULT    (1UL << 29)
 #define SCALER6_CTL2_ALPHA_MIX        (1UL << 28)
+#define SCALER6_CTL2_CSC_ENABLE       (1UL << 25)
+#define SCALER6_CTL2_CSC_INDEX(x)     (((x) & 0xFUL) << 16)
 #define SCALER6_CTL2_ALPHA(v)         (((v) & 0xFFFUL) << 4)
 
 #define SCALER6_POS1_SCL_LINES(v)     (((v) & 0x1FFFUL) << 16)
@@ -236,6 +249,7 @@ typedef enum _VC7_IRQ_SLOT {
 #define SCALER6_PTR0_UPM_BUFF_2LINES  (0UL << 8)
 #define SCALER6_PTR0_UPPER_ADDR(p40)  ((ULONG)(((p40) >> 32) & 0xFFULL))
 #define SCALER6_PTR2_PITCH(p)         ((p) & 0x1FFFFUL)
+#define SCALER6_PTR2_SAND(fetch32, colH) ((((fetch32) & 0xFFFFUL) << 16) | ((colH) & 0xFFFFUL))
 
 /* =========================================================================
  * PixelValve (PV0/PV1)
