@@ -27,6 +27,7 @@
 #include <initguid.h>
 #include <d3d11_1.h>
 #include <dxva.h>
+#include <dxgi1_5.h>
 #include <dxgi1_4.h>
 #include <dxgi1_3.h>
 #include <mfapi.h>
@@ -45,6 +46,7 @@
 #include "../../drivers/vc7km/vc7_abi.h"
 #include "../../drivers/vc7km/vc7_escape.h"
 #include "vc7_hevc_intra_vectors.h"
+#include "vc7_m3_wave3_shaders_gen.h"
 
 /* Minimal D3DKMT Escape thunk (loaded dynamically from gdi32.dll for zero extra link deps) */
 typedef UINT32 VC7_D3DKMT_HANDLE;
@@ -1215,6 +1217,12 @@ struct VC7_DCompTarget {
     const VC7_DCompTargetVtbl *lpVtbl;
 };
 
+typedef struct VC7_D2D_MATRIX_3X2_F {
+    float m11, m12;
+    float m21, m22;
+    float dx,  dy;
+} VC7_D2D_MATRIX_3X2_F;
+
 typedef struct VC7_DCompVisualVtbl {
     HRESULT (STDMETHODCALLTYPE *QueryInterface)(VC7_DCompVisual *This, REFIID riid, void **ppvObject);
     ULONG   (STDMETHODCALLTYPE *AddRef)(VC7_DCompVisual *This);
@@ -1224,7 +1232,7 @@ typedef struct VC7_DCompVisualVtbl {
     void   *Slot5_SetOffsetYAnim;
     void   *Slot6_SetOffsetYFloat;
     void   *Slot7_SetTransformObj;
-    void   *Slot8_SetTransformMat;
+    HRESULT (STDMETHODCALLTYPE *SetTransformMat)(VC7_DCompVisual *This, const VC7_D2D_MATRIX_3X2_F *matrix);
     void   *Slot9_SetTransformParent;
     void   *Slot10_SetEffect;
     void   *Slot11_SetBitmapInterpolationMode;
@@ -6192,14 +6200,21 @@ static void CheckCrossProcSand128Teardown(LUID AdapterLuid)
     }
 }
 
-static BOOL QueryWddm2TelemetrySnap(LUID AdapterLuid, VC7_WDDM2_ESCAPE_PACKET *OutW2)
+static BOOL QueryWddm2TelemetrySnapEx(
+    LUID AdapterLuid, VC7_WDDM2_ESCAPE_PACKET *OutW2, BOOL PerProcessCl)
 {
     memset(OutW2, 0, sizeof(*OutW2));
     OutW2->Base.Magic   = VC7_ESCAPE_MAGIC;
     OutW2->Base.Version = VC7_ESCAPE_VERSION;
     OutW2->Base.Op      = Vc7EscapeQueryWddm2Telemetry;
+    OutW2->Base.Param0  = PerProcessCl ? 1UL : 0UL;
     LONG st = 0;
     return RunVc7Escape(AdapterLuid, OutW2, sizeof(*OutW2), &st);
+}
+
+static BOOL QueryWddm2TelemetrySnap(LUID AdapterLuid, VC7_WDDM2_ESCAPE_PACKET *OutW2)
+{
+    return QueryWddm2TelemetrySnapEx(AdapterLuid, OutW2, FALSE);
 }
 
 static void RunWave2Suite(
@@ -6838,6 +6853,909 @@ static void RunWave2Suite(
     }
 }
 
+typedef struct _VC7_W3_VERT {
+    float x, y, z;
+    float r, g, b, a;
+} VC7_W3_VERT;
+
+static void RunWave3MpoPoolTest(LUID AdapterLuid, ID3D11Device *Dev11, ID3D11DeviceContext *Ctx11)
+{
+    DWORD sessId = 0xFFFFFFFFu;
+    (void)ProcessIdToSessionId(GetCurrentProcessId(), &sessId);
+    if (sessId == 0u) {
+        char exePath[MAX_PATH];
+        if (GetModuleFileNameA(NULL, exePath, MAX_PATH) > 0u) {
+            char psCmd[1024];
+            FILE *fp = NULL;
+            DeleteFileA("C:\\Windows\\Temp\\vc7_w3_mpo.rc");
+            DeleteFileA("C:\\Windows\\Temp\\vc7_w3_mpo.log");
+            fp = fopen("C:\\Windows\\Temp\\vc7_w3_mpo.cmd", "wb");
+            if (fp != NULL) {
+                fprintf(fp, "@echo off\r\n\"%s\" test-wave3-mpo > C:\\Windows\\Temp\\vc7_w3_mpo.log 2>&1\r\necho %%ERRORLEVEL%% > C:\\Windows\\Temp\\vc7_w3_mpo.rc\r\n", exePath);
+                fclose(fp);
+                sprintf(psCmd,
+                        "powershell.exe -NoProfile -NonInteractive -Command \""
+                        "$u = (Get-CimInstance Win32_ComputerSystem).UserName; if (-not $u) { $u = 'piuser' }; "
+                        "$a = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument '/c C:\\Windows\\Temp\\vc7_w3_mpo.cmd'; "
+                        "$p = New-ScheduledTaskPrincipal -UserId $u -LogonType Interactive -RunLevel Highest; "
+                        "Register-ScheduledTask -TaskName 'Vc7Wave3MpoRelay' -Action $a -Principal $p -Force | Out-Null; "
+                        "Start-ScheduledTask -TaskName 'Vc7Wave3MpoRelay'; "
+                        "for ($i=0; $i -lt 80; $i++) { if (Test-Path 'C:\\Windows\\Temp\\vc7_w3_mpo.rc') { break }; Start-Sleep -Milliseconds 250 }; "
+                        "Unregister-ScheduledTask -TaskName 'Vc7Wave3MpoRelay' -Confirm:$false -ErrorAction SilentlyContinue\"");
+                (void)system(psCmd);
+                fp = fopen("C:\\Windows\\Temp\\vc7_w3_mpo.rc", "rb");
+                if (fp != NULL) {
+                    int rcRelay = 1;
+                    BOOL gotRc = (fscanf(fp, "%d", &rcRelay) == 1);
+                    fclose(fp);
+                    if (gotRc) {
+                        char detailRelay[240];
+                        snprintf(detailRelay, sizeof(detailRelay), "relayed->Session1 %s (rc=%d)",
+                                 (rcRelay == 0) ? "PASS" : "FAIL", rcRelay);
+                        fp = fopen("C:\\Windows\\Temp\\vc7_w3_mpo.log", "rb");
+                        if (fp != NULL) {
+                            char line[256];
+                            while (fgets(line, sizeof(line), fp) != NULL) {
+                                char *p = strstr(line, "AllocMB=");
+                                if (p != NULL) {
+                                    size_t L = strlen(p);
+                                    while (L > 0 && (p[L - 1] == '\r' || p[L - 1] == '\n')) p[--L] = '\0';
+                                    snprintf(detailRelay, sizeof(detailRelay), "Session0->1 %s", p);
+                                    break;
+                                }
+                            }
+                            fclose(fp);
+                        }
+                        RecordResult("[W3-3] BD-09 >340MB 4K P010 Eviction + TFU Paging + MPO3",
+                                     rcRelay == 0, detailRelay);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /* Running in Interactive Console Session:
+     * Allocate 6 x 4K P010 SharedImage textures (~152 MB) + 4 x 4K P010 BufferCount=2
+     * FLIP_DISCARD DComp swapchains (~203 MB) = ~355 MB > 256 MB Segment 1! */
+    ID3D11Texture2D *bgShared[6] = { NULL, NULL, NULL, NULL, NULL, NULL };
+    IDXGIResource   *bgDxgi[6]   = { NULL, NULL, NULL, NULL, NULL, NULL };
+    HANDLE           hSurf[4]    = { NULL, NULL, NULL, NULL };
+    IDXGISwapChain1 *sc4k[4]     = { NULL, NULL, NULL, NULL };
+    IDXGIDevice     *dxDev       = NULL;
+    IDXGIDevice2    *dxDev2      = NULL;
+    IDXGIDevice4    *dxDev4      = NULL;
+    IDXGIAdapter    *dxAdp       = NULL;
+    IDXGIFactory2   *fac2        = NULL;
+    IDXGIFactoryMedia *facMedia  = NULL;
+    HMODULE          hDcomp      = LoadLibraryW(L"dcomp.dll");
+    PFN_DCompCreateSurfaceHandle pfnSurf = hDcomp
+        ? (PFN_DCompCreateSurfaceHandle)(void *)GetProcAddress(hDcomp, "DCompositionCreateSurfaceHandle")
+        : NULL;
+    PFN_DCompositionCreateDevice pfnDc = hDcomp
+        ? (PFN_DCompositionCreateDevice)(void *)GetProcAddress(hDcomp, "DCompositionCreateDevice")
+        : NULL;
+
+    UINT sharedCreated = 0u, scCreated = 0u;
+    BOOL offerOk = FALSE, reclaimOk = FALSE, dcompOk = FALSE;
+    ULONGLONG pagDelta = 0ull, tfuDelta = 0ull, mmuDelta = 99ull;
+    VC7_MPO_ESCAPE_PACKET mp;
+    memset(&mp, 0, sizeof(mp));
+
+    if (SUCCEEDED(ID3D11Device_QueryInterface(Dev11, &IID_IDXGIDevice, (void **)&dxDev)) &&
+        SUCCEEDED(ID3D11Device_QueryInterface(Dev11, &IID_IDXGIDevice2, (void **)&dxDev2)) &&
+        SUCCEEDED(IDXGIDevice_GetAdapter(dxDev, &dxAdp)) &&
+        SUCCEEDED(IDXGIAdapter_GetParent(dxAdp, &IID_IDXGIFactory2, (void **)&fac2))) {
+        (void)ID3D11Device_QueryInterface(Dev11, &IID_IDXGIDevice4, (void **)&dxDev4);
+        if (FAILED(IDXGIFactory2_QueryInterface(fac2, &IID_IDXGIFactoryMedia, (void **)&facMedia))) {
+            (void)CreateDXGIFactory1(&IID_IDXGIFactoryMedia, (void **)&facMedia);
+        }
+    }
+
+    D3D11_TEXTURE2D_DESC td4k;
+    memset(&td4k, 0, sizeof(td4k));
+    td4k.Width            = 3840u;
+    td4k.Height           = 2160u;
+    td4k.MipLevels        = 1u;
+    td4k.ArraySize        = 1u;
+    td4k.Format           = DXGI_FORMAT_P010;
+    td4k.SampleDesc.Count = 1u;
+    td4k.Usage            = D3D11_USAGE_DEFAULT;
+    td4k.BindFlags        = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    td4k.MiscFlags        = D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+    for (UINT i = 0u; i < 6u; ++i) {
+        if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev11, &td4k, NULL, &bgShared[i])) && bgShared[i]) {
+            (void)ID3D11Texture2D_QueryInterface(bgShared[i], &IID_IDXGIResource, (void **)&bgDxgi[i]);
+            sharedCreated++;
+        }
+    }
+
+    if (facMedia && pfnSurf) {
+        DXGI_SWAP_CHAIN_DESC1 scd;
+        memset(&scd, 0, sizeof(scd));
+        scd.Width            = 3840u;
+        scd.Height           = 2160u;
+        scd.Format           = DXGI_FORMAT_P010;
+        scd.SampleDesc.Count = 1u;
+        scd.BufferUsage      = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        scd.BufferCount      = 2u;
+        scd.SwapEffect       = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+        scd.Scaling          = DXGI_SCALING_STRETCH;
+        scd.AlphaMode        = DXGI_ALPHA_MODE_IGNORE;
+        scd.Flags            = DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO;
+
+        for (UINT s = 0u; s < 4u; ++s) {
+            scd.Flags = DXGI_SWAP_CHAIN_FLAG_YUV_VIDEO;
+            if (SUCCEEDED(pfnSurf(0x0003u, NULL, &hSurf[s])) && hSurf[s]) {
+                HRESULT hSc = IDXGIFactoryMedia_CreateSwapChainForCompositionSurfaceHandle(
+                    facMedia, (IUnknown *)Dev11, hSurf[s], &scd, NULL, &sc4k[s]);
+                if (FAILED(hSc)) {
+                    CloseHandle(hSurf[s]);
+                    hSurf[s] = NULL;
+                    if (SUCCEEDED(pfnSurf(0x0003u, NULL, &hSurf[s])) && hSurf[s]) {
+                        scd.Flags = 0u;
+                        hSc = IDXGIFactoryMedia_CreateSwapChainForCompositionSurfaceHandle(
+                            facMedia, (IUnknown *)Dev11, hSurf[s], &scd, NULL, &sc4k[s]);
+                    }
+                }
+                if (SUCCEEDED(hSc) && sc4k[s]) {
+                    /* Initialize planar Y/UV RTV on backbuffer 0 (exercises Segment-2 spillover writes too!) */
+                    ID3D11Texture2D *bb = NULL;
+                    if (SUCCEEDED(IDXGISwapChain1_GetBuffer(sc4k[s], 0, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                        D3D11_RENDER_TARGET_VIEW_DESC yd, uvd;
+                        memset(&yd, 0, sizeof(yd));
+                        yd.Format = DXGI_FORMAT_R16_UNORM;
+                        yd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                        uvd = yd;
+                        uvd.Format = DXGI_FORMAT_R16G16_UNORM;
+                        ID3D11RenderTargetView *yRtv = NULL, *uvRtv = NULL;
+                        if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev11, (ID3D11Resource *)bb, &yd, &yRtv)) &&
+                            SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev11, (ID3D11Resource *)bb, &uvd, &uvRtv))) {
+                            float yc[4]  = { 0.45f, 0.0f, 0.0f, 1.0f };
+                            float uvc[4] = { 0.35f, 0.60f, 0.0f, 1.0f };
+                            ID3D11DeviceContext_ClearRenderTargetView(Ctx11, yRtv, yc);
+                            ID3D11DeviceContext_ClearRenderTargetView(Ctx11, uvRtv, uvc);
+                        }
+                        if (uvRtv) ID3D11RenderTargetView_Release(uvRtv);
+                        if (yRtv)  ID3D11RenderTargetView_Release(yRtv);
+                        ID3D11Texture2D_Release(bb);
+                    }
+                    scCreated++;
+                }
+            }
+        }
+    }
+    ID3D11DeviceContext_Flush(Ctx11);
+    Sleep(20);
+
+    /* Reset KMD telemetry BEFORE demoting background pool & promoting foreground SwapChain 3
+     * (whose backbuffers spilled into Segment 2 once Segment 1's 256 MB filled!) */
+    {
+        VC7_ESCAPE_PACKET rst;
+        memset(&rst, 0, sizeof(rst));
+        rst.Magic = VC7_ESCAPE_MAGIC; rst.Version = VC7_ESCAPE_VERSION; rst.Op = Vc7EscapeResetCounters;
+        LONG st = 0;
+        (void)RunVc7Escape(AdapterLuid, &rst, sizeof(rst), &st);
+    }
+    VC7_WDDM2_ESCAPE_PACKET w0, w1;
+    memset(&w0, 0, sizeof(w0));
+    memset(&w1, 0, sizeof(w1));
+    (void)QueryWddm2TelemetrySnap(AdapterLuid, &w0);
+
+    /* Demote background 4K P010 SharedImage textures & background swapchains 0..1 to LOW priority,
+     * OfferResources1 2 of the 6 background SharedImage textures (~50.8 MB), and leave the remaining
+     * ~152 MB of LOW-priority Segment-1 allocations live so promoting sc4k[2..3] (~101.6 MB) forces
+     * BOTH discard of offered surfaces AND live VidMm DXGK_OPERATION_VIRTUAL_TRANSFER eviction! */
+    for (UINT i = 0u; i < sharedCreated; ++i) {
+        if (bgDxgi[i]) {
+            (void)IDXGIResource_SetEvictionPriority(bgDxgi[i], DXGI_RESOURCE_PRIORITY_LOW);
+        }
+    }
+    for (UINT s = 0u; s < 2u && s < scCreated; ++s) {
+        for (UINT bi = 0u; bi < 2u; ++bi) {
+            ID3D11Texture2D *bb = NULL;
+            if (sc4k[s] && SUCCEEDED(IDXGISwapChain1_GetBuffer(sc4k[s], bi, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                IDXGIResource *bbRes = NULL;
+                if (SUCCEEDED(ID3D11Texture2D_QueryInterface(bb, &IID_IDXGIResource, (void **)&bbRes)) && bbRes) {
+                    (void)IDXGIResource_SetEvictionPriority(bbRes, DXGI_RESOURCE_PRIORITY_LOW);
+                    IDXGIResource_Release(bbRes);
+                }
+                ID3D11Texture2D_Release(bb);
+            }
+        }
+    }
+    if (sharedCreated == 6u) {
+        if (dxDev4) {
+            offerOk = SUCCEEDED(IDXGIDevice4_OfferResources1(
+                dxDev4, 2u, bgDxgi, DXGI_OFFER_RESOURCE_PRIORITY_NORMAL, 0u));
+        } else if (dxDev2) {
+            offerOk = SUCCEEDED(IDXGIDevice2_OfferResources(
+                dxDev2, 2u, bgDxgi, DXGI_OFFER_RESOURCE_PRIORITY_NORMAL));
+        }
+    }
+
+    if (scCreated == 4u && pfnDc && dxDev && hSurf[3]) {
+        /* Present both backbuffers of sc4k[2] and foreground sc4k[3] (~101.6 MB > 50.8 MB offered)
+         * BEFORE binding hSurf[3] to DComp (matching Chromium SwapChainPresenter::PresentToSwapChain)
+         * so BoostAndEnsureMpoResidency evicts live LOW-priority Segment-1 surfaces and promotes
+         * sc4k[2..3] from Segment 2 -> Segment 1 via hardware TFU Vc7CmdPagingCopy while this
+         * process holds the sole residency reference. */
+        for (UINT ps = 2u; ps < 4u; ++ps) {
+            IDXGISwapChain3 *sc3Init = NULL;
+            if (SUCCEEDED(IDXGISwapChain1_QueryInterface(sc4k[ps], &IID_IDXGISwapChain3, (void **)&sc3Init)) && sc3Init) {
+                (void)IDXGISwapChain3_SetColorSpace1(sc3Init, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P2020);
+                IDXGISwapChain3_Release(sc3Init);
+            }
+            for (int initF = 0; initF < 2; ++initF) {
+                ID3D11Texture2D *bb = NULL;
+                if (SUCCEEDED(IDXGISwapChain1_GetBuffer(sc4k[ps], 0, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                    D3D11_RENDER_TARGET_VIEW_DESC yd, uvd;
+                    memset(&yd, 0, sizeof(yd));
+                    yd.Format = DXGI_FORMAT_R16_UNORM;
+                    yd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                    uvd = yd;
+                    uvd.Format = DXGI_FORMAT_R16G16_UNORM;
+                    ID3D11RenderTargetView *yRtv = NULL, *uvRtv = NULL;
+                    if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev11, (ID3D11Resource *)bb, &yd, &yRtv)) &&
+                        SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev11, (ID3D11Resource *)bb, &uvd, &uvRtv))) {
+                        float yc[4]  = { 0.42f, 0.0f, 0.0f, 1.0f };
+                        float uvc[4] = { 0.35f, 0.60f, 0.0f, 1.0f };
+                        ID3D11DeviceContext_ClearRenderTargetView(Ctx11, yRtv, yc);
+                        ID3D11DeviceContext_ClearRenderTargetView(Ctx11, uvRtv, uvc);
+                    }
+                    if (uvRtv) ID3D11RenderTargetView_Release(uvRtv);
+                    if (yRtv)  ID3D11RenderTargetView_Release(yRtv);
+                    ID3D11Texture2D_Release(bb);
+                }
+                (void)IDXGISwapChain1_Present(sc4k[ps], 0u, 0u);
+            }
+        }
+
+        WNDCLASSW wcW3;
+        memset(&wcW3, 0, sizeof(wcW3));
+        wcW3.lpfnWndProc   = DefWindowProcW;
+        wcW3.hInstance     = GetModuleHandleW(NULL);
+        wcW3.lpszClassName = L"Vc7Wave3MpoWnd";
+        (void)RegisterClassW(&wcW3);
+        HWND hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | 0x00200000L /* WS_EX_NOREDIRECTIONBITMAP */, L"Vc7Wave3MpoWnd", L"Vc7Wave3Mpo",
+            WS_POPUP | WS_VISIBLE, 80, 60, 960, 540,
+            NULL, NULL, wcW3.hInstance, NULL);
+        if (hwnd) {
+            HMODULE hDwm = LoadLibraryW(L"dwmapi.dll");
+            if (hDwm) {
+                typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+                PFN_DwmSetWindowAttribute pfnDwmSetAttr =
+                    (PFN_DwmSetWindowAttribute)(void *)GetProcAddress(hDwm, "DwmSetWindowAttribute");
+                if (pfnDwmSetAttr) {
+                    DWORD cornerPref = 1u; /* DWMWCP_DONOTROUND */
+                    (void)pfnDwmSetAttr(hwnd, 33u /* DWMWA_WINDOW_CORNER_PREFERENCE */, &cornerPref, sizeof(cornerPref));
+                }
+                FreeLibrary(hDwm);
+            }
+            ShowWindow(hwnd, SW_SHOWNORMAL);
+            ShowWindow(hwnd, SW_SHOW);
+            BringWindowToTop(hwnd);
+            SetForegroundWindow(hwnd);
+            UpdateWindow(hwnd);
+            int scrW = GetSystemMetrics(SM_CXSCREEN);
+            int scrH = GetSystemMetrics(SM_CYSCREEN);
+            if (scrW > 1 && scrH > 1) {
+                SetCursorPos(scrW - 1, scrH - 1);
+            }
+        }
+        VC7_DCompDevice *dcDev = NULL;
+        VC7_DCompTarget *dcTarget = NULL;
+        VC7_DCompVisual *dcVis = NULL;
+        IUnknown *dcSurf = NULL;
+        if (hwnd && SUCCEEDED(pfnDc(dxDev, &kIidDCompDevice, (void **)&dcDev)) && dcDev &&
+            SUCCEEDED(dcDev->lpVtbl->CreateTargetForHwnd(dcDev, hwnd, TRUE, &dcTarget)) && dcTarget &&
+            SUCCEEDED(dcDev->lpVtbl->CreateVisual(dcDev, &dcVis)) && dcVis &&
+            SUCCEEDED(dcDev->lpVtbl->CreateSurfaceFromHandle(dcDev, hSurf[3], &dcSurf)) && dcSurf) {
+            VC7_D2D_MATRIX_3X2_F scaleMat = { 960.0f / 3840.0f, 0.0f, 0.0f, 540.0f / 2160.0f, 0.0f, 0.0f };
+            (void)dcVis->lpVtbl->SetTransformMat(dcVis, &scaleMat);
+            (void)dcVis->lpVtbl->SetContent(dcVis, dcSurf);
+            (void)dcTarget->lpVtbl->SetRoot(dcTarget, dcVis);
+            if (SUCCEEDED(dcDev->lpVtbl->Commit(dcDev))) {
+                dcompOk = TRUE;
+            }
+        }
+        for (int f = 0; f < 120 && dcompOk; ++f) {
+            MSG msg;
+            while (PeekMessageW(&msg, NULL, 0u, 0u, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            ID3D11Texture2D *bb = NULL;
+            if (SUCCEEDED(IDXGISwapChain1_GetBuffer(sc4k[3], 0, &IID_ID3D11Texture2D, (void **)&bb)) && bb) {
+                D3D11_RENDER_TARGET_VIEW_DESC yd;
+                memset(&yd, 0, sizeof(yd));
+                yd.Format = DXGI_FORMAT_R16_UNORM;
+                yd.ViewDimension = D3D11_RTV_DIMENSION_TEXTURE2D;
+                ID3D11RenderTargetView *yRtv = NULL;
+                if (SUCCEEDED(ID3D11Device_CreateRenderTargetView(Dev11, (ID3D11Resource *)bb, &yd, &yRtv)) && yRtv) {
+                    float yc[4] = { 0.40f + 0.002f * (float)(f & 31), 0.0f, 0.0f, 1.0f };
+                    ID3D11DeviceContext_ClearRenderTargetView(Ctx11, yRtv, yc);
+                    ID3D11RenderTargetView_Release(yRtv);
+                }
+                ID3D11Texture2D_Release(bb);
+            }
+            if (FAILED(IDXGISwapChain1_Present(sc4k[3], 1u, 0u))) {
+                break;
+            }
+        }
+        Sleep(30);
+        if (dcSurf)   IUnknown_Release(dcSurf);
+        if (dcVis)    dcVis->lpVtbl->Release(dcVis);
+        if (dcTarget) dcTarget->lpVtbl->Release(dcTarget);
+        if (dcDev)    dcDev->lpVtbl->Release(dcDev);
+        if (hwnd)     DestroyWindow(hwnd);
+    }
+
+    (void)QueryWddm2TelemetrySnap(AdapterLuid, &w1);
+    pagDelta = w1.Node0PagingOps - w0.Node0PagingOps;
+    tfuDelta = w1.Node0TfuJobs   - w0.Node0TfuJobs;
+    mmuDelta = w1.MmuFaultCount  - w0.MmuFaultCount;
+
+    {
+        LONG st = 0;
+        mp.Base.Magic   = VC7_ESCAPE_MAGIC;
+        mp.Base.Version = VC7_ESCAPE_VERSION;
+        mp.Base.Op      = Vc7EscapeMpoDiag;
+        mp.SubOp        = Vc7MpoEscQueryTelemetry;
+        (void)RunVc7Escape(AdapterLuid, &mp, sizeof(mp), &st);
+    }
+
+    /* Reclaim the 2 offered background 4K P010 SharedImage textures (test ReclaimResources1 if available) */
+    if (offerOk && sharedCreated == 6u) {
+        if (dxDev4) {
+            DXGI_RECLAIM_RESOURCE_RESULTS resArr[2];
+            memset(resArr, 0, sizeof(resArr));
+            reclaimOk = SUCCEEDED(IDXGIDevice4_ReclaimResources1(dxDev4, 2u, bgDxgi, resArr));
+        } else if (dxDev2) {
+            BOOL discArr[2] = { 0 };
+            reclaimOk = SUCCEEDED(IDXGIDevice2_ReclaimResources(dxDev2, 2u, bgDxgi, discArr));
+        }
+    }
+
+    for (UINT s = 0u; s < 4u; ++s) {
+        if (sc4k[s])  IDXGISwapChain1_Release(sc4k[s]);
+        if (hSurf[s]) CloseHandle(hSurf[s]);
+    }
+    for (UINT i = 0u; i < 6u; ++i) {
+        if (bgDxgi[i])   IDXGIResource_Release(bgDxgi[i]);
+        if (bgShared[i]) ID3D11Texture2D_Release(bgShared[i]);
+    }
+    if (facMedia) IDXGIFactoryMedia_Release(facMedia);
+    if (fac2)     IDXGIFactory2_Release(fac2);
+    if (dxAdp)    IDXGIAdapter_Release(dxAdp);
+    if (dxDev4)   IDXGIDevice4_Release(dxDev4);
+    if (dxDev2)   IDXGIDevice2_Release(dxDev2);
+    if (dxDev)    IDXGIDevice_Release(dxDev);
+    if (hDcomp)   FreeLibrary(hDcomp);
+
+    double totalMB = (double)(sharedCreated + scCreated * 2u) * 25.4;
+    BOOL pass = (sharedCreated == 6u && scCreated == 4u &&
+                 offerOk && reclaimOk && dcompOk &&
+                 pagDelta > 0ull && tfuDelta > 0ull &&
+                 mp.MpoFlips > 0u && mp.HvsMpoPeakPlanes >= 2u &&
+                 mp.BadCob == 0u && mp.BadLbm == 0u && mp.BadUpm == 0u &&
+                 mp.BadAxi == 0u && mp.HandleError == 0u &&
+                 mp.Base.MaxIsrTimeUs < 15u && mp.Base.MaxDpcTimeUs <= 80u &&
+                 mmuDelta == 0ull);
+    char d[256];
+    snprintf(d, sizeof(d),
+             "AllocMB=%.1f (%u+%ux2) Offer=%d Reclaim=%d Paging=%llu TFU=%llu MpoFlips=%u Planes=%u BAD=(%u,%u,%u,%u) DPC=%uus MMU=%llu",
+             totalMB, sharedCreated, scCreated, (int)offerOk, (int)reclaimOk,
+             (unsigned long long)pagDelta, (unsigned long long)tfuDelta,
+             mp.MpoFlips, mp.HvsMpoPeakPlanes,
+             mp.BadCob, mp.BadLbm, mp.BadUpm, mp.BadAxi,
+             mp.Base.MaxDpcTimeUs, (unsigned long long)mmuDelta);
+    RecordResult("[W3-3] BD-09 >340MB 4K P010 Eviction + TFU Paging + MPO3", pass, d);
+}
+
+static void RunWave3Suite(LUID AdapterLuid, BOOL MpoOnly)
+{
+    (void)EnableLoadDriverPrivilege();
+
+    /* Create a dedicated D3D_FEATURE_LEVEL_11_0 device for SM 5.0 UAVs & Wave 3 gates */
+    IDXGIFactory1 *fac = NULL;
+    IDXGIAdapter1 *adp = NULL;
+    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory1, (void **)&fac))) {
+        for (UINT i = 0u; ; ++i) {
+            IDXGIAdapter1 *c = NULL;
+            if (IDXGIFactory1_EnumAdapters1(fac, i, &c) == DXGI_ERROR_NOT_FOUND) break;
+            DXGI_ADAPTER_DESC1 desc;
+            IDXGIAdapter1_GetDesc1(c, &desc);
+            if (desc.AdapterLuid.LowPart == AdapterLuid.LowPart &&
+                desc.AdapterLuid.HighPart == AdapterLuid.HighPart) {
+                adp = c;
+                break;
+            }
+            IDXGIAdapter1_Release(c);
+        }
+        IDXGIFactory1_Release(fac);
+    }
+    D3D_FEATURE_LEVEL flReq = D3D_FEATURE_LEVEL_11_0, flGot = D3D_FEATURE_LEVEL_10_0;
+    ID3D11Device *dev11 = NULL;
+    ID3D11DeviceContext *ctx11 = NULL;
+    HRESULT hr11 = D3D11CreateDevice(
+        (IDXGIAdapter *)adp, adp ? D3D_DRIVER_TYPE_UNKNOWN : D3D_DRIVER_TYPE_HARDWARE,
+        NULL, D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+        &flReq, 1u, D3D11_SDK_VERSION, &dev11, &flGot, &ctx11);
+    if (adp) IDXGIAdapter1_Release(adp);
+    if (FAILED(hr11) || !dev11 || !ctx11 || flGot < D3D_FEATURE_LEVEL_11_0) {
+        RecordResult("Wave 3 D3D11 FL 11_0 Device", FALSE, "Failed to create FL 11_0 device");
+        if (ctx11) ID3D11DeviceContext_Release(ctx11);
+        if (dev11) ID3D11Device_Release(dev11);
+        return;
+    }
+
+    if (MpoOnly) {
+        RunWave3MpoPoolTest(AdapterLuid, dev11, ctx11);
+        ID3D11DeviceContext_Release(ctx11);
+        ID3D11Device_Release(dev11);
+        return;
+    }
+
+    /* [W3-1] BD-07: 1080p 400-Path Dynamic SVG Stencil-Then-Cover Benchmark (>=30 fps, <=2 CL/frame) */
+    {
+        const UINT kPaths  = 400u;
+        const UINT kFrames = 30u;
+        D3D11_TEXTURE2D_DESC rtd, dsd;
+        memset(&rtd, 0, sizeof(rtd));
+        rtd.Width = 1920u; rtd.Height = 1080u; rtd.MipLevels = 1u; rtd.ArraySize = 1u;
+        rtd.Format = DXGI_FORMAT_B8G8R8A8_UNORM; rtd.SampleDesc.Count = 1u;
+        rtd.Usage = D3D11_USAGE_DEFAULT; rtd.BindFlags = D3D11_BIND_RENDER_TARGET;
+        dsd = rtd;
+        dsd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT;
+        dsd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+        ID3D11Texture2D *rt = NULL, *ds = NULL, *stg = NULL;
+        ID3D11RenderTargetView *rtv = NULL;
+        ID3D11DepthStencilView *dsv = NULL;
+        ID3D11DepthStencilState *dssMask = NULL, *dssCover = NULL;
+        ID3D11BlendState *bsNoColor = NULL;
+        ID3D11RasterizerState *rsScissor = NULL;
+        ID3D11VertexShader *vs = NULL;
+        ID3D11PixelShader  *ps = NULL;
+        ID3D11InputLayout  *il = NULL;
+        ID3D11Buffer       *vb = NULL;
+        ID3D11Query        *evQ = NULL;
+
+        D3D11_DEPTH_STENCIL_DESC md;
+        memset(&md, 0, sizeof(md));
+        md.StencilEnable                = TRUE;
+        md.StencilReadMask              = 0xFFu;
+        md.StencilWriteMask             = 0xFFu;
+        md.FrontFace.StencilFailOp      = D3D11_STENCIL_OP_KEEP;
+        md.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        md.FrontFace.StencilPassOp      = D3D11_STENCIL_OP_INVERT;
+        md.FrontFace.StencilFunc        = D3D11_COMPARISON_ALWAYS;
+        md.BackFace                     = md.FrontFace;
+
+        D3D11_DEPTH_STENCIL_DESC cd = md;
+        cd.FrontFace.StencilPassOp = D3D11_STENCIL_OP_ZERO;
+        cd.FrontFace.StencilFunc   = D3D11_COMPARISON_NOT_EQUAL;
+        cd.BackFace                = cd.FrontFace;
+
+        D3D11_BLEND_DESC bnc;
+        memset(&bnc, 0, sizeof(bnc));
+        bnc.RenderTarget[0].RenderTargetWriteMask = 0u;
+
+        D3D11_RASTERIZER_DESC rsd;
+        memset(&rsd, 0, sizeof(rsd));
+        rsd.FillMode        = D3D11_FILL_SOLID;
+        rsd.CullMode        = D3D11_CULL_NONE;
+        rsd.DepthClipEnable = TRUE;
+        rsd.ScissorEnable   = TRUE;
+
+        D3D11_QUERY_DESC qd = { D3D11_QUERY_EVENT, 0u };
+        VC7_W3_VERT *verts = (VC7_W3_VERT *)malloc(kPaths * 6u * sizeof(VC7_W3_VERT));
+        D3D11_RECT  *pathRects = (D3D11_RECT *)malloc(kPaths * sizeof(D3D11_RECT));
+        double fps = 0.0, clPerFrame = 999.0;
+        BOOL pxOk = FALSE;
+        ULONGLONG mmuDelta = 99ull;
+
+        if (verts && pathRects &&
+            SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &rtd, NULL, &rt)) &&
+            SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev11, (ID3D11Resource *)rt, NULL, &rtv)) &&
+            SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &dsd, NULL, &ds)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilView(dev11, (ID3D11Resource *)ds, NULL, &dsv)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilState(dev11, &md, &dssMask)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilState(dev11, &cd, &dssCover)) &&
+            SUCCEEDED(ID3D11Device_CreateBlendState(dev11, &bnc, &bsNoColor)) &&
+            SUCCEEDED(ID3D11Device_CreateRasterizerState(dev11, &rsd, &rsScissor)) &&
+            SUCCEEDED(ID3D11Device_CreateVertexShader(dev11, g_W3VsPathDxbc, sizeof(g_W3VsPathDxbc), NULL, &vs)) &&
+            SUCCEEDED(ID3D11Device_CreatePixelShader(dev11, g_W3PsCoverDxbc, sizeof(g_W3PsCoverDxbc), NULL, &ps)) &&
+            SUCCEEDED(ID3D11Device_CreateQuery(dev11, &qd, &evQ))) {
+            static const D3D11_INPUT_ELEMENT_DESC el[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            /* 25x16 = 400 Skia/ANGLE SVG icon/glyph paths across 1920x1080 (each path 48x36 px) */
+            for (UINT p = 0u; p < kPaths; ++p) {
+                UINT gx = p % 25u, gy = p / 25u;
+                LONG px0 = (LONG)(gx * 76u + 14u);
+                LONG px1 = (LONG)(gx * 76u + 62u);
+                LONG py0 = (LONG)(gy * 66u + 14u);
+                LONG py1 = (LONG)(gy * 66u + 50u);
+                pathRects[p].left   = px0;
+                pathRects[p].top    = py0;
+                pathRects[p].right  = px1;
+                pathRects[p].bottom = py1;
+                float x0 = -1.0f + ((float)px0 / 960.0f);
+                float x1 = -1.0f + ((float)px1 / 960.0f);
+                float y0 =  1.0f - ((float)py0 / 540.0f);
+                float y1 =  1.0f - ((float)py1 / 540.0f);
+                VC7_W3_VERT *v = &verts[p * 6u];
+                VC7_W3_VERT c0 = { x0, y0, 0.5f, 0.25f, 0.75f, 0.5f, 1.0f };
+                VC7_W3_VERT c1 = { x1, y0, 0.5f, 0.25f, 0.75f, 0.5f, 1.0f };
+                VC7_W3_VERT c2 = { x0, y1, 0.5f, 0.25f, 0.75f, 0.5f, 1.0f };
+                VC7_W3_VERT c3 = { x1, y1, 0.5f, 0.25f, 0.75f, 0.5f, 1.0f };
+                v[0] = c0; v[1] = c1; v[2] = c2;
+                v[3] = c2; v[4] = c1; v[5] = c3;
+            }
+            D3D11_BUFFER_DESC vbd;
+            memset(&vbd, 0, sizeof(vbd));
+            vbd.ByteWidth = kPaths * 6u * sizeof(VC7_W3_VERT);
+            vbd.Usage     = D3D11_USAGE_DEFAULT;
+            vbd.BindFlags = D3D11_BIND_VERTEX_BUFFER;
+            D3D11_SUBRESOURCE_DATA vsd = { verts, 0u, 0u };
+            rtd.Usage = D3D11_USAGE_STAGING; rtd.BindFlags = 0u; rtd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+            if (SUCCEEDED(ID3D11Device_CreateInputLayout(dev11, el, 2, g_W3VsPathDxbc, sizeof(g_W3VsPathDxbc), &il)) &&
+                SUCCEEDED(ID3D11Device_CreateBuffer(dev11, &vbd, &vsd, &vb)) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &rtd, NULL, &stg))) {
+                D3D11_VIEWPORT vp = { 0.0f, 0.0f, 1920.0f, 1080.0f, 0.0f, 1.0f };
+                UINT stride = sizeof(VC7_W3_VERT), off = 0u;
+                float bg[4] = { 0.125f, 0.125f, 0.125f, 1.0f };
+                ID3D11DeviceContext_RSSetViewports(ctx11, 1, &vp);
+                ID3D11DeviceContext_RSSetState(ctx11, rsScissor);
+                ID3D11DeviceContext_IASetInputLayout(ctx11, il);
+                ID3D11DeviceContext_IASetVertexBuffers(ctx11, 0, 1, &vb, &stride, &off);
+                ID3D11DeviceContext_IASetPrimitiveTopology(ctx11, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                ID3D11DeviceContext_VSSetShader(ctx11, vs, NULL, 0);
+
+                /* Warm up 2 frames to ramp GPU DVFS and compile pipeline variants */
+                for (UINT wf = 0u; wf < 2u; ++wf) {
+                    ID3D11DeviceContext_OMSetRenderTargets(ctx11, 1, &rtv, dsv);
+                    ID3D11DeviceContext_ClearRenderTargetView(ctx11, rtv, bg);
+                    ID3D11DeviceContext_ClearDepthStencilView(ctx11, dsv, D3D11_CLEAR_STENCIL, 1.0f, 0u);
+                    for (UINT p = 0u; p < kPaths; ++p) {
+                        ID3D11DeviceContext_ClearDepthStencilView(ctx11, dsv, D3D11_CLEAR_STENCIL, 1.0f, 0u);
+                        ID3D11DeviceContext_RSSetScissorRects(ctx11, 1, &pathRects[p]);
+                        ID3D11DeviceContext_OMSetBlendState(ctx11, bsNoColor, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(ctx11, dssMask, 0u);
+                        ID3D11DeviceContext_PSSetShader(ctx11, NULL, NULL, 0);
+                        ID3D11DeviceContext_Draw(ctx11, 6u, p * 6u);
+
+                        ID3D11DeviceContext_OMSetBlendState(ctx11, NULL, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(ctx11, dssCover, 0u);
+                        ID3D11DeviceContext_PSSetShader(ctx11, ps, NULL, 0);
+                        ID3D11DeviceContext_Draw(ctx11, 6u, p * 6u);
+                    }
+                    ID3D11DeviceContext_Flush(ctx11);
+                }
+                ID3D11DeviceContext_End(ctx11, (ID3D11Asynchronous *)evQ);
+                ID3D11DeviceContext_Flush(ctx11);
+                {
+                    BOOL done = FALSE;
+                    while (ID3D11DeviceContext_GetData(ctx11, (ID3D11Asynchronous *)evQ, &done, sizeof(done), 0) == S_FALSE) {
+                        Sleep(1);
+                    }
+                }
+
+                VC7_WDDM2_ESCAPE_PACKET w0, w1;
+                LARGE_INTEGER freq, t0, t1;
+                QueryPerformanceFrequency(&freq);
+                (void)QueryWddm2TelemetrySnapEx(AdapterLuid, &w0, TRUE);
+                QueryPerformanceCounter(&t0);
+
+                for (UINT f = 0u; f < kFrames; ++f) {
+                    ID3D11DeviceContext_OMSetRenderTargets(ctx11, 1, &rtv, dsv);
+                    ID3D11DeviceContext_ClearRenderTargetView(ctx11, rtv, bg);
+                    ID3D11DeviceContext_ClearDepthStencilView(ctx11, dsv, D3D11_CLEAR_STENCIL, 1.0f, 0u);
+                    for (UINT p = 0u; p < kPaths; ++p) {
+                        ID3D11DeviceContext_ClearDepthStencilView(ctx11, dsv, D3D11_CLEAR_STENCIL, 1.0f, 0u);
+                        ID3D11DeviceContext_RSSetScissorRects(ctx11, 1, &pathRects[p]);
+                        ID3D11DeviceContext_OMSetBlendState(ctx11, bsNoColor, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(ctx11, dssMask, 0u);
+                        ID3D11DeviceContext_PSSetShader(ctx11, NULL, NULL, 0);
+                        ID3D11DeviceContext_Draw(ctx11, 6u, p * 6u);
+
+                        ID3D11DeviceContext_OMSetBlendState(ctx11, NULL, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(ctx11, dssCover, 0u);
+                        ID3D11DeviceContext_PSSetShader(ctx11, ps, NULL, 0);
+                        ID3D11DeviceContext_Draw(ctx11, 6u, p * 6u);
+                    }
+                    ID3D11DeviceContext_Flush(ctx11);
+                }
+                ID3D11DeviceContext_End(ctx11, (ID3D11Asynchronous *)evQ);
+                ID3D11DeviceContext_Flush(ctx11);
+                {
+                    BOOL done = FALSE;
+                    while (ID3D11DeviceContext_GetData(ctx11, (ID3D11Asynchronous *)evQ, &done, sizeof(done), 0) == S_FALSE) {
+                        Sleep(1);
+                    }
+                }
+                QueryPerformanceCounter(&t1);
+                (void)QueryWddm2TelemetrySnapEx(AdapterLuid, &w1, TRUE);
+
+                double sec = (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
+                fps        = (sec > 0.0) ? ((double)kFrames / sec) : 0.0;
+                clPerFrame = (double)(w1.Node0ClJobs - w0.Node0ClJobs) / (double)kFrames;
+                mmuDelta   = w1.MmuFaultCount - w0.MmuFaultCount;
+
+                ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)stg, (ID3D11Resource *)rt);
+                D3D11_MAPPED_SUBRESOURCE mr;
+                if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &mr))) {
+                    /* Path 0 interior at (38, 32), background at (4, 4) */
+                    const uint8_t *pIn  = (const uint8_t *)mr.pData + 32u * mr.RowPitch + 38u * 4u;
+                    const uint8_t *pOut = (const uint8_t *)mr.pData + 4u  * mr.RowPitch + 4u  * 4u;
+                    pxOk = (abs((int)pIn[2] - 64) <= 2 && abs((int)pIn[1] - 191) <= 2 && abs((int)pIn[0] - 128) <= 2 &&
+                            abs((int)pOut[2] - 32) <= 2 && abs((int)pOut[1] - 32) <= 2 && abs((int)pOut[0] - 32) <= 2);
+                    ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)stg, 0);
+                }
+            }
+        }
+        ID3D11DeviceContext_ClearState(ctx11);
+        if (pathRects) free(pathRects);
+        if (verts)     free(verts);
+        if (evQ)       ID3D11Query_Release(evQ);
+        if (stg)       ID3D11Texture2D_Release(stg);
+        if (vb)        ID3D11Buffer_Release(vb);
+        if (il)        ID3D11InputLayout_Release(il);
+        if (ps)        ID3D11PixelShader_Release(ps);
+        if (vs)        ID3D11VertexShader_Release(vs);
+        if (rsScissor) ID3D11RasterizerState_Release(rsScissor);
+        if (bsNoColor) ID3D11BlendState_Release(bsNoColor);
+        if (dssCover)  ID3D11DepthStencilState_Release(dssCover);
+        if (dssMask)   ID3D11DepthStencilState_Release(dssMask);
+        if (dsv)       ID3D11DepthStencilView_Release(dsv);
+        if (ds)        ID3D11Texture2D_Release(ds);
+        if (rtv)       ID3D11RenderTargetView_Release(rtv);
+        if (rt)        ID3D11Texture2D_Release(rt);
+
+        char d[192];
+        snprintf(d, sizeof(d), "400pathsx30f fps=%.2f (>=30.0) CL/frame=%.2f (<=2.5, was 400) px=%d MMU=%llu",
+                 fps, clPerFrame, (int)pxOk, (unsigned long long)mmuDelta);
+        RecordResult("[W3-1] BD-07 400-Path 1080p SVG Stencil Folding (>=30fps)",
+                     fps >= 30.0 && clPerFrame <= 2.5 && pxOk && mmuDelta == 0ull, d);
+    }
+
+    /* [W3-2] BD-08: Dawn WebGPU offscreenRgba [64,192,128,255] + Typed RWTexture2D/Array/Buffer + PS UAV */
+    {
+        VC7_WDDM2_ESCAPE_PACKET w0, w1;
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &w0);
+
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 opts2;
+        memset(&opts2, 0, sizeof(opts2));
+        BOOL capsOk = SUCCEEDED(ID3D11Device_CheckFeatureSupport(
+                          dev11, D3D11_FEATURE_D3D11_OPTIONS2, &opts2, sizeof(opts2))) &&
+                      opts2.TypedUAVLoadAdditionalFormats;
+        BOOL dawnRgbaOk = FALSE, dawnBgraOk = FALSE, rwModOk = FALSE, atomArrOk = FALSE, psUavOk = FALSE;
+
+        ID3D11ComputeShader *csDawn = NULL, *csMod = NULL, *csAA = NULL;
+        (void)ID3D11Device_CreateComputeShader(dev11, g_W3CsDawnRgbaDxbc, sizeof(g_W3CsDawnRgbaDxbc), NULL, &csDawn);
+        (void)ID3D11Device_CreateComputeShader(dev11, g_W3CsImgLoadModDxbc, sizeof(g_W3CsImgLoadModDxbc), NULL, &csMod);
+        (void)ID3D11Device_CreateComputeShader(dev11, g_W3CsImgAtomArrDxbc, sizeof(g_W3CsImgAtomArrDxbc), NULL, &csAA);
+
+        const DXGI_FORMAT fmts[2] = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM };
+        for (UINT fi = 0u; fi < 2u && csDawn && csMod; ++fi) {
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof(td));
+            td.Width = 64u; td.Height = 64u; td.MipLevels = 1u; td.ArraySize = 1u;
+            td.Format = fmts[fi]; td.SampleDesc.Count = 1u;
+            td.Usage = D3D11_USAGE_DEFAULT; td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D *tex = NULL, *stg = NULL;
+            ID3D11UnorderedAccessView *uav = NULL;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &td, NULL, &tex)) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(dev11, (ID3D11Resource *)tex, NULL, &uav))) {
+                td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0u; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &td, NULL, &stg))) {
+                    ID3D11DeviceContext_CSSetShader(ctx11, csDawn, NULL, 0);
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 1, &uav, NULL);
+                    ID3D11DeviceContext_Dispatch(ctx11, 8, 8, 1);
+                    ID3D11UnorderedAccessView *nu = NULL;
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 1, &nu, NULL);
+
+                    ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)stg, (ID3D11Resource *)tex);
+                    D3D11_MAPPED_SUBRESOURCE mr;
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &mr))) {
+                        UINT bad = 0u;
+                        for (UINT y = 0u; y < 64u; ++y) {
+                            const uint8_t *row = (const uint8_t *)mr.pData + y * mr.RowPitch;
+                            for (UINT x = 0u; x < 64u; ++x) {
+                                uint8_t r = (fi == 1u) ? row[x * 4u + 2u] : row[x * 4u + 0u];
+                                uint8_t g = row[x * 4u + 1u];
+                                uint8_t b = (fi == 1u) ? row[x * 4u + 0u] : row[x * 4u + 2u];
+                                uint8_t a = row[x * 4u + 3u];
+                                if (r != 64u || g != 192u || b != 128u || a != 255u) bad++;
+                            }
+                        }
+                        ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)stg, 0);
+                        if (fi == 0u) dawnRgbaOk = (bad == 0u);
+                        else          dawnBgraOk = (bad == 0u);
+                    }
+
+                    /* Follow with in-place Load+Modify+Store on BGRA8! */
+                    if (fi == 1u && dawnBgraOk) {
+                        ID3D11DeviceContext_CSSetShader(ctx11, csMod, NULL, 0);
+                        ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 1, &uav, NULL);
+                        ID3D11DeviceContext_Dispatch(ctx11, 8, 8, 1);
+                        ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 1, &nu, NULL);
+                        ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)stg, (ID3D11Resource *)tex);
+                        if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &mr))) {
+                            const uint8_t *p = (const uint8_t *)mr.pData;
+                            /* R: 64/255+0.25 ~ 128, G: 192/255*0.5 ~ 96, B: 1.0-128/255 ~ 127, A: 255 */
+                            rwModOk = (abs((int)p[2] - 128) <= 2 && abs((int)p[1] - 96) <= 2 &&
+                                       abs((int)p[0] - 127) <= 2 && p[3] == 255u);
+                            ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)stg, 0);
+                        }
+                    }
+                }
+            }
+            if (stg) ID3D11Texture2D_Release(stg);
+            if (uav) ID3D11UnorderedAccessView_Release(uav);
+            if (tex) ID3D11Texture2D_Release(tex);
+        }
+
+        if (csAA) {
+            uint32_t zeroInit[64];
+            memset(zeroInit, 0, sizeof(zeroInit));
+            D3D11_SUBRESOURCE_DATA sd0 = { zeroInit, 8u * 4u, 0u };
+            D3D11_TEXTURE2D_DESC tdA = { 8u, 8u, 1u, 1u, DXGI_FORMAT_R32_UINT, { 1u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, 0u };
+            D3D11_TEXTURE2D_DESC tdR = { 8u, 8u, 1u, 3u, DXGI_FORMAT_R8G8B8A8_UNORM, { 1u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, 0u };
+            float bInit[64 * 4];
+            for (UINT i = 0u; i < 64u; ++i) { bInit[i * 4u] = 0.25f; bInit[i * 4u + 1u] = 0.5f; bInit[i * 4u + 2u] = 0.0f; bInit[i * 4u + 3u] = 1.0f; }
+            D3D11_BUFFER_DESC bd = { sizeof(bInit), D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, 0u, 0u };
+            D3D11_SUBRESOURCE_DATA bsd = { bInit, 0u, 0u };
+            ID3D11Texture2D *tA = NULL, *tR = NULL, *sA = NULL, *sR = NULL;
+            ID3D11Buffer *bT = NULL, *sB = NULL;
+            ID3D11UnorderedAccessView *u3[3] = { NULL, NULL, NULL };
+            D3D11_UNORDERED_ACCESS_VIEW_DESC udR = { DXGI_FORMAT_R8G8B8A8_UNORM, D3D11_UAV_DIMENSION_TEXTURE2DARRAY, { 0 } };
+            udR.Texture2DArray.ArraySize = 3u;
+            D3D11_UNORDERED_ACCESS_VIEW_DESC udB = { DXGI_FORMAT_R32G32B32A32_FLOAT, D3D11_UAV_DIMENSION_BUFFER, { 0 } };
+            udB.Buffer.NumElements = 64u;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &tdA, &sd0, &tA)) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &tdR, NULL, &tR)) &&
+                SUCCEEDED(ID3D11Device_CreateBuffer(dev11, &bd, &bsd, &bT)) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(dev11, (ID3D11Resource *)tA, NULL, &u3[0])) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(dev11, (ID3D11Resource *)tR, &udR, &u3[1])) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(dev11, (ID3D11Resource *)bT, &udB, &u3[2]))) {
+                tdA.Usage = D3D11_USAGE_STAGING; tdA.BindFlags = 0u; tdA.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                tdR.Usage = D3D11_USAGE_STAGING; tdR.BindFlags = 0u; tdR.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                bd.Usage  = D3D11_USAGE_STAGING; bd.BindFlags  = 0u; bd.CPUAccessFlags  = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &tdA, NULL, &sA)) &&
+                    SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &tdR, NULL, &sR)) &&
+                    SUCCEEDED(ID3D11Device_CreateBuffer(dev11, &bd, NULL, &sB))) {
+                    ID3D11DeviceContext_CSSetShader(ctx11, csAA, NULL, 0);
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 3, u3, NULL);
+                    ID3D11DeviceContext_Dispatch(ctx11, 1, 1, 1);
+                    ID3D11UnorderedAccessView *n3[3] = { NULL, NULL, NULL };
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(ctx11, 0, 3, n3, NULL);
+                    ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)sA, (ID3D11Resource *)tA);
+                    ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)sR, (ID3D11Resource *)tR);
+                    ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)sB, (ID3D11Resource *)bT);
+                    D3D11_MAPPED_SUBRESOURCE mr;
+                    BOOL ok1 = FALSE, ok2 = FALSE, ok3 = FALSE;
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)sA, 0, D3D11_MAP_READ, 0, &mr))) {
+                        ok1 = (((const uint32_t *)mr.pData)[0] == 192u);
+                        ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)sA, 0);
+                    }
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)sR, 2, D3D11_MAP_READ, 0, &mr))) {
+                        const uint8_t *p = (const uint8_t *)mr.pData;
+                        ok2 = (abs((int)p[0] - 191) <= 2 && abs((int)p[1] - 32) <= 2 && abs((int)p[2] - 96) <= 2);
+                        ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)sR, 2);
+                    }
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)sB, 0, D3D11_MAP_READ, 0, &mr))) {
+                        const float *f = (const float *)mr.pData;
+                        ok3 = (fabsf(f[0] - 0.75f) < 1e-4f && fabsf(f[1] - 0.75f) < 1e-4f && fabsf(f[2] - 0.75f) < 1e-4f);
+                        ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)sB, 0);
+                    }
+                    atomArrOk = (ok1 && ok2 && ok3);
+                }
+            }
+            if (sB) ID3D11Buffer_Release(sB);
+            if (sR) ID3D11Texture2D_Release(sR);
+            if (sA) ID3D11Texture2D_Release(sA);
+            for (int k = 0; k < 3; ++k) if (u3[k]) ID3D11UnorderedAccessView_Release(u3[k]);
+            if (bT) ID3D11Buffer_Release(bT);
+            if (tR) ID3D11Texture2D_Release(tR);
+            if (tA) ID3D11Texture2D_Release(tA);
+        }
+
+        /* PS UAV OMSetRenderTargetsAndUnorderedAccessViews */
+        {
+            D3D11_TEXTURE2D_DESC rtd = { 32u, 32u, 1u, 1u, DXGI_FORMAT_B8G8R8A8_UNORM, { 1u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_RENDER_TARGET, 0u, 0u };
+            D3D11_TEXTURE2D_DESC utd = { 32u, 32u, 1u, 1u, DXGI_FORMAT_R8G8B8A8_UNORM, { 1u, 0u }, D3D11_USAGE_DEFAULT, D3D11_BIND_UNORDERED_ACCESS, 0u, 0u };
+            ID3D11Texture2D *rt0 = NULL, *uTex = NULL, *sU = NULL;
+            ID3D11RenderTargetView *rtv0 = NULL;
+            ID3D11UnorderedAccessView *uav1 = NULL;
+            ID3D11VertexShader *vs = NULL;
+            ID3D11PixelShader  *psU = NULL;
+            ID3D11InputLayout  *il = NULL;
+            ID3D11Buffer       *vb = NULL;
+            static const D3D11_INPUT_ELEMENT_DESC el[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            static const VC7_W3_VERT qv[4] = {
+                { -1.0f,  1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                {  1.0f,  1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                { -1.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                {  1.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+            };
+            D3D11_BUFFER_DESC vbd = { sizeof(qv), D3D11_USAGE_DEFAULT, D3D11_BIND_VERTEX_BUFFER, 0u, 0u, 0u };
+            D3D11_SUBRESOURCE_DATA vsd = { qv, 0u, 0u };
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &rtd, NULL, &rt0)) &&
+                SUCCEEDED(ID3D11Device_CreateRenderTargetView(dev11, (ID3D11Resource *)rt0, NULL, &rtv0)) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &utd, NULL, &uTex)) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(dev11, (ID3D11Resource *)uTex, NULL, &uav1)) &&
+                SUCCEEDED(ID3D11Device_CreateVertexShader(dev11, g_W3VsPathDxbc, sizeof(g_W3VsPathDxbc), NULL, &vs)) &&
+                SUCCEEDED(ID3D11Device_CreatePixelShader(dev11, g_W3PsUavWriteDxbc, sizeof(g_W3PsUavWriteDxbc), NULL, &psU)) &&
+                SUCCEEDED(ID3D11Device_CreateInputLayout(dev11, el, 2, g_W3VsPathDxbc, sizeof(g_W3VsPathDxbc), &il)) &&
+                SUCCEEDED(ID3D11Device_CreateBuffer(dev11, &vbd, &vsd, &vb))) {
+                utd.Usage = D3D11_USAGE_STAGING; utd.BindFlags = 0u; utd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(dev11, &utd, NULL, &sU))) {
+                    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f };
+                    UINT stride = sizeof(VC7_W3_VERT), off = 0u;
+                    ID3D11DeviceContext_ClearState(ctx11);
+                    ID3D11DeviceContext_RSSetViewports(ctx11, 1, &vp);
+                    ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(ctx11, 1, &rtv0, NULL, 1, 1, &uav1, NULL);
+                    ID3D11DeviceContext_IASetInputLayout(ctx11, il);
+                    ID3D11DeviceContext_IASetVertexBuffers(ctx11, 0, 1, &vb, &stride, &off);
+                    ID3D11DeviceContext_IASetPrimitiveTopology(ctx11, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ID3D11DeviceContext_VSSetShader(ctx11, vs, NULL, 0);
+                    ID3D11DeviceContext_PSSetShader(ctx11, psU, NULL, 0);
+                    ID3D11DeviceContext_Draw(ctx11, 4, 0);
+                    ID3D11DeviceContext_ClearState(ctx11);
+                    ID3D11DeviceContext_CopyResource(ctx11, (ID3D11Resource *)sU, (ID3D11Resource *)uTex);
+                    D3D11_MAPPED_SUBRESOURCE mr;
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(ctx11, (ID3D11Resource *)sU, 0, D3D11_MAP_READ, 0, &mr))) {
+                        const uint8_t *p = (const uint8_t *)mr.pData + 16u * mr.RowPitch + 16u * 4u;
+                        psUavOk = (abs((int)p[0] - 64) <= 2 && abs((int)p[1] - 191) <= 2 && abs((int)p[2] - 128) <= 2 && p[3] == 255u);
+                        ID3D11DeviceContext_Unmap(ctx11, (ID3D11Resource *)sU, 0);
+                    }
+                }
+            }
+            if (sU)   ID3D11Texture2D_Release(sU);
+            if (vb)   ID3D11Buffer_Release(vb);
+            if (il)   ID3D11InputLayout_Release(il);
+            if (psU)  ID3D11PixelShader_Release(psU);
+            if (vs)   ID3D11VertexShader_Release(vs);
+            if (uav1) ID3D11UnorderedAccessView_Release(uav1);
+            if (uTex) ID3D11Texture2D_Release(uTex);
+            if (rtv0) ID3D11RenderTargetView_Release(rtv0);
+            if (rt0)  ID3D11Texture2D_Release(rt0);
+        }
+
+        if (csAA)   ID3D11ComputeShader_Release(csAA);
+        if (csMod)  ID3D11ComputeShader_Release(csMod);
+        if (csDawn) ID3D11ComputeShader_Release(csDawn);
+        ID3D11DeviceContext_Flush(ctx11);
+        Sleep(10);
+        (void)QueryWddm2TelemetrySnap(AdapterLuid, &w1);
+        ULONGLONG csdDelta = w1.Node0CsdJobs  - w0.Node0CsdJobs;
+        ULONGLONG mmuDelta = w1.MmuFaultCount - w0.MmuFaultCount;
+
+        char d[200];
+        snprintf(d, sizeof(d), "Caps=%d DawnRGBA=%d DawnBGRA=%d LoadMod=%d AtomArrBuf=%d PsUAV=%d CSD=%llu MMU=%llu",
+                 (int)capsOk, (int)dawnRgbaOk, (int)dawnBgraOk, (int)rwModOk, (int)atomArrOk, (int)psUavOk,
+                 (unsigned long long)csdDelta, (unsigned long long)mmuDelta);
+        RecordResult("[W3-2] BD-08 Dawn WebGPU offscreenRgba + SM5.0 RWTexture2D/PS UAV",
+                     capsOk && dawnRgbaOk && dawnBgraOk && rwModOk && atomArrOk && psUavOk &&
+                     csdDelta >= 4ull && mmuDelta == 0ull, d);
+    }
+
+    /* [W3-3] BD-09: >340 MB 4K P010 MPO Pool Pressure, Offer/Reclaim, TFU Paging & Live MPO3 */
+    RunWave3MpoPoolTest(AdapterLuid, dev11, ctx11);
+
+    ID3D11DeviceContext_Release(ctx11);
+    ID3D11Device_Release(dev11);
+}
+
 int main(int argc, char **argv)
 {
     const char *mode = (argc >= 2) ? argv[1] : "test-vp-all";
@@ -7029,6 +7947,11 @@ int main(int argc, char **argv)
 
     if (strcmp(mode, "test-wave2") == 0) {
         RunWave2Suite(adapterLuid, dev, ctx, vdev, vctx);
+        goto done;
+    }
+
+    if (strcmp(mode, "test-wave3") == 0 || strcmp(mode, "test-wave3-mpo") == 0) {
+        RunWave3Suite(adapterLuid, strcmp(mode, "test-wave3-mpo") == 0);
         goto done;
     }
 

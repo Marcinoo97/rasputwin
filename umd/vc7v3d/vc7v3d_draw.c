@@ -1391,6 +1391,37 @@ WriteUniformStream(
             break;
         }
 
+        case QUNIFORM_IMAGE_TMU_CONFIG_P0: {
+            uint32_t unit = v3d_unit_data_get_unit(d);
+            uint32_t flags = v3d_unit_data_get_offset(d);
+            uint32_t d3dSlot = (unit < Bin->ImgCount) ? Bin->ImgSlotMap[unit] : unit;
+            if (Bindings && d3dSlot < VC7_MAX_UAVS && Bindings->Images[d3dSlot].StateGpuVa != 0) {
+                word = Bindings->Images[d3dSlot].StateGpuVa + flags;
+            }
+            isAddress = true;
+            break;
+        }
+
+        case QUNIFORM_IMAGE_WIDTH: {
+            uint32_t d3dSlot = (d < Bin->ImgCount) ? Bin->ImgSlotMap[d] : d;
+            word = (Bindings && d3dSlot < VC7_MAX_UAVS && Bindings->Images[d3dSlot].Width > 0u)
+                       ? Bindings->Images[d3dSlot].Width : 1u;
+            break;
+        }
+        case QUNIFORM_IMAGE_HEIGHT: {
+            uint32_t d3dSlot = (d < Bin->ImgCount) ? Bin->ImgSlotMap[d] : d;
+            word = (Bindings && d3dSlot < VC7_MAX_UAVS && Bindings->Images[d3dSlot].Height > 0u)
+                       ? Bindings->Images[d3dSlot].Height : 1u;
+            break;
+        }
+        case QUNIFORM_IMAGE_DEPTH:
+        case QUNIFORM_IMAGE_ARRAY_SIZE: {
+            uint32_t d3dSlot = (d < Bin->ImgCount) ? Bin->ImgSlotMap[d] : d;
+            word = (Bindings && d3dSlot < VC7_MAX_UAVS && Bindings->Images[d3dSlot].Depth > 0u)
+                       ? Bindings->Images[d3dSlot].Depth : 1u;
+            break;
+        }
+
         case QUNIFORM_TEXTURE_WIDTH: {
             uint32_t d3dSlot = (d < Bin->TexCount) ? Bin->TexSlotMap[d] : d;
             word = (Bindings && d3dSlot < VC7_MAX_SRVS) ? Bindings->Textures[d3dSlot].Width : 1u;
@@ -2025,10 +2056,10 @@ Vc7V3dPassEmitDraw(
     uint32_t writeDisableMask = 0u;
     for (uint32_t ri = 0; ri < rtCnt; ri++) {
         const VC7_BLEND_STATE *bs = (Draw->MrtCount > ri) ? &Draw->MrtBlends[ri] : &Draw->Blend;
-        if (bs->Enabled && !(ri == 0u && prog->Fs.FsSoftwareBlend)) {
+        uint8_t wm = bs->DisableColorWrites ? 0u : (bs->WriteMask ? bs->WriteMask : 0xFu);
+        if (!bs->DisableColorWrites && bs->Enabled && !(ri == 0u && prog->Fs.FsSoftwareBlend)) {
             blendEnableMask |= (1u << ri);
         }
-        uint8_t wm = bs->WriteMask ? bs->WriteMask : 0xFu;
         if (Pass->Rts[ri].Format == VC7_FMT_A8_UNORM) {
             wm = (wm & 0x8u) ? 0xFu : 0x0u;
         }

@@ -172,6 +172,47 @@ Texture3D gTex3D : register(t0);
 float4 PSTex3D(VSTexOut i) : SV_Target {
     return gTex3D.SampleLevel(gSamp, float3(i.uv, gTint.x), gTint.y);
 }
+
+RWTexture2D<float4> gDawnOut : register(u0);
+[numthreads(8, 8, 1)]
+void CSDawnOffscreenRgba(uint3 tid : SV_DispatchThreadID) {
+    gDawnOut[tid.xy] = float4(64.0 / 255.0, 192.0 / 255.0, 128.0 / 255.0, 1.0);
+}
+
+RWTexture2D<float4> gImgRw : register(u0);
+[numthreads(8, 8, 1)]
+void CSImgLoadModStore(uint3 tid : SV_DispatchThreadID) {
+    float4 v = gImgRw[tid.xy];
+    gImgRw[tid.xy] = float4(v.x + 0.25, v.y * 0.5, 1.0 - v.z, 1.0);
+}
+
+RWTexture2D<uint>        gAtomImg  : register(u0);
+RWTexture2DArray<float4> gArrImg   : register(u1);
+RWBuffer<float4>         gTypedBuf : register(u2);
+[numthreads(8, 8, 1)]
+void CSImgAtomicAndArray(uint3 tid : SV_DispatchThreadID) {
+    uint oldVal;
+    InterlockedAdd(gAtomImg[uint2(0, 0)], 3u, oldVal);
+    uint w, h, elems;
+    gArrImg.GetDimensions(w, h, elems);
+    if (tid.x < w && tid.y < h) {
+        for (uint z = 0u; z < elems; ++z) {
+            gArrImg[uint3(tid.xy, z)] = float4((float)(z + 1u) * 0.25, (float)w / 64.0, (float)elems / 8.0, 1.0);
+        }
+    }
+    uint lin = tid.y * 8u + tid.x;
+    if (lin < 64u) {
+        float4 bv = gTypedBuf[lin];
+        gTypedBuf[lin] = float4(bv.x + 0.5, bv.y + 0.25, 0.75, 1.0);
+    }
+}
+
+RWTexture2D<float4> gPsImgUav : register(u1);
+float4 PSUavWrite(VSColOut i) : SV_Target0 {
+    int2 xy = int2(i.pos.xy);
+    gPsImgUav[xy] = float4(0.25, 0.75, 0.5, 1.0);
+    return i.col * gTint;
+}
 "@
 
 $gfxPath  = Join-Path $outDir "d3d11_smoke_gfx.hlsl"
@@ -214,6 +255,10 @@ $genH = New-Object System.Text.StringBuilder
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSMsaaLoad"  "g_PsMsaaLoadDxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSMrt8"      "g_PsMrt8Dxbc"))
 [void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_4_1"           "PSTex3D"     "g_PsTex3dDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSDawnOffscreenRgba" "g_CsDawnRgbaDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgLoadModStore"   "g_CsImgLoadModStoreDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "cs_5_0"           "CSImgAtomicAndArray" "g_CsImgAtomicArrayDxbc"))
+[void]$genH.AppendLine((Compile-FxcToCArray $fullPath "ps_5_0"           "PSUavWrite"          "g_PsUavWriteDxbc"))
 [System.IO.File]::WriteAllText((Join-Path $outDir "vc7_d3d11_test_shaders_gen.h"), $genH.ToString(), [System.Text.UTF8Encoding]::new($false))
 
 # =============================================================================

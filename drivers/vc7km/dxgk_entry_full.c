@@ -248,7 +248,7 @@ Vc7QueryAdapterInfoFull(
             segOut->NbSegment                   = 2;
             segOut->PagingBufferSegmentId       = 0; /* Contiguous write-combined sysmem paging buffer */
             segOut->PagingBufferSize            = 8192;
-            segOut->PagingBufferPrivateDataSize = sizeof(VC7_DMA_PRIV);
+            segOut->PagingBufferPrivateDataSize = 4096;
             segOut->SegmentDescriptorStride     = sizeof(DXGK_SEGMENTDESCRIPTOR4);
             Vc7TraceSlot(ext, 6, VC7_TRACE_GREEN);
             return STATUS_SUCCESS;
@@ -292,7 +292,7 @@ Vc7QueryAdapterInfoFull(
         segOut->NbSegment                   = 2;
         segOut->PagingBufferSegmentId       = 0;
         segOut->PagingBufferSize            = 8192;
-        segOut->PagingBufferPrivateDataSize = sizeof(VC7_DMA_PRIV);
+        segOut->PagingBufferPrivateDataSize = 4096;
         Vc7TraceSlot(ext, 6, VC7_TRACE_GREEN);
         return STATUS_SUCCESS;
     }
@@ -535,6 +535,20 @@ Vc7DestroyProcess(
             }
             KeReleaseSpinLock(&ext->MmuLock, oldIrql);
             if (proc->RootPdPhys != 0) {
+                KIRQL sIrql;
+                KeAcquireSpinLock(&ext->MpoSlotLock, &sIrql);
+                for (ULONG mi = 0UL; mi < VC7_MPO_MASTER_SLOTS; mi++) {
+                    VC7_MASTER_MPO_SLOT *ms = &ext->MpoMasterSlots[mi];
+                    if (ms->OwnerPdPhys == proc->RootPdPhys) {
+                        ms->OwnerPdPhys = 0ULL;
+                        ms->OwnerGpuVa  = 0ULL;
+                    }
+                    if (ms->ReaderPdPhys == proc->RootPdPhys) {
+                        ms->ReaderPdPhys = 0ULL;
+                        ms->ReaderGpuVa  = 0ULL;
+                    }
+                }
+                KeReleaseSpinLock(&ext->MpoSlotLock, sIrql);
                 Vc7MmuUnregisterPtPage(ext, proc->RootPdPhys);
             }
             (VOID)InterlockedIncrement(&ext->MmuUnmapGen);
@@ -892,6 +906,263 @@ Vc7GetStandardAllocationDriverData(
     }
 }
 
+static VOID
+Vc7MpoMasterSlotAssign(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_ PVC7_ALLOCATION Alloc,
+    _Inout_ PVC7_ALLOC_PRIV Priv
+)
+{
+    KIRQL oldIrql;
+    if (Ext == NULL || Alloc == NULL || Priv == NULL) {
+        return;
+    }
+    KeAcquireSpinLock(&Ext->MpoSlotLock, &oldIrql);
+    for (ULONG step = 0UL; step < VC7_MPO_MASTER_SLOTS; step++) {
+        ULONG idx = (Ext->MpoSlotCursor + step) % VC7_MPO_MASTER_SLOTS;
+        VC7_MASTER_MPO_SLOT *ms = &Ext->MpoMasterSlots[idx];
+        LONG curGen = InterlockedCompareExchange(&ms->Gen, 0L, 0L);
+        if ((curGen & 1L) == 0L) {
+            LONG newGen = curGen + 1L;
+            if (newGen <= 0L) {
+                newGen = 1L;
+            }
+            (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 0L);
+            (VOID)InterlockedExchange64(&ms->SegmentOffset, 0LL);
+            ms->CookieHi     = (Priv->PadV1 != 0UL) ? Priv->Reserved : 0UL;
+            ms->CookieLo     = Priv->PadV1;
+            ms->OwnerPdPhys  = 0ULL;
+            ms->OwnerGpuVa   = 0ULL;
+            ms->ReaderPdPhys = 0ULL;
+            ms->ReaderGpuVa  = 0ULL;
+            (VOID)InterlockedExchange(&ms->Gen, newGen);
+            Ext->MpoSlotCursor = (idx + 1UL) % VC7_MPO_MASTER_SLOTS;
+            Alloc->MpoSlotIdx  = idx + 1UL;
+            Alloc->MpoSlotGen  = (ULONG)newGen;
+            if (Priv->PadV1 == 0UL) {
+                Priv->Reserved = Alloc->MpoSlotIdx;
+                Priv->PadV1    = Alloc->MpoSlotGen;
+            }
+            break;
+        }
+    }
+    KeReleaseSpinLock(&Ext->MpoSlotLock, oldIrql);
+}
+
+static VOID
+Vc7MpoMasterSlotRelease(
+    _Inout_opt_ PVC7_DEVICE_EXTENSION Ext,
+    _Inout_opt_ PVC7_ALLOCATION Alloc
+)
+{
+    KIRQL oldIrql;
+    if (Ext == NULL || Alloc == NULL ||
+        Alloc->MpoSlotIdx < 1UL || Alloc->MpoSlotIdx > VC7_MPO_MASTER_SLOTS) {
+        return;
+    }
+    KeAcquireSpinLock(&Ext->MpoSlotLock, &oldIrql);
+    {
+        VC7_MASTER_MPO_SLOT *ms = &Ext->MpoMasterSlots[Alloc->MpoSlotIdx - 1UL];
+        LONG curGen = InterlockedCompareExchange(&ms->Gen, 0L, 0L);
+        if ((ULONG)curGen == Alloc->MpoSlotGen && (curGen & 1L) != 0L) {
+            (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 0L);
+            (VOID)InterlockedExchange64(&ms->SegmentOffset, 0LL);
+            ms->CookieHi     = 0UL;
+            ms->CookieLo     = 0UL;
+            ms->OwnerPdPhys  = 0ULL;
+            ms->OwnerGpuVa   = 0ULL;
+            ms->ReaderPdPhys = 0ULL;
+            ms->ReaderGpuVa  = 0ULL;
+            (VOID)InterlockedExchange(&ms->Gen, curGen + 1L);
+        }
+    }
+    Alloc->MpoSlotIdx = 0UL;
+    Alloc->MpoSlotGen = 0UL;
+    KeReleaseSpinLock(&Ext->MpoSlotLock, oldIrql);
+}
+
+static BOOLEAN
+Vc7MpoMasterSlotLookupByCookie(
+    _In_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG CookieHi,
+    _In_ ULONG CookieLo,
+    _Out_ PULONG OutSlotIdx,
+    _Out_ PULONG OutSlotGen
+)
+{
+    KIRQL oldIrql;
+    BOOLEAN found = FALSE;
+    *OutSlotIdx = 0UL;
+    *OutSlotGen = 0UL;
+    if (Ext == NULL || CookieLo == 0UL) {
+        return FALSE;
+    }
+    KeAcquireSpinLock(&Ext->MpoSlotLock, &oldIrql);
+    for (ULONG idx = 0UL; idx < VC7_MPO_MASTER_SLOTS; idx++) {
+        const VC7_MASTER_MPO_SLOT *ms = &Ext->MpoMasterSlots[idx];
+        LONG curGen = InterlockedCompareExchange((volatile LONG *)&ms->Gen, 0L, 0L);
+        if ((curGen & 1L) != 0L && ms->CookieLo == CookieLo && ms->CookieHi == CookieHi) {
+            *OutSlotIdx = idx + 1UL;
+            *OutSlotGen = (ULONG)curGen;
+            found = TRUE;
+            break;
+        }
+    }
+    KeReleaseSpinLock(&Ext->MpoSlotLock, oldIrql);
+    return found;
+}
+
+_Use_decl_annotations_
+VOID
+Vc7MpoMasterSlotBindGpuVa(
+    PVC7_DEVICE_EXTENSION Ext,
+    ULONG CookieHi,
+    ULONG CookieLo,
+    ULONGLONG RootPdPhys,
+    ULONGLONG GpuVa,
+    BOOLEAN IsReader,
+    BOOLEAN InSeg1,
+    ULONGLONG SegOff
+)
+{
+    KIRQL oldIrql;
+    if (Ext == NULL || CookieLo == 0UL || RootPdPhys == 0ULL || GpuVa == 0ULL) {
+        return;
+    }
+    KeAcquireSpinLock(&Ext->MpoSlotLock, &oldIrql);
+    for (ULONG idx = 0UL; idx < VC7_MPO_MASTER_SLOTS; idx++) {
+        VC7_MASTER_MPO_SLOT *ms = &Ext->MpoMasterSlots[idx];
+        LONG curGen = InterlockedCompareExchange(&ms->Gen, 0L, 0L);
+        if ((curGen & 1L) != 0L && ms->CookieLo == CookieLo && ms->CookieHi == CookieHi) {
+            if (IsReader) {
+                ms->ReaderPdPhys = RootPdPhys;
+                ms->ReaderGpuVa  = GpuVa;
+            } else {
+                ms->OwnerPdPhys = RootPdPhys;
+                ms->OwnerGpuVa  = GpuVa;
+            }
+            (VOID)InterlockedExchange64(&ms->SegmentOffset, InSeg1 ? (LONGLONG)SegOff : 0LL);
+            (VOID)InterlockedExchange(&ms->IsResidentInSeg1, InSeg1 ? 1L : 0L);
+            break;
+        }
+    }
+    KeReleaseSpinLock(&Ext->MpoSlotLock, oldIrql);
+}
+
+static VOID
+Vc7ResolveAllocSeg1Residency(
+    _In_ const VC7_DEVICE_EXTENSION *Ext,
+    _In_ const VC7_ALLOCATION *Alloc,
+    _Out_ PBOOLEAN OutInSeg1,
+    _Out_ PULONGLONG OutSegOff
+)
+{
+    *OutInSeg1 = FALSE;
+    *OutSegOff = 0ULL;
+    if (Ext == NULL || Alloc == NULL || Alloc->Magic != VC7_ALLOC_PRIV_MAGIC) {
+        return;
+    }
+    if (Alloc->IsResidentInSeg1) {
+        *OutInSeg1 = TRUE;
+        *OutSegOff = Alloc->SegmentOffset;
+        return;
+    }
+    if (Alloc->MpoSlotIdx >= 1UL && Alloc->MpoSlotIdx <= VC7_MPO_MASTER_SLOTS) {
+        VC7_MASTER_MPO_SLOT *ms = &((PVC7_DEVICE_EXTENSION)Ext)->MpoMasterSlots[Alloc->MpoSlotIdx - 1UL];
+        if (KeGetCurrentIrql() == PASSIVE_LEVEL &&
+            InterlockedCompareExchange((volatile LONG *)&Ext->InDxgkDpc, 0L, 0L) == 0L &&
+            Ext->LocalVramPhys.QuadPart != 0LL &&
+            Ext->LocalVramBytes >= 4096U) {
+            KIRQL sIrql;
+            ULONGLONG pd0 = 0ULL, va0 = 0ULL, pd1 = 0ULL, va1 = 0ULL;
+            BOOLEAN slotMatch = FALSE;
+            KeAcquireSpinLock(&((PVC7_DEVICE_EXTENSION)Ext)->MpoSlotLock, &sIrql);
+            {
+                LONG curGen = InterlockedCompareExchange(&ms->Gen, 0L, 0L);
+                if ((ULONG)curGen == Alloc->MpoSlotGen && (curGen & 1L) != 0L) {
+                    slotMatch = TRUE;
+                    pd0       = ms->OwnerPdPhys;
+                    va0       = ms->OwnerGpuVa;
+                    pd1       = ms->ReaderPdPhys;
+                    va1       = ms->ReaderGpuVa;
+                }
+            }
+            KeReleaseSpinLock(&((PVC7_DEVICE_EXTENSION)Ext)->MpoSlotLock, sIrql);
+            if (!slotMatch) {
+                return;
+            }
+            if ((pd0 != 0ULL && va0 != 0ULL) || (pd1 != 0ULL && va1 != 0ULL)) {
+                ULONGLONG usePd   = 0ULL, useVa = 0ULL;
+                ULONGLONG phys0   = 0ULL;
+                BOOLEAN   wr0     = FALSE;
+                ULONGLONG vramBase = (ULONGLONG)Ext->LocalVramPhys.QuadPart;
+                ULONGLONG vramEnd  = vramBase + (ULONGLONG)Ext->LocalVramBytes;
+                ULONGLONG szBytes  = (Alloc->SizeBytes >= 4096U)
+                                         ? ((ULONGLONG)Alloc->SizeBytes & ~0xFFFULL)
+                                         : 4096ULL;
+                if (pd0 != 0ULL && va0 != 0ULL &&
+                    Vc7MmuLookupGpuVa((PVC7_DEVICE_EXTENSION)Ext, pd0, va0, &phys0, &wr0)) {
+                    usePd = pd0;
+                    useVa = va0;
+                } else if (pd1 != 0ULL && va1 != 0ULL &&
+                           Vc7MmuLookupGpuVa((PVC7_DEVICE_EXTENSION)Ext, pd1, va1, &phys0, &wr0)) {
+                    usePd = pd1;
+                    useVa = va1;
+                }
+                if (usePd != 0ULL &&
+                    phys0 >= vramBase &&
+                    szBytes <= (vramEnd - phys0)) {
+                    ULONGLONG lastOff  = szBytes - 4096ULL;
+                    ULONGLONG physLast = phys0;
+                    BOOLEAN   wrLast   = FALSE;
+                    BOOLEAN   contigOk = TRUE;
+                    if (lastOff > 0ULL) {
+                        contigOk = Vc7MmuLookupGpuVa(
+                                       (PVC7_DEVICE_EXTENSION)Ext,
+                                       usePd,
+                                       useVa + lastOff,
+                                       &physLast,
+                                       &wrLast) &&
+                                   (physLast == (phys0 + lastOff));
+                    }
+                    if (contigOk) {
+                        ULONGLONG segOff = phys0 - vramBase;
+                        if ((ULONG)InterlockedCompareExchange(&ms->Gen, 0L, 0L) == Alloc->MpoSlotGen) {
+                            (VOID)InterlockedExchange64(&ms->SegmentOffset, (LONGLONG)segOff);
+                            (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 1L);
+                        }
+                        *OutInSeg1 = TRUE;
+                        *OutSegOff = segOff;
+                        return;
+                    }
+                }
+                if ((ULONG)InterlockedCompareExchange(&ms->Gen, 0L, 0L) == Alloc->MpoSlotGen) {
+                    (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 0L);
+                }
+                return;
+            }
+        }
+        for (ULONG retry = 0UL; retry < 3UL; retry++) {
+            LONG g1 = InterlockedCompareExchange((volatile LONG *)&ms->Gen, 0L, 0L);
+            if ((ULONG)g1 != Alloc->MpoSlotGen || (g1 & 1L) == 0L) {
+                return;
+            }
+            {
+                LONG resFlag = InterlockedCompareExchange((volatile LONG *)&ms->IsResidentInSeg1, 0L, 0L);
+                LONGLONG off = InterlockedCompareExchange64((volatile LONGLONG *)&ms->SegmentOffset, 0LL, 0LL);
+                LONG g2      = InterlockedCompareExchange((volatile LONG *)&ms->Gen, 0L, 0L);
+                if (g1 == g2) {
+                    if (resFlag != 0L) {
+                        *OutInSeg1 = TRUE;
+                        *OutSegOff = (ULONGLONG)off;
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
 _Use_decl_annotations_
 static NTSTATUS
 Vc7CreateAllocation(
@@ -941,7 +1212,10 @@ Vc7CreateAllocation(
                 (!is2dSurface && (ULONGLONG)priv.Width > (ULONGLONG)VC7_USER_GPU_VA_LIMIT)) {
                 for (UINT j = 0; j < i; j++) {
                     if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
-                        ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                        PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                        Vc7MpoMasterSlotRelease(ext, prevAlloc);
+                        Vc7Node1FreeContigSlices(ext, prevAlloc);
+                        ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                         pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                     }
                 }
@@ -989,7 +1263,9 @@ Vc7CreateAllocation(
         if (alloc == NULL) {
             for (UINT j = 0; j < i; j++) {
                 if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
-                    ExFreePoolWithTag(pCreateAllocation->pAllocationInfo[j].hAllocation, VC7_POOL_TAG);
+                    PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                    Vc7MpoMasterSlotRelease(ext, prevAlloc);
+                    ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                     pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
                 }
             }
@@ -1037,6 +1313,7 @@ Vc7CreateAllocation(
                 for (UINT j = 0; j < i; j++) {
                     if (pCreateAllocation->pAllocationInfo[j].hAllocation != NULL) {
                         PVC7_ALLOCATION prevAlloc = (PVC7_ALLOCATION)pCreateAllocation->pAllocationInfo[j].hAllocation;
+                        Vc7MpoMasterSlotRelease(ext, prevAlloc);
                         Vc7Node1FreeContigSlices(ext, prevAlloc);
                         ExFreePoolWithTag(prevAlloc, VC7_POOL_TAG);
                         pCreateAllocation->pAllocationInfo[j].hAllocation = NULL;
@@ -1062,16 +1339,23 @@ Vc7CreateAllocation(
              ext->LocalVramVirt != NULL)) {
             /* Segment 1 (0x1): Physically contiguous 40-bit AXI Write-Combined carveout
              * (permanently mapped at Ext->LocalVramVirt -> O(1) zero-TLBI DPC command fetch!).
-             * Non-primary video surfaces prefer Segment 1 (HVS6 MPO3) and fall back cleanly to
-             * Segment 2 (CheckMultiPlaneOverlaySupport3 -> Supported=FALSE -> WP2 VP) when full. */
+             * Non-primary MPO surfaces (including shared FLIP_DISCARD swapchains) prefer Segment 1
+             * (HVS6 MPO3) and allow VidMm eviction/demotion to Segment 2 (0x3U) under pool pressure. */
             BOOLEAN isMpoCand = ((priv.Flags & VC7_ALLOC_FLAG_VIDEO_MPO) != 0UL);
             BOOLEAN isSharedSurf = ((priv.Flags & VC7_ALLOC_FLAG_SHARED) != 0UL);
-            BOOLEAN allowSeg2Fallback = (!isPrimary && isMpoCand && !isSharedSurf);
+            BOOLEAN isRgb8Primary = (isPrimary &&
+                                     priv.DxgiFormat != VC7_DXGI_FMT_NV12 &&
+                                     priv.DxgiFormat != VC7_DXGI_FMT_P010 &&
+                                     priv.DxgiFormat != VC7_DXGI_FMT_YUY2 &&
+                                     priv.DxgiFormat != VC7_DXGI_FMT_R10G10B10A2_UNORM);
+            BOOLEAN isDesktopPrimary = (isPrimary && (!isMpoCand || isRgb8Primary));
+            BOOLEAN allowSeg2Fallback = (!isDesktopPrimary && isMpoCand);
             alloc->SegmentId                         = 1;
             info->SupportedReadSegmentSet            = allowSeg2Fallback ? 0x3U : 0x1U;
             info->SupportedWriteSegmentSet           = allowSeg2Fallback ? 0x3U : 0x1U;
-            info->EvictionSegmentSet                 = 0;
+            info->EvictionSegmentSet                 = allowSeg2Fallback ? 0x2U : 0U;
             info->PreferredSegment.SegmentId0        = 1;
+            info->PreferredSegment.SegmentId1        = allowSeg2Fallback ? 2U : 0U;
             /* WDDM VidMm VerifySupportedSegmentSetAndAdjustFlags forbids CpuVisible=1 on
              * Shareable allocations whose SupportedSegmentSet includes non-aperture Segment 1. */
             info->FlagsWddm2.CpuVisible                    = isSharedSurf ? 0U : 1U;
@@ -1080,6 +1364,13 @@ Vc7CreateAllocation(
             if (isPrimary || isMpoCand) {
                 ULONG slot = (ULONG)InterlockedIncrement(&ext->RecentMpoAllocCursor) & (VC7_RECENT_CTX_SLOTS - 1UL);
                 (VOID)InterlockedExchangePointer(&ext->RecentMpoAlloc[slot], alloc);
+                Vc7MpoMasterSlotAssign(ext, alloc, &priv);
+                if (info->pPrivateDriverData != NULL &&
+                    info->PrivateDriverDataSize >= VC7_ALLOC_PRIV_V1_SIZE) {
+                    PVC7_ALLOC_PRIV outPriv = (PVC7_ALLOC_PRIV)info->pPrivateDriverData;
+                    outPriv->Reserved = priv.Reserved;
+                    outPriv->PadV1    = priv.PadV1;
+                }
             }
         } else {
             /* Segment 2 (0x2): Aperture-upgraded Implicit System Memory Segment (4 KB GpuMmu pages) */
@@ -1116,6 +1407,7 @@ Vc7DestroyAllocation(
                     for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
                         (VOID)InterlockedCompareExchangePointer(&ext->RecentMpoAlloc[s], NULL, hAlloc);
                     }
+                    Vc7MpoMasterSlotRelease(ext, (PVC7_ALLOCATION)hAlloc);
                     Vc7Node1FreeContigSlices(ext, (PVC7_ALLOCATION)hAlloc);
                 }
                 ExFreePoolWithTag(hAlloc, VC7_POOL_TAG);
@@ -1246,6 +1538,18 @@ Vc7OpenAllocation(
                 openObj->Plane1PitchBytes      = priv.Plane1PitchBytes;
                 openObj->ColorSpace            = priv.ColorSpace;
                 openObj->ModifierCookie        = priv.ModifierCookie;
+                if (priv.PadV1 != 0UL) {
+                    ULONG slotIdx = 0UL, slotGen = 0UL;
+                    if (dev != NULL && dev->Ext != NULL &&
+                        Vc7MpoMasterSlotLookupByCookie(dev->Ext, priv.Reserved, priv.PadV1, &slotIdx, &slotGen)) {
+                        openObj->MpoSlotIdx = slotIdx;
+                        openObj->MpoSlotGen = slotGen;
+                    } else if (priv.Reserved >= 1UL && priv.Reserved <= VC7_MPO_MASTER_SLOTS &&
+                               (priv.PadV1 & 1UL) != 0UL) {
+                        openObj->MpoSlotIdx = priv.Reserved;
+                        openObj->MpoSlotGen = priv.PadV1;
+                    }
+                }
                 openObj->SegmentId             = (((priv.Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL) ||
                                                   ((priv.Flags & VC7_ALLOC_FLAG_CONTIGUOUS_40BIT) != 0UL &&
                                                    priv.TilingMode != VC7_TILING_SAND128 &&
@@ -1346,11 +1650,24 @@ Vc7BuildPagingBuffer(
                 if (segOff >= (ULONGLONG)ext->LocalVramBytes ||
                     (ULONGLONG)alloc->SizeBytes > ((ULONGLONG)ext->LocalVramBytes - segOff)) {
                     alloc->IsResidentInSeg1 = FALSE;
+                    if (alloc->MpoSlotIdx >= 1UL && alloc->MpoSlotIdx <= VC7_MPO_MASTER_SLOTS) {
+                        VC7_MASTER_MPO_SLOT *ms = &ext->MpoMasterSlots[alloc->MpoSlotIdx - 1UL];
+                        if ((ULONG)InterlockedCompareExchange(&ms->Gen, 0L, 0L) == alloc->MpoSlotGen) {
+                            (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 0L);
+                        }
+                    }
                     return STATUS_INVALID_PARAMETER;
                 }
                 alloc->SegmentId        = 1UL;
                 alloc->SegmentOffset    = segOff;
                 alloc->IsResidentInSeg1 = TRUE;
+                if (alloc->MpoSlotIdx >= 1UL && alloc->MpoSlotIdx <= VC7_MPO_MASTER_SLOTS) {
+                    VC7_MASTER_MPO_SLOT *ms = &ext->MpoMasterSlots[alloc->MpoSlotIdx - 1UL];
+                    if ((ULONG)InterlockedCompareExchange(&ms->Gen, 0L, 0L) == alloc->MpoSlotGen) {
+                        (VOID)InterlockedExchange64(&ms->SegmentOffset, (LONGLONG)segOff);
+                        (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 1L);
+                    }
+                }
                 if (!alloc->ZeroedOnce &&
                     (alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
                     KeGetCurrentIrql() == PASSIVE_LEVEL &&
@@ -1362,6 +1679,7 @@ Vc7BuildPagingBuffer(
                     alloc->ZeroedOnce = TRUE;
                 }
                 if ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0 &&
+                    (alloc->Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0 &&
                     alloc->VidPnSourceId < VC7_MAX_DISPLAY_TARGETS &&
                     ext->LocalVramPhys.QuadPart != 0 &&
                     Vc7ValidateSeg1ScanoutBounds(ext, segOff, effW, effH, effP)) {
@@ -1398,8 +1716,16 @@ Vc7BuildPagingBuffer(
                 if (pBuildPagingBuffer->NotifyResidency.Resident &&
                     pBuildPagingBuffer->NotifyResidency.PhysicalAddress.SegmentId == 2) {
                     alloc->SegmentId = 2UL;
+                } else if (!pBuildPagingBuffer->NotifyResidency.Resident) {
+                    alloc->SegmentId = 0UL;
                 }
                 alloc->IsResidentInSeg1 = FALSE;
+                if (alloc->MpoSlotIdx >= 1UL && alloc->MpoSlotIdx <= VC7_MPO_MASTER_SLOTS) {
+                    VC7_MASTER_MPO_SLOT *ms = &ext->MpoMasterSlots[alloc->MpoSlotIdx - 1UL];
+                    if ((ULONG)InterlockedCompareExchange(&ms->Gen, 0L, 0L) == alloc->MpoSlotGen) {
+                        (VOID)InterlockedExchange(&ms->IsResidentInSeg1, 0L);
+                    }
+                }
             }
         }
         Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
@@ -1411,7 +1737,10 @@ Vc7BuildPagingBuffer(
         PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
         PVOID endPtr;
         Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
-        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+        if (startPtr == NULL ||
+            pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET) ||
+            pBuildPagingBuffer->pDmaBufferPrivateData == NULL ||
+            pBuildPagingBuffer->DmaBufferPrivateDataSize < sizeof(VC7_DMA_PRIV)) {
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         }
         RtlZeroMemory(&pkt, sizeof(pkt));
@@ -1421,18 +1750,18 @@ Vc7BuildPagingBuffer(
         pkt.u.Fill32.ByteCount   = pBuildPagingBuffer->FillVirtual.FillSizeInBytes;
         pkt.u.Fill32.FillPattern = pBuildPagingBuffer->FillVirtual.FillPattern;
         RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
-        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
-        pBuildPagingBuffer->pDmaBuffer = endPtr;
-        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        endPtr = (PUCHAR)startPtr + sizeof(pkt);
         Vc7RecordKernelDmaPacket(
             ext,
-            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
-                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
-                : NULL,
+            (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData,
             endPtr,
             VC7_DMA_PRIV_FLAG_PAGING,
             &pkt
         );
+        pBuildPagingBuffer->pDmaBuffer                = endPtr;
+        pBuildPagingBuffer->DmaSize                  -= sizeof(pkt);
+        pBuildPagingBuffer->pDmaBufferPrivateData     = (PUCHAR)pBuildPagingBuffer->pDmaBufferPrivateData + sizeof(VC7_DMA_PRIV);
+        pBuildPagingBuffer->DmaBufferPrivateDataSize -= sizeof(VC7_DMA_PRIV);
         Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
         return STATUS_SUCCESS;
     }
@@ -1442,29 +1771,40 @@ Vc7BuildPagingBuffer(
         PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
         PVOID endPtr;
         Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
-        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+        if (startPtr == NULL ||
+            pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET) ||
+            pBuildPagingBuffer->pDmaBufferPrivateData == NULL ||
+            pBuildPagingBuffer->DmaBufferPrivateDataSize < sizeof(VC7_DMA_PRIV)) {
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         }
         RtlZeroMemory(&pkt, sizeof(pkt));
         pkt.Opcode                  = Vc7CmdPagingCopy;
+        {
+            PVC7_ALLOCATION xferAlloc = (PVC7_ALLOCATION)pBuildPagingBuffer->TransferVirtual.hAllocation;
+            if (xferAlloc == NULL ||
+                xferAlloc->Magic != VC7_ALLOC_PRIV_MAGIC ||
+                xferAlloc->Tier == Vc7TierCachedReadback) {
+                pkt.Flags |= VC7_CMD_FLAG_SRC_CACHED | VC7_CMD_FLAG_DST_CACHED;
+            }
+        }
         pkt.SizeBytes               = sizeof(pkt);
         pkt.u.PagingCopy.SrcGpuVa   = pBuildPagingBuffer->TransferVirtual.SourceVirtualAddress;
         pkt.u.PagingCopy.DstGpuVa   = pBuildPagingBuffer->TransferVirtual.DestinationVirtualAddress;
         pkt.u.PagingCopy.ByteCount  = pBuildPagingBuffer->TransferVirtual.TransferSizeInBytes;
         pkt.u.PagingCopy.Direction  = (ULONG)pBuildPagingBuffer->TransferVirtual.TransferDirection;
         RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
-        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
-        pBuildPagingBuffer->pDmaBuffer = endPtr;
-        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        endPtr = (PUCHAR)startPtr + sizeof(pkt);
         Vc7RecordKernelDmaPacket(
             ext,
-            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
-                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
-                : NULL,
+            (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData,
             endPtr,
             VC7_DMA_PRIV_FLAG_PAGING,
             &pkt
         );
+        pBuildPagingBuffer->pDmaBuffer                = endPtr;
+        pBuildPagingBuffer->DmaSize                  -= sizeof(pkt);
+        pBuildPagingBuffer->pDmaBufferPrivateData     = (PUCHAR)pBuildPagingBuffer->pDmaBufferPrivateData + sizeof(VC7_DMA_PRIV);
+        pBuildPagingBuffer->DmaBufferPrivateDataSize -= sizeof(VC7_DMA_PRIV);
         Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
         return STATUS_SUCCESS;
     }
@@ -1474,7 +1814,10 @@ Vc7BuildPagingBuffer(
         PVOID startPtr = pBuildPagingBuffer->pDmaBuffer;
         PVOID endPtr;
         Vc7TraceSlot(ext, 11, VC7_TRACE_YELLOW);
-        if (startPtr == NULL || pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET)) {
+        if (startPtr == NULL ||
+            pBuildPagingBuffer->DmaSize < sizeof(VC7_CMD_PACKET) ||
+            pBuildPagingBuffer->pDmaBufferPrivateData == NULL ||
+            pBuildPagingBuffer->DmaBufferPrivateDataSize < sizeof(VC7_DMA_PRIV)) {
             return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
         }
         RtlZeroMemory(&pkt, sizeof(pkt));
@@ -1484,18 +1827,18 @@ Vc7BuildPagingBuffer(
         pkt.u.SignalFence.MonitoredFenceValue = pBuildPagingBuffer->SignalMonitoredFence.MonitoredFenceValue;
         pkt.u.SignalFence.MonitoredFenceCpuVa = 0;
         RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
-        endPtr                         = (PUCHAR)startPtr + sizeof(pkt);
-        pBuildPagingBuffer->pDmaBuffer = endPtr;
-        pBuildPagingBuffer->DmaSize   -= sizeof(pkt);
+        endPtr = (PUCHAR)startPtr + sizeof(pkt);
         Vc7RecordKernelDmaPacket(
             ext,
-            (pBuildPagingBuffer->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
-                ? (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData
-                : NULL,
+            (PVC7_DMA_PRIV)pBuildPagingBuffer->pDmaBufferPrivateData,
             endPtr,
             VC7_DMA_PRIV_FLAG_PAGING | VC7_DMA_PRIV_FLAG_FENCE,
             &pkt
         );
+        pBuildPagingBuffer->pDmaBuffer                = endPtr;
+        pBuildPagingBuffer->DmaSize                  -= sizeof(pkt);
+        pBuildPagingBuffer->pDmaBufferPrivateData     = (PUCHAR)pBuildPagingBuffer->pDmaBufferPrivateData + sizeof(VC7_DMA_PRIV);
+        pBuildPagingBuffer->DmaBufferPrivateDataSize -= sizeof(VC7_DMA_PRIV);
         Vc7TraceSlot(ext, 11, VC7_TRACE_GREEN);
         return STATUS_SUCCESS;
     }
@@ -1529,6 +1872,11 @@ Vc7SignalMonitoredFence(
     if (pSignal == NULL || pSignal->pDmaBuffer == NULL || pSignal->DmaSize < sizeof(VC7_CMD_PACKET)) {
         return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
     }
+    if (ctx != NULL && ctx->IsSystemContext &&
+        (pSignal->pDmaBufferPrivateData == NULL ||
+         pSignal->DmaBufferPrivateDataSize < sizeof(VC7_DMA_PRIV))) {
+        return STATUS_GRAPHICS_INSUFFICIENT_DMA_BUFFER;
+    }
 
     startPtr = pSignal->pDmaBuffer;
 
@@ -1540,16 +1888,28 @@ Vc7SignalMonitoredFence(
     pkt.u.SignalFence.MonitoredFenceCpuVa = (ULONGLONG)(ULONG_PTR)pSignal->MonitoredFenceCpuVa;
 
     RtlCopyMemory(startPtr, &pkt, sizeof(pkt));
-    endPtr              = (PUCHAR)startPtr + sizeof(pkt);
-    Vc7RecordKernelDmaPacket(
-        ext,
-        (pSignal->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
-            ? (PVC7_DMA_PRIV)pSignal->pDmaBufferPrivateData
-            : NULL,
-        endPtr,
-        VC7_DMA_PRIV_FLAG_FENCE,
-        &pkt
-    );
+    endPtr = (PUCHAR)startPtr + sizeof(pkt);
+    if (ctx != NULL && ctx->IsSystemContext) {
+        Vc7RecordKernelDmaPacket(
+            ext,
+            (PVC7_DMA_PRIV)pSignal->pDmaBufferPrivateData,
+            endPtr,
+            VC7_DMA_PRIV_FLAG_PAGING | VC7_DMA_PRIV_FLAG_FENCE,
+            &pkt
+        );
+        pSignal->pDmaBufferPrivateData     = (PUCHAR)pSignal->pDmaBufferPrivateData + sizeof(VC7_DMA_PRIV);
+        pSignal->DmaBufferPrivateDataSize -= sizeof(VC7_DMA_PRIV);
+    } else {
+        Vc7RecordKernelDmaPacket(
+            ext,
+            (pSignal->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV))
+                ? (PVC7_DMA_PRIV)pSignal->pDmaBufferPrivateData
+                : NULL,
+            endPtr,
+            VC7_DMA_PRIV_FLAG_FENCE,
+            &pkt
+        );
+    }
     pSignal->pDmaBuffer = endPtr;
     pSignal->DmaSize   -= sizeof(pkt);
     Vc7TraceSlot(ext, 12, VC7_TRACE_GREEN);
@@ -2482,6 +2842,7 @@ Vc7CheckMultiPlaneOverlaySupport3(
     pCheck->ReturnInfo.Value = 0U;
 
     if (pCheck->PlaneCount == 0U || pCheck->ppPlanes == NULL) {
+        (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0100L);
         (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
         return STATUS_SUCCESS;
     }
@@ -2497,6 +2858,7 @@ Vc7CheckMultiPlaneOverlaySupport3(
                      (p->PostComposition.DstRect.right - p->PostComposition.DstRect.left) ||
                  (p->PostComposition.SrcRect.bottom - p->PostComposition.SrcRect.top) !=
                      (p->PostComposition.DstRect.bottom - p->PostComposition.DstRect.top))) {
+                (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0200L | (LONG)(pc & 0xFFU));
                 (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
                 return STATUS_SUCCESS;
             }
@@ -2515,8 +2877,9 @@ Vc7CheckMultiPlaneOverlaySupport3(
         if (pl == NULL || pl->VidPnSourceId >= VC7_MAX_DISPLAY_TARGETS ||
             pl->LayerIndex >= VC7_MPO_MAX_PLANES ||
             (pl->hAllocation == NULL &&
-             !(pCheck->PlaneCount >= 2U && pl->LayerIndex == 0U && ext->Sources[pl->VidPnSourceId].Active))) {
+             !(pCheck->PlaneCount >= 2U && ext->Sources[pl->VidPnSourceId].Active))) {
             pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+            (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0300L | (LONG)(i & 0xFFU));
             (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
             return STATUS_SUCCESS;
         }
@@ -2528,6 +2891,7 @@ Vc7CheckMultiPlaneOverlaySupport3(
         if ((perSourceLayerMask[sid] & (1UL << layer)) != 0UL ||
             ext->Sources[sid].Rotation != D3DKMDT_VPPR_IDENTITY) {
             pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+            (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0400L | (LONG)(i & 0xFFU));
             (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
             return STATUS_SUCCESS;
         }
@@ -2535,18 +2899,36 @@ Vc7CheckMultiPlaneOverlaySupport3(
 
         {
             VC7_ALLOCATION synthPrimary;
+            DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 synthAttrs;
+            const DXGK_MULTIPLANE_OVERLAY_ATTRIBUTES3 *useAttrs = &pl->PlaneAttributes;
             BOOLEAN inSeg1;
             ULONGLONG checkOff;
 
             if (pl->hAllocation != NULL) {
-                alloc    = (const VC7_ALLOCATION *)pl->hAllocation;
+                BOOLEAN isRgb8Primary;
+                BOOLEAN isDesktopPrimary;
+                BOOLEAN liveSeg1 = FALSE;
+                ULONGLONG liveSegOff = 0ULL;
+                alloc = (const VC7_ALLOCATION *)pl->hAllocation;
+                Vc7ResolveAllocSeg1Residency(ext, alloc, &liveSeg1, &liveSegOff);
+                isRgb8Primary =
+                    (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&
+                    ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL) &&
+                    alloc->DxgiFormat != VC7_DXGI_FMT_NV12 &&
+                    alloc->DxgiFormat != VC7_DXGI_FMT_P010 &&
+                    alloc->DxgiFormat != VC7_DXGI_FMT_YUY2 &&
+                    alloc->DxgiFormat != VC7_DXGI_FMT_R10G10B10A2_UNORM;
+                isDesktopPrimary =
+                    (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&
+                    ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL) &&
+                    (((alloc->Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0UL) || isRgb8Primary);
+                /* Desktop RGB8 primaries have SupportedReadSegmentSet=0x1U (Segment 1 ONLY);
+                 * cross-process DWM opened MPO surfaces resolve live Segment-1 residency via MpoMasterSlots. */
                 inSeg1   = (alloc->Magic == VC7_ALLOC_PRIV_MAGIC) &&
-                           (alloc->IsResidentInSeg1 ||
-                            ((alloc->Flags & VC7_ALLOC_FLAG_PRIMARY) != 0UL &&
-                             alloc->SegmentId == 1UL));
-                checkOff = alloc->IsResidentInSeg1 ? alloc->SegmentOffset : 0ULL;
+                           (liveSeg1 || isDesktopPrimary);
+                checkOff = liveSeg1 ? liveSegOff : 0ULL;
             } else {
-                /* DWM probes LayerIndex=0 with hResource=0 when testing desktop punch-through */
+                /* DWM probes desktop plane with hResource=0 (LayerIndex=0 punch-through or LayerIndex>=1 underlay) */
                 RtlZeroMemory(&synthPrimary, sizeof(synthPrimary));
                 synthPrimary.Magic            = VC7_ALLOC_PRIV_MAGIC;
                 synthPrimary.Flags            = VC7_ALLOC_FLAG_PRIMARY;
@@ -2565,6 +2947,19 @@ Vc7CheckMultiPlaneOverlaySupport3(
                 synthPrimary.Format     = D3DDDIFMT_A8R8G8B8;
                 synthPrimary.DxgiFormat = VC7_DXGI_FMT_B8G8R8A8_UNORM;
                 synthPrimary.TilingMode = VC7_TILING_RASTER;
+                synthAttrs              = pl->PlaneAttributes;
+                if (synthAttrs.SrcRect.right <= synthAttrs.SrcRect.left ||
+                    synthAttrs.SrcRect.bottom <= synthAttrs.SrcRect.top) {
+                    synthAttrs.SrcRect.left   = 0;
+                    synthAttrs.SrcRect.top    = 0;
+                    synthAttrs.SrcRect.right  = (LONG)synthPrimary.Width;
+                    synthAttrs.SrcRect.bottom = (LONG)synthPrimary.Height;
+                }
+                if (synthAttrs.DstRect.right <= synthAttrs.DstRect.left ||
+                    synthAttrs.DstRect.bottom <= synthAttrs.DstRect.top) {
+                    synthAttrs.DstRect = synthAttrs.SrcRect;
+                }
+                useAttrs                = &synthAttrs;
                 alloc                   = &synthPrimary;
                 inSeg1                  = TRUE;
                 checkOff                = synthPrimary.SegmentOffset;
@@ -2572,15 +2967,23 @@ Vc7CheckMultiPlaneOverlaySupport3(
 
             if (!inSeg1) {
                 /* Non-contiguous Segment 2 or evicted surface: cleanly fall back to WP2 VideoProcessorBlt */
+                ULONG diagFlags = (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC) ? (alloc->Flags & 0xFFUL) : 0xFFUL;
+                ULONG diagFmt   = (alloc != NULL && alloc->Magic == VC7_ALLOC_PRIV_MAGIC) ? (alloc->DxgiFormat & 0xFFUL) : 0xFFUL;
                 pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+                (VOID)InterlockedExchange(
+                    &ext->LastMpoRejectInfo,
+                    (LONG)((diagFlags << 24) | (diagFmt << 16) | 0x0500UL | ((layer & 0xFUL) << 4) | (i & 0xFU)));
                 (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
                 return STATUS_SUCCESS;
             }
 
             if (!Vc7BuildPlaneDescFromAlloc(
                     ext, alloc, 1UL, checkOff, layer, 0ULL,
-                    &pl->PlaneAttributes, TRUE, &perSource[sid][perSourceCount[sid]])) {
+                    useAttrs, TRUE, &perSource[sid][perSourceCount[sid]])) {
                 pCheck->ReturnInfo.FailingPlane = i & 0xFU;
+                (VOID)InterlockedExchange(
+                    &ext->LastMpoRejectInfo,
+                    0x0600L | ((LONG)((ULONG)useAttrs->ColorSpaceType & 0xFFUL) << 16) | (LONG)(i & 0xFFU));
                 (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
                 return STATUS_SUCCESS;
             }
@@ -2622,6 +3025,7 @@ Vc7CheckMultiPlaneOverlaySupport3(
                         ext, tid, perSource[sid], perSourceCount[sid],
                         &failLocal, &chHandles, &chUpm, &chLbm)) {
                     pCheck->ReturnInfo.FailingPlane = perSourceMapIdx[sid][failLocal] & 0xFU;
+                    (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0700L | (LONG)(failLocal & 0xFFUL));
                     (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
                     return STATUS_SUCCESS;
                 }
@@ -2658,6 +3062,7 @@ Vc7CheckMultiPlaneOverlaySupport3(
             combinedUpm > maxUpm ||
             combinedLbm > maxLbm) {
             pCheck->ReturnInfo.FailingPlane = (pCheck->PlaneCount - 1U) & 0xFU;
+            (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0x0800L);
             (VOID)InterlockedIncrement(&ext->MpoCheckRejected);
             return STATUS_SUCCESS;
         }
@@ -2736,7 +3141,7 @@ Vc7SetVidPnSourceAddressMpo3(
             plane->ppContextData == NULL ||
             plane->ppContextData[0] == NULL ||
             plane->ppContextData[0]->hAllocation == NULL) {
-            if (layer == 0UL && src->Active && ext->LocalVramPhys.QuadPart != 0LL) {
+            if (src->Active && ext->LocalVramPhys.QuadPart != 0LL) {
                 VC7_ALLOCATION synthPrimary;
                 ULONGLONG curOff = (ULONGLONG)src->CurrentPrimarySegOffset.QuadPart;
                 if (curOff >= (ULONGLONG)ext->LocalVramBytes) {
@@ -2763,9 +3168,11 @@ Vc7SetVidPnSourceAddressMpo3(
                         FALSE, &staged[layer])) {
                     return STATUS_INVALID_PARAMETER;
                 }
-                hasLayer0SegOff       = TRUE;
-                layer0SegOff.QuadPart = (LONGLONG)curOff;
-                layer0Phys            = staged[0].PhysAddrY;
+                if (layer == 0UL) {
+                    hasLayer0SegOff       = TRUE;
+                    layer0SegOff.QuadPart = (LONGLONG)curOff;
+                    layer0Phys            = staged[0].PhysAddrY;
+                }
                 continue;
             }
             return STATUS_INVALID_PARAMETER;
@@ -2784,10 +3191,13 @@ Vc7SetVidPnSourceAddressMpo3(
             /* On GpuMmu adapters, DXGK_PRIMARYCONTEXTDATA is a union of {SegmentId, SegmentAddress}
              * and {MmuId, VirtualAddress}: GpuMmu-mapped Segment 1 MPO surfaces arrive with MmuId==0.
              * Resolve physical Segment 1 residency and byte offset from DXGK_OPERATION_NOTIFY_RESIDENCY. */
-            effSegId  = (alloc->IsResidentInSeg1 || cd->SegmentId == 1U) ? 1UL : (ULONG)cd->SegmentId;
-            effSegOff = alloc->IsResidentInSeg1
-                            ? alloc->SegmentOffset
-                            : (ULONGLONG)cd->SegmentAddress.QuadPart;
+            {
+                BOOLEAN liveSeg1 = FALSE;
+                ULONGLONG liveSegOff = 0ULL;
+                Vc7ResolveAllocSeg1Residency(ext, alloc, &liveSeg1, &liveSegOff);
+                effSegId  = (liveSeg1 || cd->SegmentId == 1U) ? 1UL : (ULONG)cd->SegmentId;
+                effSegOff = liveSeg1 ? liveSegOff : (ULONGLONG)cd->SegmentAddress.QuadPart;
+            }
 
             for (ULONG s = 0UL; s < VC7_RECENT_CTX_SLOTS; s++) {
                 if (ext->RecentMpoAlloc[s] == (PVOID)alloc) {
@@ -2854,7 +3264,7 @@ Vc7SetVidPnSourceAddressMpo3(
             KeReleaseSpinLock(&ext->HvsLock, oldIrql);
         }
 
-        if (!deferHw) {
+        if (!deferHw && InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) == 0L) {
             for (ULONG t = 0UL; t < VC7_MAX_DISPLAY_TARGETS; t++) {
                 if ((src->AttachedTargetMask & (1UL << t)) != 0UL && ext->Targets[t].PoweredOn) {
                     Vc7Hvs6UpdateChannelPlanes(ext, t, sid, !src->Visible);

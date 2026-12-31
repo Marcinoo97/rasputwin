@@ -2255,9 +2255,10 @@ static int RunCiOfflineSmoke(LPCWSTR DllPath)
     UINT32 verCount = 0;
     UINT64 versions[8] = { 0 };
     if (FAILED(adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, NULL)) ||
-        verCount != 4 ||
+        verCount != 5 ||
         FAILED(adapterFuncs.pfnGetSupportedVersions(openArgs.hAdapter, &verCount, versions)) ||
-        versions[0] != D3DWDDM2_2_DDI_SUPPORTED) {
+        versions[0] != D3DWDDM2_3_DDI_SUPPORTED ||
+        versions[1] != D3DWDDM2_2_DDI_SUPPORTED) {
         printf("FAIL: GetSupportedVersions mismatch in CI offline mode!\n");
         adapterFuncs.pfnCloseAdapter(openArgs.hAdapter);
         FreeLibrary(hUmd);

@@ -337,6 +337,34 @@ extern "C" HRESULT Vc7UmdBoCreate(
     return S_OK;
 }
 
+extern "C" HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
+{
+    if (!Dev || !Bo || !Bo->hAllocation || Bo->Resident) {
+        return S_OK;
+    }
+    if (!Dev->KTCallbacks.pfnMakeResidentCb || !Dev->hPagingQueue) {
+        return E_INVALIDARG;
+    }
+    D3DDDI_MAKERESIDENT mr;
+    memset(&mr, 0, sizeof(mr));
+    mr.hPagingQueue   = Dev->hPagingQueue;
+    mr.NumAllocations = 1u;
+    mr.AllocationList = &Bo->hAllocation;
+    HRESULT hr = Dev->KTCallbacks.pfnMakeResidentCb(Dev->hRTDevice.handle, &mr);
+    BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+    if (FAILED(hr) && !pending) {
+        return E_OUTOFMEMORY;
+    }
+    Bo->Resident = TRUE;
+    if (pending || mr.PagingFenceValue > 0ull) {
+        hr = Vc7UmdWaitPagingFence(Dev, mr.PagingFenceValue);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+    return S_OK;
+}
+
 extern "C" VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo)
 {
     if (!Dev || !Bo) {
@@ -2053,6 +2081,7 @@ extern "C" HRESULT APIENTRY Vc7CreateDevice(
 
     /* Populate the exact device function table matching negotiated DDI Interface */
     switch (pCreateData->Interface) {
+    case D3DWDDM2_3_DDI_INTERFACE_VERSION:
     case D3DWDDM2_2_DDI_INTERFACE_VERSION:
         if (!pCreateData->pWDDM2_2DeviceFuncs) {
             return E_INVALIDARG;

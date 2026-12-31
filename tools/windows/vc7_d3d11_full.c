@@ -2265,6 +2265,520 @@ static BOOL TestWave1PipelineOptimizations(ID3D11Device *Dev, ID3D11DeviceContex
     return allWave1;
 }
 
+static BOOL TestWave3StencilsAndTypedUavs(ID3D11Device *Dev, ID3D11DeviceContext *Ctx)
+{
+    BOOL capsOk    = FALSE;
+    BOOL dawnOk    = FALSE;
+    BOOL rwLoadOk  = FALSE;
+    BOOL atomArrOk = FALSE;
+    BOOL psUavOk   = FALSE;
+    BOOL stencilOk = FALSE;
+
+    /* 1. D3D11_OPTIONS2.TypedUAVLoadAdditionalFormats & FORMAT_SUPPORT2 UAV_TYPED_LOAD/STORE */
+    {
+        D3D11_FEATURE_DATA_D3D11_OPTIONS2 opts2;
+        memset(&opts2, 0, sizeof(opts2));
+        HRESULT hrO = ID3D11Device_CheckFeatureSupport(
+            Dev, D3D11_FEATURE_D3D11_OPTIONS2, &opts2, sizeof(opts2));
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fsRgba = { DXGI_FORMAT_R8G8B8A8_UNORM, 0u };
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fsBgra = { DXGI_FORMAT_B8G8R8A8_UNORM, 0u };
+        D3D11_FEATURE_DATA_FORMAT_SUPPORT2 fsFp16 = { DXGI_FORMAT_R16G16B16A16_FLOAT, 0u };
+        HRESULT h1 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &fsRgba, sizeof(fsRgba));
+        HRESULT h2 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &fsBgra, sizeof(fsBgra));
+        HRESULT h3 = ID3D11Device_CheckFeatureSupport(Dev, D3D11_FEATURE_FORMAT_SUPPORT2, &fsFp16, sizeof(fsFp16));
+        const UINT need = D3D11_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D11_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+        capsOk = (SUCCEEDED(hrO) && opts2.TypedUAVLoadAdditionalFormats &&
+                  SUCCEEDED(h1) && SUCCEEDED(h2) && SUCCEEDED(h3) &&
+                  (fsRgba.OutFormatSupport2 & need) == need &&
+                  (fsBgra.OutFormatSupport2 & need) == need &&
+                  (fsFp16.OutFormatSupport2 & need) == need);
+    }
+
+    /* 2. BD-08a: Dawn WebGPU Compatibility Mode offscreenRgba [64, 192, 128, 255] on RGBA8 & BGRA8 */
+    {
+        ID3D11ComputeShader *csDawn = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateComputeShader(
+                Dev, g_CsDawnRgbaDxbc, sizeof(g_CsDawnRgbaDxbc), NULL, &csDawn))) {
+            const DXGI_FORMAT fmts[2] = { DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_B8G8R8A8_UNORM };
+            UINT passFmts = 0u;
+            for (UINT fi = 0u; fi < 2u; ++fi) {
+                D3D11_TEXTURE2D_DESC td;
+                memset(&td, 0, sizeof(td));
+                td.Width            = 32;
+                td.Height           = 32;
+                td.MipLevels        = 1;
+                td.ArraySize        = 1;
+                td.Format           = fmts[fi];
+                td.SampleDesc.Count = 1;
+                td.Usage            = D3D11_USAGE_DEFAULT;
+                td.BindFlags        = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+                ID3D11Texture2D *tex = NULL, *stg = NULL;
+                ID3D11UnorderedAccessView *uav = NULL;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &tex)) &&
+                    SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)tex, NULL, &uav))) {
+                    td.Usage          = D3D11_USAGE_STAGING;
+                    td.BindFlags      = 0;
+                    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                    if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &stg))) {
+                        ID3D11DeviceContext_CSSetShader(Ctx, csDawn, NULL, 0);
+                        ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 1, &uav, NULL);
+                        ID3D11DeviceContext_Dispatch(Ctx, 4, 4, 1);
+                        ID3D11UnorderedAccessView *nullUav = NULL;
+                        ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 1, &nullUav, NULL);
+                        ID3D11DeviceContext_CSSetShader(Ctx, NULL, NULL, 0);
+
+                        ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)stg, (ID3D11Resource *)tex);
+                        D3D11_MAPPED_SUBRESOURCE m;
+                        memset(&m, 0, sizeof(m));
+                        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+                            UINT bad = 0u;
+                            for (UINT y = 0u; y < 32u; ++y) {
+                                const uint8_t *row = (const uint8_t *)m.pData + y * m.RowPitch;
+                                for (UINT x = 0u; x < 32u; ++x) {
+                                    uint8_t r = (fmts[fi] == DXGI_FORMAT_B8G8R8A8_UNORM) ? row[x * 4u + 2u] : row[x * 4u + 0u];
+                                    uint8_t g = row[x * 4u + 1u];
+                                    uint8_t b = (fmts[fi] == DXGI_FORMAT_B8G8R8A8_UNORM) ? row[x * 4u + 0u] : row[x * 4u + 2u];
+                                    uint8_t a = row[x * 4u + 3u];
+                                    if (r != 64u || g != 192u || b != 128u || a != 255u) {
+                                        bad++;
+                                    }
+                                }
+                            }
+                            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stg, 0);
+                            if (bad == 0u) {
+                                passFmts++;
+                            }
+                        }
+                    }
+                }
+                if (stg) ID3D11Texture2D_Release(stg);
+                if (uav) ID3D11UnorderedAccessView_Release(uav);
+                if (tex) ID3D11Texture2D_Release(tex);
+            }
+            dawnOk = (passFmts == 2u);
+            ID3D11ComputeShader_Release(csDawn);
+        }
+    }
+
+    /* 3. BD-08b: Typed RWTexture2D<float4> Load + Modify + Store (RGBA8_UNORM & BGRA8_UNORM) */
+    {
+        ID3D11ComputeShader *csRw = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateComputeShader(
+                Dev, g_CsImgLoadModStoreDxbc, sizeof(g_CsImgLoadModStoreDxbc), NULL, &csRw))) {
+            uint32_t initPx[16 * 16];
+            for (UINT i = 0u; i < 256u; ++i) {
+                /* RGBA8: R=64 (~0.251), G=128 (~0.502), B=64 (~0.251), A=255 */
+                initPx[i] = 0xFF408040u;
+            }
+            D3D11_SUBRESOURCE_DATA sd = { initPx, 16u * 4u, 0u };
+            D3D11_TEXTURE2D_DESC td;
+            memset(&td, 0, sizeof(td));
+            td.Width = 16; td.Height = 16; td.MipLevels = 1; td.ArraySize = 1;
+            td.Format = DXGI_FORMAT_R8G8B8A8_UNORM; td.SampleDesc.Count = 1;
+            td.Usage = D3D11_USAGE_DEFAULT;
+            td.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            ID3D11Texture2D *tex = NULL, *stg = NULL;
+            ID3D11UnorderedAccessView *uav = NULL;
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, &sd, &tex)) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)tex, NULL, &uav))) {
+                td.Usage = D3D11_USAGE_STAGING; td.BindFlags = 0; td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &td, NULL, &stg))) {
+                    ID3D11DeviceContext_CSSetShader(Ctx, csRw, NULL, 0);
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 1, &uav, NULL);
+                    ID3D11DeviceContext_Dispatch(Ctx, 2, 2, 1);
+                    ID3D11UnorderedAccessView *nullUav = NULL;
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 1, &nullUav, NULL);
+                    ID3D11DeviceContext_CSSetShader(Ctx, NULL, NULL, 0);
+
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)stg, (ID3D11Resource *)tex);
+                    D3D11_MAPPED_SUBRESOURCE m;
+                    memset(&m, 0, sizeof(m));
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)stg, 0, D3D11_MAP_READ, 0, &m)) && m.pData) {
+                        const uint8_t *p = (const uint8_t *)m.pData;
+                        /* R = 0.251 + 0.25 = 0.501 (~128), G = 0.502 * 0.5 = 0.251 (~64), B = 1.0 - 0.251 = 0.749 (~191), A = 255 */
+                        rwLoadOk = (abs((int)p[0] - 128) <= 2 &&
+                                    abs((int)p[1] - 64)  <= 2 &&
+                                    abs((int)p[2] - 191) <= 2 &&
+                                    p[3] == 255u);
+                        ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)stg, 0);
+                    }
+                }
+            }
+            if (stg) ID3D11Texture2D_Release(stg);
+            if (uav) ID3D11UnorderedAccessView_Release(uav);
+            if (tex) ID3D11Texture2D_Release(tex);
+            ID3D11ComputeShader_Release(csRw);
+        }
+    }
+
+    /* 4. BD-08c: RWTexture2D<uint> InterlockedAdd + RWTexture2DArray GetDimensions + RWBuffer<float4> */
+    {
+        ID3D11ComputeShader *csAA = NULL;
+        if (SUCCEEDED(ID3D11Device_CreateComputeShader(
+                Dev, g_CsImgAtomicArrayDxbc, sizeof(g_CsImgAtomicArrayDxbc), NULL, &csAA))) {
+            uint32_t zeroInit[64];
+            memset(zeroInit, 0, sizeof(zeroInit));
+            D3D11_SUBRESOURCE_DATA sd0 = { zeroInit, 8u * 4u, 0u };
+
+            D3D11_TEXTURE2D_DESC tdA;
+            memset(&tdA, 0, sizeof(tdA));
+            tdA.Width = 8; tdA.Height = 8; tdA.MipLevels = 1; tdA.ArraySize = 1;
+            tdA.Format = DXGI_FORMAT_R32_UINT; tdA.SampleDesc.Count = 1;
+            tdA.Usage = D3D11_USAGE_DEFAULT; tdA.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+
+            D3D11_TEXTURE2D_DESC tdArr;
+            memset(&tdArr, 0, sizeof(tdArr));
+            tdArr.Width = 8; tdArr.Height = 8; tdArr.MipLevels = 1; tdArr.ArraySize = 3;
+            tdArr.Format = DXGI_FORMAT_R8G8B8A8_UNORM; tdArr.SampleDesc.Count = 1;
+            tdArr.Usage = D3D11_USAGE_DEFAULT; tdArr.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+
+            float bufInit[64 * 4];
+            for (UINT i = 0u; i < 64u; ++i) {
+                bufInit[i * 4u + 0u] = 0.25f;
+                bufInit[i * 4u + 1u] = 0.50f;
+                bufInit[i * 4u + 2u] = 0.0f;
+                bufInit[i * 4u + 3u] = 1.0f;
+            }
+            D3D11_BUFFER_DESC bd;
+            memset(&bd, 0, sizeof(bd));
+            bd.ByteWidth = sizeof(bufInit);
+            bd.Usage     = D3D11_USAGE_DEFAULT;
+            bd.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+            D3D11_SUBRESOURCE_DATA bsd = { bufInit, 0u, 0u };
+
+            ID3D11Texture2D *tAtom = NULL, *tArr = NULL, *sAtom = NULL, *sArr = NULL;
+            ID3D11Buffer *bTyp = NULL, *sTyp = NULL;
+            ID3D11UnorderedAccessView *uavs[3] = { NULL, NULL, NULL };
+
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uvdArr;
+            memset(&uvdArr, 0, sizeof(uvdArr));
+            uvdArr.Format                    = DXGI_FORMAT_R8G8B8A8_UNORM;
+            uvdArr.ViewDimension             = D3D11_UAV_DIMENSION_TEXTURE2DARRAY;
+            uvdArr.Texture2DArray.ArraySize  = 3;
+
+            D3D11_UNORDERED_ACCESS_VIEW_DESC uvdBuf;
+            memset(&uvdBuf, 0, sizeof(uvdBuf));
+            uvdBuf.Format             = DXGI_FORMAT_R32G32B32A32_FLOAT;
+            uvdBuf.ViewDimension      = D3D11_UAV_DIMENSION_BUFFER;
+            uvdBuf.Buffer.NumElements = 64;
+
+            if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &tdA, &sd0, &tAtom)) &&
+                SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &tdArr, NULL, &tArr)) &&
+                SUCCEEDED(ID3D11Device_CreateBuffer(Dev, &bd, &bsd, &bTyp)) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)tAtom, NULL, &uavs[0])) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)tArr, &uvdArr, &uavs[1])) &&
+                SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)bTyp, &uvdBuf, &uavs[2]))) {
+                tdA.Usage = D3D11_USAGE_STAGING; tdA.BindFlags = 0; tdA.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                tdArr.Usage = D3D11_USAGE_STAGING; tdArr.BindFlags = 0; tdArr.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                bd.Usage = D3D11_USAGE_STAGING; bd.BindFlags = 0; bd.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+                if (SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &tdA, NULL, &sAtom)) &&
+                    SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &tdArr, NULL, &sArr)) &&
+                    SUCCEEDED(ID3D11Device_CreateBuffer(Dev, &bd, NULL, &sTyp))) {
+                    ID3D11DeviceContext_CSSetShader(Ctx, csAA, NULL, 0);
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 3, uavs, NULL);
+                    ID3D11DeviceContext_Dispatch(Ctx, 1, 1, 1); /* 64 threads */
+                    ID3D11UnorderedAccessView *null3[3] = { NULL, NULL, NULL };
+                    ID3D11DeviceContext_CSSetUnorderedAccessViews(Ctx, 0, 3, null3, NULL);
+                    ID3D11DeviceContext_CSSetShader(Ctx, NULL, NULL, 0);
+
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)sAtom, (ID3D11Resource *)tAtom);
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)sArr,  (ID3D11Resource *)tArr);
+                    ID3D11DeviceContext_CopyResource(Ctx, (ID3D11Resource *)sTyp,  (ID3D11Resource *)bTyp);
+
+                    BOOL okA = FALSE, okArr = TRUE, okB = FALSE;
+                    D3D11_MAPPED_SUBRESOURCE m;
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)sAtom, 0, D3D11_MAP_READ, 0, &m))) {
+                        okA = (((const uint32_t *)m.pData)[0] == 192u);
+                        ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)sAtom, 0);
+                    }
+                    for (UINT z = 0u; z < 3u; ++z) {
+                        if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)sArr, z, D3D11_MAP_READ, 0, &m))) {
+                            const uint8_t *p = (const uint8_t *)m.pData;
+                            int expR = (int)(((z + 1u) * 255u + 2u) / 4u);
+                            /* w=8 -> 8/64 = 0.125 (~32), elems=3 -> 3/8 = 0.375 (~96) */
+                            if (abs((int)p[0] - expR) > 2 || abs((int)p[1] - 32) > 2 || abs((int)p[2] - 96) > 2 || p[3] != 255u) {
+                                okArr = FALSE;
+                            }
+                            ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)sArr, z);
+                        } else {
+                            okArr = FALSE;
+                        }
+                    }
+                    if (SUCCEEDED(ID3D11DeviceContext_Map(Ctx, (ID3D11Resource *)sTyp, 0, D3D11_MAP_READ, 0, &m))) {
+                        const float *f = (const float *)m.pData;
+                        okB = (fabsf(f[0] - 0.75f) < 1e-4f && fabsf(f[1] - 0.75f) < 1e-4f &&
+                               fabsf(f[2] - 0.75f) < 1e-4f && fabsf(f[3] - 1.0f)  < 1e-4f);
+                        ID3D11DeviceContext_Unmap(Ctx, (ID3D11Resource *)sTyp, 0);
+                    }
+                    atomArrOk = (okA && okArr && okB);
+                }
+            }
+            if (sTyp) ID3D11Buffer_Release(sTyp);
+            if (sArr) ID3D11Texture2D_Release(sArr);
+            if (sAtom) ID3D11Texture2D_Release(sAtom);
+            for (UINT i = 0u; i < 3u; ++i) if (uavs[i]) ID3D11UnorderedAccessView_Release(uavs[i]);
+            if (bTyp) ID3D11Buffer_Release(bTyp);
+            if (tArr) ID3D11Texture2D_Release(tArr);
+            if (tAtom) ID3D11Texture2D_Release(tAtom);
+            ID3D11ComputeShader_Release(csAA);
+        }
+    }
+
+    /* 5. BD-08d: Pixel Shader OMSetRenderTargetsAndUnorderedAccessViews + SRV Hazard Readback */
+    {
+        ID3D11Texture2D *rt0 = NULL, *stg0 = NULL, *uavTex = NULL, *rt1 = NULL, *stg1 = NULL;
+        ID3D11RenderTargetView *rtv0 = NULL, *rtv1 = NULL;
+        ID3D11UnorderedAccessView *psUav = NULL;
+        ID3D11ShaderResourceView *uavSrv = NULL;
+        ID3D11VertexShader *vsCol = NULL, *vsTex = NULL;
+        ID3D11PixelShader  *psUavSh = NULL, *psTex = NULL;
+        ID3D11InputLayout  *ilCol = NULL, *ilTex = NULL;
+        ID3D11Buffer       *vbCol = NULL, *vbUv = NULL, *cb = NULL;
+        ID3D11SamplerState *samp = NULL;
+
+        D3D11_TEXTURE2D_DESC utd;
+        memset(&utd, 0, sizeof(utd));
+        utd.Width = 32; utd.Height = 32; utd.MipLevels = 1; utd.ArraySize = 1;
+        utd.Format = DXGI_FORMAT_R8G8B8A8_UNORM; utd.SampleDesc.Count = 1;
+        utd.Usage = D3D11_USAGE_DEFAULT;
+        utd.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+
+        if (CreateRtAndStaging(Dev, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt0, &rtv0, &stg0) &&
+            CreateRtAndStaging(Dev, 32, 32, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt1, &rtv1, &stg1) &&
+            SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &utd, NULL, &uavTex)) &&
+            SUCCEEDED(ID3D11Device_CreateUnorderedAccessView(Dev, (ID3D11Resource *)uavTex, NULL, &psUav)) &&
+            SUCCEEDED(ID3D11Device_CreateShaderResourceView(Dev, (ID3D11Resource *)uavTex, NULL, &uavSrv)) &&
+            SUCCEEDED(ID3D11Device_CreateVertexShader(Dev, g_VsFullColorDxbc, sizeof(g_VsFullColorDxbc), NULL, &vsCol)) &&
+            SUCCEEDED(ID3D11Device_CreatePixelShader(Dev, g_PsUavWriteDxbc, sizeof(g_PsUavWriteDxbc), NULL, &psUavSh)) &&
+            SUCCEEDED(ID3D11Device_CreateVertexShader(Dev, g_VsFullTexDxbc, sizeof(g_VsFullTexDxbc), NULL, &vsTex)) &&
+            SUCCEEDED(ID3D11Device_CreatePixelShader(Dev, g_PsFullTexDxbc, sizeof(g_PsFullTexDxbc), NULL, &psTex))) {
+            static const D3D11_INPUT_ELEMENT_DESC elCol[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            static const D3D11_INPUT_ELEMENT_DESC elUv[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "TEXCOORD", 0, DXGI_FORMAT_R32G32_FLOAT,    0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            static const POS_COL_VERT qCol[4] = {
+                { -1.0f,  1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                {  1.0f,  1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                { -1.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+                {  1.0f, -1.0f, 0.5f, 1.0f, 0.0f, 0.0f, 1.0f },
+            };
+            static const POS_UV_VERT qUv[4] = {
+                { -1.0f,  1.0f, 0.5f, 0.0f, 0.0f },
+                {  1.0f,  1.0f, 0.5f, 1.0f, 0.0f },
+                { -1.0f, -1.0f, 0.5f, 0.0f, 1.0f },
+                {  1.0f, -1.0f, 0.5f, 1.0f, 1.0f },
+            };
+            float one4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+            D3D11_SAMPLER_DESC sd;
+            memset(&sd, 0, sizeof(sd));
+            sd.Filter = D3D11_FILTER_MIN_MAG_MIP_POINT;
+            sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+            if (SUCCEEDED(ID3D11Device_CreateInputLayout(Dev, elCol, 2, g_VsFullColorDxbc, sizeof(g_VsFullColorDxbc), &ilCol)) &&
+                SUCCEEDED(ID3D11Device_CreateInputLayout(Dev, elUv, 2, g_VsFullTexDxbc, sizeof(g_VsFullTexDxbc), &ilTex)) &&
+                SUCCEEDED(ID3D11Device_CreateSamplerState(Dev, &sd, &samp))) {
+                vbCol = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, qCol, sizeof(qCol));
+                vbUv  = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, qUv,  sizeof(qUv));
+                cb    = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, one4, sizeof(one4));
+                if (vbCol && vbUv && cb) {
+                    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 32.0f, 32.0f, 0.0f, 1.0f };
+                    ID3D11DeviceContext_ClearState(Ctx);
+                    ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+                    float zeroC[4] = { 0, 0, 0, 1 };
+                    ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv0, zeroC);
+                    ID3D11DeviceContext_OMSetRenderTargetsAndUnorderedAccessViews(
+                        Ctx, 1, &rtv0, NULL, 1, 1, &psUav, NULL);
+                    UINT stride = sizeof(POS_COL_VERT), off = 0;
+                    ID3D11DeviceContext_IASetInputLayout(Ctx, ilCol);
+                    ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &vbCol, &stride, &off);
+                    ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                    ID3D11DeviceContext_VSSetShader(Ctx, vsCol, NULL, 0);
+                    ID3D11DeviceContext_PSSetShader(Ctx, psUavSh, NULL, 0);
+                    ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &cb);
+                    ID3D11DeviceContext_Draw(Ctx, 4, 0);
+
+                    /* Immediately unbind OM UAV and sample uavTex as PS SRV (tests LastWrittenPassId barrier!) */
+                    ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv1, NULL);
+                    UINT uvStride = sizeof(POS_UV_VERT);
+                    ID3D11DeviceContext_IASetInputLayout(Ctx, ilTex);
+                    ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &vbUv, &uvStride, &off);
+                    ID3D11DeviceContext_VSSetShader(Ctx, vsTex, NULL, 0);
+                    ID3D11DeviceContext_PSSetShader(Ctx, psTex, NULL, 0);
+                    ID3D11DeviceContext_PSSetShaderResources(Ctx, 0, 1, &uavSrv);
+                    ID3D11DeviceContext_PSSetSamplers(Ctx, 0, 1, &samp);
+                    ID3D11DeviceContext_Draw(Ctx, 4, 0);
+
+                    uint32_t px0 = 0, px1 = 0;
+                    if (ReadPixelBgra(Ctx, rt0, stg0, 16, 16, &px0) &&
+                        ReadPixelBgra(Ctx, rt1, stg1, 16, 16, &px1)) {
+                        psUavOk = PixelNearBgra(px0, 255, 0, 0, 255, 2) &&
+                                  PixelNearBgra(px1, 64, 191, 128, 255, 2);
+                    }
+                }
+            }
+        }
+        ID3D11DeviceContext_ClearState(Ctx);
+        if (samp)    ID3D11SamplerState_Release(samp);
+        if (cb)      ID3D11Buffer_Release(cb);
+        if (vbUv)    ID3D11Buffer_Release(vbUv);
+        if (vbCol)   ID3D11Buffer_Release(vbCol);
+        if (ilTex)   ID3D11InputLayout_Release(ilTex);
+        if (ilCol)   ID3D11InputLayout_Release(ilCol);
+        if (psTex)   ID3D11PixelShader_Release(psTex);
+        if (vsTex)   ID3D11VertexShader_Release(vsTex);
+        if (psUavSh) ID3D11PixelShader_Release(psUavSh);
+        if (vsCol)   ID3D11VertexShader_Release(vsCol);
+        if (uavSrv)  ID3D11ShaderResourceView_Release(uavSrv);
+        if (psUav)   ID3D11UnorderedAccessView_Release(psUav);
+        if (uavTex)  ID3D11Texture2D_Release(uavTex);
+        if (stg1)    ID3D11Texture2D_Release(stg1);
+        if (rtv1)    ID3D11RenderTargetView_Release(rtv1);
+        if (rt1)     ID3D11Texture2D_Release(rt1);
+        if (stg0)    ID3D11Texture2D_Release(stg0);
+        if (rtv0)    ID3D11RenderTargetView_Release(rtv0);
+        if (rt0)     ID3D11Texture2D_Release(rt0);
+    }
+
+    /* 6. BD-07: Mid-Pass Stencil Clear Quad Folding (64 Stencil-Then-Cover Paths in 1 Pass) */
+    {
+        ID3D11Texture2D *rt = NULL, *stg = NULL, *ds = NULL;
+        ID3D11RenderTargetView *rtv = NULL;
+        ID3D11DepthStencilView *dsv = NULL;
+        ID3D11DepthStencilState *dssMask = NULL, *dssCover = NULL;
+        ID3D11BlendState *bsNoColor = NULL;
+        ID3D11VertexShader *vs = NULL;
+        ID3D11PixelShader  *ps = NULL;
+        ID3D11InputLayout  *il = NULL;
+        ID3D11Buffer       *vb = NULL, *cb = NULL;
+
+        D3D11_TEXTURE2D_DESC dsd;
+        memset(&dsd, 0, sizeof(dsd));
+        dsd.Width = 128; dsd.Height = 128; dsd.MipLevels = 1; dsd.ArraySize = 1;
+        dsd.Format = DXGI_FORMAT_D24_UNORM_S8_UINT; dsd.SampleDesc.Count = 1;
+        dsd.Usage = D3D11_USAGE_DEFAULT; dsd.BindFlags = D3D11_BIND_DEPTH_STENCIL;
+
+        D3D11_DEPTH_STENCIL_DESC md;
+        memset(&md, 0, sizeof(md));
+        md.StencilEnable              = TRUE;
+        md.StencilReadMask            = 0xFFu;
+        md.StencilWriteMask           = 0xFFu;
+        md.FrontFace.StencilFailOp    = D3D11_STENCIL_OP_KEEP;
+        md.FrontFace.StencilDepthFailOp = D3D11_STENCIL_OP_KEEP;
+        md.FrontFace.StencilPassOp    = D3D11_STENCIL_OP_INVERT;
+        md.FrontFace.StencilFunc      = D3D11_COMPARISON_ALWAYS;
+        md.BackFace                   = md.FrontFace;
+
+        D3D11_DEPTH_STENCIL_DESC cd = md;
+        cd.FrontFace.StencilPassOp = D3D11_STENCIL_OP_ZERO;
+        cd.FrontFace.StencilFunc   = D3D11_COMPARISON_NOT_EQUAL;
+        cd.BackFace                = cd.FrontFace;
+
+        D3D11_BLEND_DESC bnc;
+        memset(&bnc, 0, sizeof(bnc));
+        bnc.RenderTarget[0].RenderTargetWriteMask = 0u;
+
+        if (CreateRtAndStaging(Dev, 128, 128, DXGI_FORMAT_B8G8R8A8_UNORM, 0, &rt, &rtv, &stg) &&
+            SUCCEEDED(ID3D11Device_CreateTexture2D(Dev, &dsd, NULL, &ds)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilView(Dev, (ID3D11Resource *)ds, NULL, &dsv)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilState(Dev, &md, &dssMask)) &&
+            SUCCEEDED(ID3D11Device_CreateDepthStencilState(Dev, &cd, &dssCover)) &&
+            SUCCEEDED(ID3D11Device_CreateBlendState(Dev, &bnc, &bsNoColor)) &&
+            SUCCEEDED(ID3D11Device_CreateVertexShader(Dev, g_VsFullColorDxbc, sizeof(g_VsFullColorDxbc), NULL, &vs)) &&
+            SUCCEEDED(ID3D11Device_CreatePixelShader(Dev, g_PsFullColorDxbc, sizeof(g_PsFullColorDxbc), NULL, &ps))) {
+            static const D3D11_INPUT_ELEMENT_DESC elCol[2] = {
+                { "POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT,    0,  0, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+                { "COLOR",    0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D11_INPUT_PER_VERTEX_DATA, 0 },
+            };
+            /* 64 8x8 cells in an 8x8 grid across 128x128 (each cell 16x16 px, interior 8x8 px) */
+            POS_COL_VERT *verts = (POS_COL_VERT *)malloc(64u * 6u * sizeof(POS_COL_VERT));
+            if (verts && SUCCEEDED(ID3D11Device_CreateInputLayout(Dev, elCol, 2, g_VsFullColorDxbc, sizeof(g_VsFullColorDxbc), &il))) {
+                for (UINT p = 0u; p < 64u; ++p) {
+                    UINT gx = p & 7u, gy = p >> 3u;
+                    float x0 = -1.0f + ((float)(gx * 16u + 4u) / 64.0f);
+                    float x1 = -1.0f + ((float)(gx * 16u + 12u) / 64.0f);
+                    float y0 =  1.0f - ((float)(gy * 16u + 4u) / 64.0f);
+                    float y1 =  1.0f - ((float)(gy * 16u + 12u) / 64.0f);
+                    POS_COL_VERT *v = &verts[p * 6u];
+                    POS_COL_VERT c0 = { x0, y0, 0.5f, 0.25f, 0.75f, 1.0f, 1.0f };
+                    POS_COL_VERT c1 = { x1, y0, 0.5f, 0.25f, 0.75f, 1.0f, 1.0f };
+                    POS_COL_VERT c2 = { x0, y1, 0.5f, 0.25f, 0.75f, 1.0f, 1.0f };
+                    POS_COL_VERT c3 = { x1, y1, 0.5f, 0.25f, 0.75f, 1.0f, 1.0f };
+                    v[0] = c0; v[1] = c1; v[2] = c2;
+                    v[3] = c2; v[4] = c1; v[5] = c3;
+                }
+                float one4[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+                vb = CreateSimpleBuffer(Dev, D3D11_BIND_VERTEX_BUFFER, D3D11_USAGE_DEFAULT, 0, verts, 64u * 6u * sizeof(POS_COL_VERT));
+                cb = CreateSimpleBuffer(Dev, D3D11_BIND_CONSTANT_BUFFER, D3D11_USAGE_DEFAULT, 0, one4, sizeof(one4));
+                if (vb && cb) {
+                    D3D11_VIEWPORT vp = { 0.0f, 0.0f, 128.0f, 128.0f, 0.0f, 1.0f };
+                    float bg[4] = { 0.1f, 0.1f, 0.1f, 1.0f };
+                    ID3D11DeviceContext_ClearState(Ctx);
+                    ID3D11DeviceContext_RSSetViewports(Ctx, 1, &vp);
+                    ID3D11DeviceContext_OMSetRenderTargets(Ctx, 1, &rtv, dsv);
+                    ID3D11DeviceContext_ClearRenderTargetView(Ctx, rtv, bg);
+                    UINT stride = sizeof(POS_COL_VERT), off = 0;
+                    ID3D11DeviceContext_IASetInputLayout(Ctx, il);
+                    ID3D11DeviceContext_IASetVertexBuffers(Ctx, 0, 1, &vb, &stride, &off);
+                    ID3D11DeviceContext_IASetPrimitiveTopology(Ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+                    ID3D11DeviceContext_VSSetShader(Ctx, vs, NULL, 0);
+                    ID3D11DeviceContext_PSSetConstantBuffers(Ctx, 0, 1, &cb);
+
+                    for (UINT p = 0u; p < 64u; ++p) {
+                        ID3D11DeviceContext_ClearDepthStencilView(Ctx, dsv, D3D11_CLEAR_STENCIL, 1.0f, 0u);
+                        ID3D11DeviceContext_OMSetBlendState(Ctx, bsNoColor, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssMask, 0u);
+                        ID3D11DeviceContext_PSSetShader(Ctx, NULL, NULL, 0);
+                        ID3D11DeviceContext_Draw(Ctx, 6u, p * 6u);
+
+                        ID3D11DeviceContext_OMSetBlendState(Ctx, NULL, NULL, 0xFFFFFFFFu);
+                        ID3D11DeviceContext_OMSetDepthStencilState(Ctx, dssCover, 0u);
+                        ID3D11DeviceContext_PSSetShader(Ctx, ps, NULL, 0);
+                        ID3D11DeviceContext_Draw(Ctx, 6u, p * 6u);
+                    }
+
+                    uint32_t pxIn0 = 0, pxIn63 = 0, pxOut = 0;
+                    if (ReadPixelBgra(Ctx, rt, stg, 8, 8, &pxIn0) &&
+                        ReadPixelBgra(Ctx, rt, stg, 7 * 16 + 8, 7 * 16 + 8, &pxIn63) &&
+                        ReadPixelBgra(Ctx, rt, stg, 1, 1, &pxOut)) {
+                        stencilOk = PixelNearBgra(pxIn0, 64, 191, 255, 255, 2) &&
+                                    PixelNearBgra(pxIn63, 64, 191, 255, 255, 2) &&
+                                    PixelNearBgra(pxOut, 26, 26, 26, 255, 2);
+                    }
+                }
+            }
+            if (verts) free(verts);
+        }
+        ID3D11DeviceContext_ClearState(Ctx);
+        if (cb)        ID3D11Buffer_Release(cb);
+        if (vb)        ID3D11Buffer_Release(vb);
+        if (il)        ID3D11InputLayout_Release(il);
+        if (ps)        ID3D11PixelShader_Release(ps);
+        if (vs)        ID3D11VertexShader_Release(vs);
+        if (bsNoColor) ID3D11BlendState_Release(bsNoColor);
+        if (dssCover)  ID3D11DepthStencilState_Release(dssCover);
+        if (dssMask)   ID3D11DepthStencilState_Release(dssMask);
+        if (dsv)       ID3D11DepthStencilView_Release(dsv);
+        if (ds)        ID3D11Texture2D_Release(ds);
+        if (stg)       ID3D11Texture2D_Release(stg);
+        if (rtv)       ID3D11RenderTargetView_Release(rtv);
+        if (rt)        ID3D11Texture2D_Release(rt);
+    }
+
+    BOOL allW3 = (capsOk && dawnOk && rwLoadOk && atomArrOk && psUavOk && stencilOk);
+    printf("  [7h] Wave 3 Stencil & Typed UAVs (Caps=%s DawnRgba=%s RwLoadMod=%s AtomArrBuf=%s PsUav=%s StencilFold=%s) -> %s\n",
+           capsOk    ? "OK" : "FAIL",
+           dawnOk    ? "OK" : "FAIL",
+           rwLoadOk  ? "OK" : "FAIL",
+           atomArrOk ? "OK" : "FAIL",
+           psUavOk   ? "OK" : "FAIL",
+           stencilOk ? "OK" : "FAIL",
+           allW3     ? "PASS" : "FAIL");
+    return allW3;
+}
+
 static int RunStressChildProcess(int ChildIdx, LPCWSTR ReadyEventName, LPCWSTR ReleaseEventName, LPCWSTR ShmName)
 {
     HANDLE hReady   = OpenEventW(EVENT_MODIFY_STATE, FALSE, ReadyEventName);
@@ -2731,11 +3245,12 @@ int RunFullD3d11Mode(int argc, wchar_t **argv)
     BOOL ok8  = TestComputeDispatchThreadId(dev, ctx, FALSE);
     BOOL ok9  = TestCullingAndA8RenderTarget(dev, ctx);
     BOOL ok10 = TestWave1PipelineOptimizations(dev, ctx);
+    BOOL ok11 = TestWave3StencilsAndTypedUavs(dev, ctx);
 
     ID3D11DeviceContext_Release(ctx);
     ID3D11Device_Release(dev);
 
-    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10);
+    BOOL allOk = (dirid13Ok && fl101Ok && ok2 && ok3 && ok4 && ok5 && ok6 && ok7 && ok8 && ok9 && ok10 && ok11);
     printf("%s\n", allOk ? "ALL D3D11 TESTS PASS" : "D3D11 FULL SUITE FAILED");
     return allOk ? 0 : 1;
 }

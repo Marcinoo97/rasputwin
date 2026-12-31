@@ -73,8 +73,9 @@
 /* Pre-allocated contiguous 4Kp60 scanout buffer per source (M1 KMDOD) */
 #define VC7_SOURCE_FB_MAX_BYTES     (VC7_MAX_WIDTH * VC7_MAX_HEIGHT * 4UL)
 
-/* WDDM 2.7 Segment 1 contiguous 40-bit AXI scanout carveout (256 MB fits dual-4K Flip swapchains) */
-#define VC7_LOCAL_VRAM_PREF_BYTES   (256ULL * 1024ULL * 1024ULL)
+/* WDDM 2.7 Segment 1 contiguous 40-bit AXI scanout carveout (336 MB gives >=241 MB VidMm
+ * per-process LocalBudgetGroup quota so 4 concurrent 4K P010 MPO swapchains + 1 SharedImage fit) */
+#define VC7_LOCAL_VRAM_PREF_BYTES   (336ULL * 1024ULL * 1024ULL)
 #define VC7_LOCAL_VRAM_MIN_BYTES    (32ULL * 1024ULL * 1024ULL)
 /* WDDM 2.7 Segment 2 dynamic CommitLimit (1.5 GB on <=4 GB Pi 5; 3.0 GB on >=8 GB Pi 5) */
 #define VC7_SYS_APERTURE_BYTES_4GB  (1536ULL * 1024ULL * 1024ULL)
@@ -309,7 +310,8 @@ typedef struct _VC7_PROCESS_CTX {
     BOOLEAN    MultiRootPd;
     ULONGLONG  RootPdPhys;
     PVOID      RootPdCpuVa;
-    volatile LONG Generation;
+    volatile LONG   Generation;
+    volatile LONG64 Node0ClJobs;
 } VC7_PROCESS_CTX, *PVC7_PROCESS_CTX;
 
 typedef struct _VC7_DEVICE_EXTENSION VC7_DEVICE_EXTENSION, *PVC7_DEVICE_EXTENSION;
@@ -454,6 +456,20 @@ Vc7MapSliceRelOffToPhys(
     return ColMvPhys + (RelOff - (ULONGLONG)ColMvOff);
 }
 
+#define VC7_MPO_MASTER_SLOTS        512UL
+
+typedef struct _VC7_MASTER_MPO_SLOT {
+    volatile LONG     Gen;              /* Odd = allocated/live, Even = free */
+    volatile LONG     IsResidentInSeg1; /* 1 = resident in Segment 1, 0 = not */
+    volatile LONGLONG SegmentOffset;    /* Physical byte offset inside Segment 1 */
+    ULONG             CookieHi;         /* User-mode process cookie from priv.Reserved */
+    ULONG             CookieLo;         /* User-mode sequence cookie from priv.PadV1 */
+    ULONGLONG         OwnerPdPhys;      /* Producer RootPdPhys */
+    ULONGLONG         OwnerGpuVa;       /* Producer GpuVa */
+    ULONGLONG         ReaderPdPhys;     /* Compositor/DWM RootPdPhys */
+    ULONGLONG         ReaderGpuVa;      /* Compositor/DWM GpuVa */
+} VC7_MASTER_MPO_SLOT;
+
 typedef struct _VC7_ALLOCATION {
     ULONG        Magic;
     ULONG        Tier;       /* VC7_ALLOC_TIER */
@@ -478,6 +494,8 @@ typedef struct _VC7_ALLOCATION {
     ULONG        Plane1PitchBytes;
     ULONG        ColorSpace;
     ULONGLONG    ModifierCookie;
+    ULONG        MpoSlotIdx; /* 1..VC7_MPO_MASTER_SLOTS (0 = none) */
+    ULONG        MpoSlotGen; /* Odd generation cookie matching Ext->MpoMasterSlots */
 
     /* HEVC-WP4: Lazy per-slice 38-bit contiguous SAND128 DPB backing (0 B boot carveout) */
     LIST_ENTRY        HevcAllocLink;
@@ -753,6 +771,9 @@ struct _VC7_DEVICE_EXTENSION {
     SIZE_T                    TfuBounceBytes;
 
     /* WDDM 2.7 Segment 1 Local Scanout Carveout & GpuMmu Tracking (M2.1) */
+    KSPIN_LOCK                MpoSlotLock;
+    ULONG                     MpoSlotCursor;
+    VC7_MASTER_MPO_SLOT       MpoMasterSlots[VC7_MPO_MASTER_SLOTS];
     PVOID                     LocalVramVirt;
     PHYSICAL_ADDRESS          LocalVramPhys;
     SIZE_T                    LocalVramBytes;
@@ -864,6 +885,7 @@ struct _VC7_DEVICE_EXTENSION {
     volatile LONG             HvsMpoPeakPlanes;
     volatile LONG             MpoCheckCalls;
     volatile LONG             MpoCheckRejected;
+    volatile LONG             LastMpoRejectInfo;
     ULONG                     TestLbmBudgetOverride;
     ULONG                     TestUpmBudgetOverride;
     PVOID volatile            LastValidCtx;
@@ -1840,6 +1862,18 @@ NTSTATUS Vc7GdiExecutePacket(
     _Inout_ PVC7_DEVICE_EXTENSION Ext,
     _In_ ULONGLONG RootPdPhys,
     _In_ const VC7_CMD_PACKET *Pkt
+);
+
+_IRQL_requires_max_(DISPATCH_LEVEL)
+VOID Vc7MpoMasterSlotBindGpuVa(
+    _Inout_ PVC7_DEVICE_EXTENSION Ext,
+    _In_ ULONG CookieHi,
+    _In_ ULONG CookieLo,
+    _In_ ULONGLONG RootPdPhys,
+    _In_ ULONGLONG GpuVa,
+    _In_ BOOLEAN IsReader,
+    _In_ BOOLEAN InSeg1,
+    _In_ ULONGLONG SegOff
 );
 
 #endif /* _VC7KM_H_ */

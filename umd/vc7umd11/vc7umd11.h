@@ -104,7 +104,7 @@ extern "C" {
 
 #define VC7_UMD_CACHE_BUCKETS       256u
 #define VC7_UMD_VARIANT_CACHE_SIZE  64u
-#define VC7_UMD_CACHE_SCHEMA_VER    0x00010004UL
+#define VC7_UMD_CACHE_SCHEMA_VER    0x00010005UL
 
 /* Pipeline state limits */
 #define VC7_UMD_MAX_VB_SLOTS        16u
@@ -328,6 +328,10 @@ typedef struct _VC7_UMD_RESOURCE {
     BOOL                   RuntimeSand128Active;    /* BD-04: Swapchain BO currently holds deferred SAND128 */
     BOOL                   LinearBoStaleFromUif;    /* VLC/MPV: ShadowUifBo holds latest YUV, linear Bo deferred */
     BOOL                   Yuy2ScanoutDirty;        /* BD-06: YUY2 MPO co-located NV12 scanout needs unpack */
+    BOOL                   MpoPriorityBoosted;      /* BD-09: Active MPO flip priority boosted to HIGH */
+    BOOL                   MpoConfirmedSeg1;        /* BD-09: Confirmed resident in Segment 1 scanout pool */
+    UINT32                 MpoSeg1CheckCountdown;   /* BD-09: Rate-limits Segment-1 promotion probes */
+    BOOL                   IsOffered;               /* BD-09: Currently offered to VidMm via OfferAllocations */
     BOOL                   IsHevcDpb;
     UINT32                 HevcAllocSlot;
 
@@ -347,6 +351,9 @@ typedef struct _VC7_UMD_RESOURCE {
     BOOL                   ShadowUifSingleSlice;
     struct _VC7_UMD_RESOURCE *HevcDpbPrev;
     struct _VC7_UMD_RESOURCE *HevcDpbNext;
+    struct _VC7_UMD_RESOURCE *MpoListPrev;
+    struct _VC7_UMD_RESOURCE *MpoListNext;
+    BOOL                      InMpoList;
 
     /* Separate S8 stencil UIF plane for DXGI_FORMAT_D32_FLOAT_S8X24_UINT / R32G8X24_TYPELESS */
     VC7_UMD_BO             SeparateStencilBo;
@@ -444,6 +451,7 @@ typedef struct _VC7_UMD_UAV {
     UINT32                 Magic;
     VC7_UMD_RESOURCE      *Resource;
     DXGI_FORMAT            ViewFormat;
+    VC7_PIXEL_FORMAT       InternalFormat;
     D3D10DDIRESOURCE_TYPE  Dimension;
     UINT32                 FirstElement;
     UINT32                 NumElements;
@@ -453,6 +461,12 @@ typedef struct _VC7_UMD_UAV {
     UINT32                 ArraySize;
     UINT32                 ByteOffset;
     UINT32                 ByteSize;
+    UINT32                 LayerOffsetBytes;
+    UINT32                 PackedGpuVa;
+    UINT32                 CachedArenaVa;
+    UINT64                 CachedArenaEpoch;
+    UINT8                  TexStateBytes[32];
+    BOOL                   TexStateValid;
 } VC7_UMD_UAV;
 
 typedef enum _VC7_SHADER_STAGE {
@@ -472,7 +486,10 @@ typedef struct _VC7_UMD_SHADER {
     const UINT32               *SpirvWords;
     UINT32                      SpirvWordCount;
     BOOL                        StageKeyValid;
-    const VC7_PROG_CACHE_ENTRY *CompiledCompute; /* Populated eagerly for CS */
+    BOOL                        UsesTypedUavImages;
+    const VC7_PROG_CACHE_ENTRY *CompiledCompute;     /* Default CS compilation (all ImageFormats = 0) */
+    VC7_CS_COMPILE_KEY          LastCsKey;           /* 1-entry MRU format-specialized CS key */
+    const VC7_PROG_CACHE_ENTRY *LastCompiledCompute; /* 1-entry MRU format-specialized CS binary */
     BOOL                        Valid;
 } VC7_UMD_SHADER;
 
@@ -630,8 +647,16 @@ typedef struct _VC7_UMD_ACTIVE_PASS {
     VC7_UMD_RESOURCE *ResolveDstRes;
     UINT32            ResolveDstMip;
     UINT64            PsUavGpuVa;
+    VC7_UMD_RESOURCE *PsUavLinearRes;
+    UINT32            PsUavLinearMip;
+    UINT32            PsUavLinearFirstLayer;
+    UINT32            PsUavLinearLayerCount;
     BOOL              DiscardedAny;
     BOOL              ScratchDrawValid;
+    BOOL              StencilKnownUniform;
+    BOOL              StencilDirty;
+    UINT8             KnownStencilVal;
+    D3D10_DDI_RECT    StencilDirtyRect;
 } VC7_UMD_ACTIVE_PASS;
 
 typedef struct _VC7_UMD_DEVICE {
@@ -721,6 +746,8 @@ typedef struct _VC7_UMD_DEVICE {
     /* HEVC-WP5: Lazy Node 0 GPU VA window for Vc7CmdHevcDetileBind & DPB resource list */
     VC7_UMD_BO                            HevcDetileWinBo;
     VC7_UMD_RESOURCE                     *HevcDpbListHead;
+    VC7_UMD_RESOURCE                     *MpoResListHead;
+    VC7_UMD_RESOURCE                     *MpoResListTail;
     HANDLE                                hHiWaitTimer;
     BOOL                                  HiWaitTimerTried;
 
@@ -780,6 +807,7 @@ HRESULT Vc7UmdBoCreate(
     VC7_UMD_BO *OutBo
 );
 VOID Vc7UmdBoDestroy(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
+HRESULT Vc7UmdEnsureBoResident(VC7_UMD_DEVICE *Dev, VC7_UMD_BO *Bo);
 
 HRESULT Vc7UmdWaitPagingFence(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
 HRESULT Vc7UmdWaitFenceValue(VC7_UMD_DEVICE *Dev, UINT64 TargetValue);
@@ -877,6 +905,18 @@ const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphics(
     SIZE_T ErrBufSize
 );
 
+const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
+    VC7_UMD_DEVICE *Dev,
+    const VC7_BLAKE3_HASH *CsStageKey,
+    const VOID *CsDxbc,
+    UINT32 CsDxbcSize,
+    const UINT32 *CsSpirv,
+    UINT32 CsSpirvWords,
+    const VC7_CS_COMPILE_KEY *Key,
+    char *ErrBuf,
+    SIZE_T ErrBufSize
+);
+
 const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
     VC7_UMD_DEVICE *Dev,
     const VOID *CsDxbc,
@@ -932,6 +972,12 @@ VOID Vc7UmdComputePlanarYuvLayout(
 BOOL Vc7UmdDxgiToVertexFormat(DXGI_FORMAT Fmt, VC7_VERTEX_FORMAT *OutFmt, BOOL *OutIsBgra);
 ULONG Vc7UmdDxgiToD3dddiFormat(DXGI_FORMAT Fmt);
 DXGI_FORMAT Vc7UmdD3dddiToDxgiFormat(ULONG D3dddiFmt);
+UINT32 Vc7UmdProbeOrSyncMpoBoSeg(
+    VC7_UMD_DEVICE *Dev,
+    UINT64 GpuVa,
+    UINT32 CookieHi,
+    UINT32 CookieLo,
+    BOOL IsReader);
 
 VOID APIENTRY Vc7CheckFormatSupport(
     D3D10DDI_HDEVICE hDevice, DXGI_FORMAT Format, _Out_ UINT *pFormatCaps);

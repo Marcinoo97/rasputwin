@@ -36,6 +36,132 @@ static VC7_UMD_RESOURCE *ResourceFromDxgi(DXGI_DDI_HRESOURCE hRes)
     return res;
 }
 
+static UINT32 ProbeBoSegmentResidency(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res) {
+        return 0u;
+    }
+    return Vc7UmdProbeOrSyncMpoBoSeg(
+        Dev,
+        Res->Bo.GpuVa,
+        Res->AllocPriv.Reserved,
+        Res->AllocPriv.PadV1,
+        Res->IsOpened);
+}
+
+/*
+ * BD-09: Boost active foreground MPO swapchain buffers to D3DDDI_ALLOCATIONPRIORITY_HIGH
+ * and promote Segment-2-demoted swapchain buffers back into Segment 1 (via hardware TFU
+ * Vc7CmdPagingCopy) once background swapchains have been offered or closed.
+ */
+static inline BOOL IsPinnedDesktopPrimary(const VC7_UMD_RESOURCE *Res)
+{
+    return (Res && Res->IsPrimary &&
+            (Res->AllocPriv.Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0u)
+               ? TRUE : FALSE;
+}
+
+static void BoostAndEnsureMpoResidency(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res || IsPinnedDesktopPrimary(Res) || Res->IsHevcDpb || !Res->Bo.hAllocation) {
+        return;
+    }
+    if ((Res->AllocPriv.Flags & VC7_ALLOC_FLAG_VIDEO_MPO) == 0u) {
+        return;
+    }
+
+    if (!Res->MpoPriorityBoosted && Dev->KTCallbacks.pfnSetPriorityCb) {
+        UINT prio = 0xA0000000u; /* D3DDDI_ALLOCATIONPRIORITY_HIGH */
+        D3DDDICB_SETPRIORITY sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.NumAllocations = 1u;
+        sp.HandleList     = &Res->Bo.hAllocation;
+        sp.pPriorities    = &prio;
+        if (SUCCEEDED(Dev->KTCallbacks.pfnSetPriorityCb(Dev->hRTDevice.handle, &sp))) {
+            Res->MpoPriorityBoosted = TRUE;
+        }
+    }
+
+    if (!Res->Bo.Resident) {
+        (void)Vc7UmdEnsureBoResident(Dev, &Res->Bo);
+    }
+
+    if (Res->MpoConfirmedSeg1) {
+        return;
+    }
+    if (Res->MpoSeg1CheckCountdown > 0u) {
+        Res->MpoSeg1CheckCountdown--;
+        return;
+    }
+
+    UINT32 seg = ProbeBoSegmentResidency(Dev, Res);
+    if (seg == 1u) {
+        Res->MpoConfirmedSeg1 = TRUE;
+        return;
+    }
+    if (seg != 2u || !Dev->hPagingQueue || Res->MapRefCount > 0u) {
+        Res->MpoSeg1CheckCountdown = 8u;
+        return;
+    }
+
+    /* Wait for any pending GPU writes/reads before VidMm migrates Segment 2 -> Segment 1 */
+    UINT64 waitFence = (Res->LastWriteFence > Res->LastReadFence)
+                           ? Res->LastWriteFence : Res->LastReadFence;
+    if (Dev->NextFenceValue > waitFence) {
+        waitFence = Dev->NextFenceValue;
+    }
+    if (waitFence > 0ull) {
+        (void)Vc7UmdWaitFenceValue(Dev, waitFence);
+    }
+    if (Res->Bo.Locked && Dev->KTCallbacks.pfnUnlock2Cb) {
+        D3DDDICB_UNLOCK2 ulk;
+        memset(&ulk, 0, sizeof(ulk));
+        ulk.hAllocation = Res->Bo.hAllocation;
+        (void)Dev->KTCallbacks.pfnUnlock2Cb(Dev->hRTDevice.handle, &ulk);
+        Res->Bo.Locked    = FALSE;
+        Res->Bo.CpuPtr    = NULL;
+        Res->KeepBoLocked = FALSE;
+        if (!Res->ArenaRenamed) {
+            Res->ActiveCpuPtr = NULL;
+        }
+    }
+
+    /* Force-evict from Segment 2 (EvictOnlyIfNecessary=0) and immediately re-pin via
+     * MakeResident so VidMm re-evaluates PreferredSegment.SegmentId0=1, evicts any
+     * unpinned/LOW-priority background Segment-1 surfaces via DXGK_OPERATION_VIRTUAL_TRANSFER
+     * (hardware TFU Vc7CmdPagingCopy), and promotes this foreground MPO buffer into Segment 1.
+     * Because pfnEvictCb enqueues 0xCF EVICT onto VidMm's DefaultPagingQueue asynchronously,
+     * allow up to 3 brief attempts if DefaultPagingQueue has not drained before MakeResident. */
+    if (Dev->KTCallbacks.pfnEvictCb && Dev->KTCallbacks.pfnMakeResidentCb) {
+        for (UINT attempt = 0u; attempt < 3u; ++attempt) {
+            D3DDDICB_EVICT ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.NumAllocations             = 1u;
+            ev.AllocationList             = &Res->Bo.hAllocation;
+            ev.Flags.EvictOnlyIfNecessary = 0u;
+            if (attempt > 0u) {
+                Sleep(1);
+            }
+            if (SUCCEEDED(Dev->KTCallbacks.pfnEvictCb(Dev->hRTDevice.handle, &ev))) {
+                Res->Bo.Resident = FALSE;
+                for (UINT ws = 0u; ws < 8u; ++ws) {
+                    if (ProbeBoSegmentResidency(Dev, Res) == 0u) {
+                        break;
+                    }
+                    Sleep(1);
+                }
+                if (SUCCEEDED(Vc7UmdEnsureBoResident(Dev, &Res->Bo))) {
+                    if (ProbeBoSegmentResidency(Dev, Res) == 1u) {
+                        Res->MpoConfirmedSeg1 = TRUE;
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    Res->MpoSeg1CheckCountdown = 8u;
+}
+
 static HRESULT PresentCommon(
     VC7_UMD_DEVICE *Dev,
     VC7_UMD_RESOURCE *SrcRes,
@@ -52,6 +178,7 @@ static HRESULT PresentCommon(
     }
 
     if (SrcRes) {
+        (void)Vc7UmdEnsureBoResident(Dev, &SrcRes->Bo);
         Vc7UmdMaterializePendingClear(Dev, SrcRes);
         if (SrcRes->DxgiFormat == DXGI_FORMAT_YUY2 && SrcRes->Plane1OffsetBytes > 0u && SrcRes->Yuy2ScanoutDirty) {
             (void)Vc7UmdSyncYuy2MpoScanout(Dev, SrcRes);
@@ -61,6 +188,7 @@ static HRESULT PresentCommon(
         }
     }
     if (DstRes && DstRes != SrcRes) {
+        (void)Vc7UmdEnsureBoResident(Dev, &DstRes->Bo);
         Vc7UmdMaterializePendingClear(Dev, DstRes);
     }
     (void)Vc7UmdEndPass(Dev);
@@ -146,6 +274,10 @@ static HRESULT PresentCommon(
     HRESULT hrFlush = Vc7UmdFlushCommandStream(Dev, FALSE);
     if (FAILED(hrFlush)) {
         return hrFlush;
+    }
+
+    if (SrcRes && (Flags.Flip || !DstRes || DstRes == SrcRes)) {
+        BoostAndEnsureMpoResidency(Dev, SrcRes);
     }
 
     if (!Dev->HasDXGICallbacks || !Dev->DXGICallbacks.pfnPresentCb) {
@@ -329,6 +461,10 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
         dst->RuntimeSand128Active    = src->RuntimeSand128Active;
         dst->LinearBoStaleFromUif    = src->LinearBoStaleFromUif;
         dst->Yuy2ScanoutDirty        = src->Yuy2ScanoutDirty;
+        dst->MpoPriorityBoosted      = src->MpoPriorityBoosted;
+        dst->MpoConfirmedSeg1        = src->MpoConfirmedSeg1;
+        dst->MpoSeg1CheckCountdown   = src->MpoSeg1CheckCountdown;
+        dst->IsOffered               = src->IsOffered;
         dst->IsHevcDpb               = src->IsHevcDpb;
         dst->HevcAllocSlot           = src->HevcAllocSlot;
         dst->LastHevcContext         = src->LastHevcContext;
@@ -438,6 +574,52 @@ static HRESULT __stdcall Vc7DxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIO
         sp.pPriorities    = &p->Priority;
         (void)dev->KTCallbacks.pfnSetPriorityCb(dev->hRTDevice.handle, &sp);
     }
+    if (res->Bo.hAllocation && !IsPinnedDesktopPrimary(res) && !res->IsHevcDpb &&
+        (res->AllocPriv.Flags & VC7_ALLOC_FLAG_VIDEO_MPO) != 0u) {
+        if (p->Priority <= 0x50000000u /* DXGI_RESOURCE_PRIORITY_LOW */) {
+            res->MpoPriorityBoosted    = FALSE;
+            res->MpoConfirmedSeg1      = FALSE;
+            res->MpoSeg1CheckCountdown = 0u;
+            Vc7UmdMaterializePendingClear(dev, res);
+            Vc7UmdEndPassIfReferencing(dev, res);
+            if (dev->RingInitialized && dev->Ring[dev->CurRingSlot].PacketCount > 0u) {
+                (void)Vc7UmdFlushCommandStream(dev, FALSE);
+            }
+            if (res->Bo.Locked && res->MapRefCount == 0u && dev->KTCallbacks.pfnUnlock2Cb) {
+                D3DDDICB_UNLOCK2 ulk;
+                memset(&ulk, 0, sizeof(ulk));
+                ulk.hAllocation = res->Bo.hAllocation;
+                (void)dev->KTCallbacks.pfnUnlock2Cb(dev->hRTDevice.handle, &ulk);
+                res->Bo.Locked    = FALSE;
+                res->Bo.CpuPtr    = NULL;
+                res->KeepBoLocked = FALSE;
+                if (!res->ArenaRenamed) {
+                    res->ActiveCpuPtr = NULL;
+                }
+            }
+            /* Immediately evict LOW-priority background MPO surfaces out of Segment 1
+             * (EvictOnlyIfNecessary=0) so VidMm executes hardware TFU DXGK_OPERATION_VIRTUAL_TRANSFER
+             * to back up their live contents and frees contiguous Segment-1 pool space right away
+             * for foreground MPO3 swapchains (while keeping data intact for later re-MakeResident). */
+            if (res->Bo.Resident && res->MapRefCount == 0u && dev->KTCallbacks.pfnEvictCb) {
+                D3DDDICB_EVICT ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.NumAllocations             = 1u;
+                ev.AllocationList             = &res->Bo.hAllocation;
+                ev.Flags.EvictOnlyIfNecessary = 0u;
+                if (SUCCEEDED(dev->KTCallbacks.pfnEvictCb(dev->hRTDevice.handle, &ev))) {
+                    res->Bo.Resident = FALSE;
+                }
+            }
+        } else if (p->Priority >= 0xA0000000u /* DXGI_RESOURCE_PRIORITY_HIGH */) {
+            res->MpoPriorityBoosted    = TRUE;
+            res->MpoConfirmedSeg1      = FALSE;
+            res->MpoSeg1CheckCountdown = 0u;
+            if (!res->Bo.Resident && !res->IsOffered) {
+                (void)Vc7UmdEnsureBoResident(dev, &res->Bo);
+            }
+        }
+    }
     return S_OK;
 }
 
@@ -455,23 +637,196 @@ static HRESULT __stdcall Vc7DxgiQueryResourceResidency(DXGI_DDI_ARG_QUERYRESOURC
     return S_OK;
 }
 
+static HRESULT OfferResourcesCommon(
+    VC7_UMD_DEVICE *Dev,
+    const DXGI_DDI_HRESOURCE *pResources,
+    UINT Resources,
+    D3DDDI_OFFER_PRIORITY Priority,
+    D3DDDI_OFFER_FLAGS OfferFlags,
+    BOOL UseOffer2)
+{
+    if (!Dev) {
+        return E_INVALIDARG;
+    }
+    if (Resources == 0u || !pResources) {
+        return S_OK;
+    }
+
+    BOOL touchedAny = FALSE;
+    for (UINT i = 0u; i < Resources; ++i) {
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(pResources[i]);
+        if (!res || !res->Bo.hAllocation || IsPinnedDesktopPrimary(res) || res->IsHevcDpb ||
+            res->MapRefCount > 0u || res->IsOffered) {
+            continue;
+        }
+        Vc7UmdMaterializePendingClear(Dev, res);
+        Vc7UmdEndPassIfReferencing(Dev, res);
+        if (res->ArenaRenamed) {
+            (void)Vc7UmdPromoteArenaRenamedToBo(Dev, res);
+        }
+        if (res->Bo.Locked && Dev->KTCallbacks.pfnUnlock2Cb) {
+            D3DDDICB_UNLOCK2 ulk;
+            memset(&ulk, 0, sizeof(ulk));
+            ulk.hAllocation = res->Bo.hAllocation;
+            (void)Dev->KTCallbacks.pfnUnlock2Cb(Dev->hRTDevice.handle, &ulk);
+            res->Bo.Locked    = FALSE;
+            res->Bo.CpuPtr    = NULL;
+            res->KeepBoLocked = FALSE;
+            if (!res->ArenaRenamed) {
+                res->ActiveCpuPtr = NULL;
+            }
+        }
+        res->MpoPriorityBoosted    = FALSE;
+        res->MpoConfirmedSeg1      = FALSE;
+        res->MpoSeg1CheckCountdown = 0u;
+        touchedAny = TRUE;
+    }
+
+    if (touchedAny && Dev->RingInitialized && Dev->Ring[Dev->CurRingSlot].PacketCount > 0u) {
+        (void)Vc7UmdFlushCommandStream(Dev, FALSE);
+    }
+
+    const BOOL canOffer2 = (UseOffer2 &&
+                            Dev->Interface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+                            Dev->KTCallbacks.pfnOfferAllocations2Cb != NULL);
+    if (canOffer2 || Dev->KTCallbacks.pfnOfferAllocationsCb) {
+        for (UINT i = 0u; i < Resources; ++i) {
+            VC7_UMD_RESOURCE *res = ResourceFromDxgi(pResources[i]);
+            if (!res || !res->Bo.hAllocation || IsPinnedDesktopPrimary(res) || res->IsHevcDpb ||
+                res->MapRefCount > 0u || res->Bo.Locked || res->IsOffered) {
+                continue;
+            }
+            HRESULT hrOffer = S_OK;
+            if (canOffer2) {
+                D3DDDICB_OFFERALLOCATIONS2 cb2;
+                memset(&cb2, 0, sizeof(cb2));
+                cb2.pResources     = NULL;
+                cb2.HandleList     = &res->Bo.hAllocation;
+                cb2.NumAllocations = 1u;
+                cb2.Priority       = Priority;
+                cb2.Flags          = OfferFlags;
+                hrOffer = Dev->KTCallbacks.pfnOfferAllocations2Cb(Dev->hRTDevice.handle, &cb2);
+            } else {
+                D3DDDICB_OFFERALLOCATIONS cb;
+                memset(&cb, 0, sizeof(cb));
+                cb.pResources     = NULL;
+                cb.HandleList     = &res->Bo.hAllocation;
+                cb.NumAllocations = 1u;
+                cb.Priority       = Priority;
+                hrOffer = Dev->KTCallbacks.pfnOfferAllocationsCb(Dev->hRTDevice.handle, &cb);
+            }
+            /* Only mark IsOffered when dxgkrnl actually accepted the offer; never fail
+             * OfferResources1 with a non-zero HRESULT on a pinned/shared/in-use allocation,
+             * because d3d11.dll treats ANY failure here as DXGI_ERROR_DRIVER_INTERNAL_ERROR!
+             * Also drop the WDDM 2.x residency refcount lazily (EvictOnlyIfNecessary=1) so
+             * VidMm can actually discard/reclaim the offered backing pages under pressure. */
+            if (SUCCEEDED(hrOffer)) {
+                res->IsOffered = TRUE;
+                if (res->Bo.Resident && Dev->KTCallbacks.pfnEvictCb) {
+                    D3DDDICB_EVICT ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.NumAllocations             = 1u;
+                    ev.AllocationList             = &res->Bo.hAllocation;
+                    ev.Flags.EvictOnlyIfNecessary = 1u;
+                    if (SUCCEEDED(Dev->KTCallbacks.pfnEvictCb(Dev->hRTDevice.handle, &ev))) {
+                        res->Bo.Resident = FALSE;
+                    }
+                }
+            }
+        }
+    }
+    return S_OK;
+}
+
+static HRESULT ReclaimSingleResource(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res, BOOL *OutDiscarded)
+{
+    if (OutDiscarded) {
+        *OutDiscarded = FALSE;
+    }
+    if (!Dev || !Res || !Res->Bo.hAllocation || IsPinnedDesktopPrimary(Res) || Res->IsHevcDpb ||
+        !Res->IsOffered) {
+        return S_OK;
+    }
+
+    BOOL disc = FALSE;
+    HRESULT hr = S_OK;
+    if (Dev->hPagingQueue != 0 && Dev->KTCallbacks.pfnReclaimAllocations2Cb) {
+        D3DDDICB_RECLAIMALLOCATIONS2 cb2;
+        memset(&cb2, 0, sizeof(cb2));
+        cb2.PagingQueue      = Dev->hPagingQueue;
+        cb2.NumAllocations   = 1u;
+        cb2.pResources       = NULL;
+        cb2.HandleList       = &Res->Bo.hAllocation;
+        cb2.pDiscarded       = &disc;
+        cb2.PagingFenceValue = 0ull;
+        hr = Dev->KTCallbacks.pfnReclaimAllocations2Cb(Dev->hRTDevice.handle, &cb2);
+        BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+        if (SUCCEEDED(hr) || pending) {
+            if (pending || cb2.PagingFenceValue > 0ull) {
+                hr = Vc7UmdWaitPagingFence(Dev, cb2.PagingFenceValue);
+            } else {
+                hr = S_OK;
+            }
+        }
+    } else if (Dev->KTCallbacks.pfnReclaimAllocationsCb) {
+        D3DDDICB_RECLAIMALLOCATIONS cb;
+        memset(&cb, 0, sizeof(cb));
+        cb.pResources     = NULL;
+        cb.HandleList     = &Res->Bo.hAllocation;
+        cb.pDiscarded     = &disc;
+        cb.NumAllocations = 1u;
+        hr = Dev->KTCallbacks.pfnReclaimAllocationsCb(Dev->hRTDevice.handle, &cb);
+    }
+
+    Res->IsOffered             = FALSE;
+    Res->MpoConfirmedSeg1      = FALSE;
+    Res->MpoSeg1CheckCountdown = 0u;
+    if (FAILED(hr)) {
+        disc = TRUE;
+        hr   = S_OK;
+    }
+    if (disc) {
+        Res->RuntimeSand128Active = FALSE;
+        Res->LinearBoStaleFromUif = FALSE;
+        Res->ShadowUifDirty       = TRUE;
+    }
+    if (!Res->Bo.Resident) {
+        (void)Vc7UmdEnsureBoResident(Dev, &Res->Bo);
+    }
+    if (OutDiscarded) {
+        *OutDiscarded = disc;
+    }
+    return hr;
+}
+
 static HRESULT __stdcall Vc7DxgiOfferResources(DXGI_DDI_ARG_OFFERRESOURCES *p)
 {
-    (void)p;
-    return S_OK;
+    if (!p) return E_INVALIDARG;
+    D3DDDI_OFFER_FLAGS zeroFlags;
+    memset(&zeroFlags, 0, sizeof(zeroFlags));
+    return OfferResourcesCommon(DeviceFromDxgi(p->hDevice), p->pResources, p->Resources, p->Priority, zeroFlags, FALSE);
 }
 
 static HRESULT __stdcall Vc7DxgiOfferResources1(DXGI_DDI_ARG_OFFERRESOURCES1 *p)
 {
-    (void)p;
-    return S_OK;
+    if (!p) return E_INVALIDARG;
+    return OfferResourcesCommon(DeviceFromDxgi(p->hDevice), p->pResources, p->Resources, p->Priority, p->Flags, TRUE);
 }
 
 static HRESULT __stdcall Vc7DxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *p)
 {
-    if (p && p->pDiscarded) {
-        for (UINT i = 0u; i < p->Resources; ++i) {
-            p->pDiscarded[i] = FALSE;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    for (UINT i = 0u; i < p->Resources; ++i) {
+        BOOL disc = FALSE;
+        VC7_UMD_RESOURCE *res = p->pResources ? ResourceFromDxgi(p->pResources[i]) : NULL;
+        HRESULT hr = ReclaimSingleResource(dev, res, &disc);
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (p->pDiscarded) {
+            p->pDiscarded[i] = disc;
         }
     }
     return S_OK;
@@ -479,9 +834,55 @@ static HRESULT __stdcall Vc7DxgiReclaimResources(DXGI_DDI_ARG_RECLAIMRESOURCES *
 
 static HRESULT __stdcall Vc7DxgiReclaimResources1(DXGI_DDI_ARG_RECLAIMRESOURCES1 *p)
 {
-    if (p && p->pResults) {
-        for (UINT i = 0u; i < p->Resources; ++i) {
-            p->pResults[i] = D3DDDI_RECLAIM_RESULT_OK;
+    if (!p) return E_INVALIDARG;
+    VC7_UMD_DEVICE *dev = DeviceFromDxgi(p->hDevice);
+    if (!dev) return E_INVALIDARG;
+    for (UINT i = 0u; i < p->Resources; ++i) {
+        VC7_UMD_RESOURCE *res = p->pResources ? ResourceFromDxgi(p->pResources[i]) : NULL;
+        D3DDDI_RECLAIM_RESULT resVal = D3DDDI_RECLAIM_RESULT_OK;
+        HRESULT hr = S_OK;
+        if (res && res->Bo.hAllocation && !IsPinnedDesktopPrimary(res) && !res->IsHevcDpb &&
+            res->IsOffered) {
+            if (dev->Interface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+                dev->hPagingQueue != 0 && dev->KTCallbacks.pfnReclaimAllocations3Cb) {
+                D3DDDICB_RECLAIMALLOCATIONS3 cb3;
+                memset(&cb3, 0, sizeof(cb3));
+                cb3.PagingQueue      = dev->hPagingQueue;
+                cb3.NumAllocations   = 1u;
+                cb3.pResources       = NULL;
+                cb3.HandleList       = &res->Bo.hAllocation;
+                cb3.pResults         = &resVal;
+                cb3.PagingFenceValue = 0ull;
+                hr = dev->KTCallbacks.pfnReclaimAllocations3Cb(dev->hRTDevice.handle, &cb3);
+                BOOL pending = (hr == E_PENDING || hr == STATUS_PENDING);
+                if (SUCCEEDED(hr) || pending) {
+                    hr = (pending || cb3.PagingFenceValue > 0ull)
+                             ? Vc7UmdWaitPagingFence(dev, cb3.PagingFenceValue)
+                             : S_OK;
+                }
+                res->IsOffered             = FALSE;
+                res->MpoConfirmedSeg1      = FALSE;
+                res->MpoSeg1CheckCountdown = 0u;
+                if (FAILED(hr)) {
+                    resVal = D3DDDI_RECLAIM_RESULT_DISCARDED;
+                    hr     = S_OK;
+                }
+                if (resVal != D3DDDI_RECLAIM_RESULT_OK) {
+                    res->RuntimeSand128Active = FALSE;
+                    res->LinearBoStaleFromUif = FALSE;
+                    res->ShadowUifDirty       = TRUE;
+                }
+                if (!res->Bo.Resident) {
+                    (void)Vc7UmdEnsureBoResident(dev, &res->Bo);
+                }
+            } else {
+                BOOL disc = FALSE;
+                hr = ReclaimSingleResource(dev, res, &disc);
+                resVal = disc ? D3DDDI_RECLAIM_RESULT_DISCARDED : D3DDDI_RECLAIM_RESULT_OK;
+            }
+        }
+        if (p->pResults) {
+            p->pResults[i] = resVal;
         }
     }
     return S_OK;
@@ -505,7 +906,7 @@ static HRESULT __stdcall Vc7DxgiGetMpoCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLAYCAPS
         return E_NOTIMPL;
     }
     p->MultiplaneOverlayCaps.MaxPlanes           = 3u;
-    p->MultiplaneOverlayCaps.NumCapabilityGroups = 2u;
+    p->MultiplaneOverlayCaps.NumCapabilityGroups = 1u;
     return S_OK;
 }
 
@@ -522,23 +923,18 @@ static HRESULT __stdcall Vc7DxgiGetMpoGroupCaps(DXGI_DDI_ARG_GETMULTIPLANEOVERLA
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_VERTICAL_FLIP |
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_HORIZONTAL_FLIP |
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_RGB |
+        DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV |
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_BILINEAR_FILTER |
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_HIGH_FILTER |
         DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_SHARED;
 
     if (p->GroupIndex == 0u) {
-        p->MultiplaneOverlayGroupCaps.NumPlanes        = 2u;
+        /* HVS6 plane engines are symmetric across all 3 LayerIndex slots: any plane can
+         * scan out RGB or YUV (top-most windowed YUV overlay OR bottom-most YUV underlay). */
+        p->MultiplaneOverlayGroupCaps.NumPlanes        = 3u;
         p->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
         p->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.125f;
         p->MultiplaneOverlayGroupCaps.OverlayCaps      = baseCaps;
-        p->MultiplaneOverlayGroupCaps.StereoCaps       = 0u;
-        return S_OK;
-    }
-    if (p->GroupIndex == 1u) {
-        p->MultiplaneOverlayGroupCaps.NumPlanes        = 1u;
-        p->MultiplaneOverlayGroupCaps.MaxStretchFactor = 4.0f;
-        p->MultiplaneOverlayGroupCaps.MaxShrinkFactor  = 0.125f;
-        p->MultiplaneOverlayGroupCaps.OverlayCaps      = baseCaps | DXGI_DDI_MULTIPLANE_OVERLAY_FEATURE_CAPS_YUV;
         p->MultiplaneOverlayGroupCaps.StereoCaps       = 0u;
         return S_OK;
     }
@@ -565,10 +961,28 @@ static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY
         }
         VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->pPresentPlanes[i].hResource);
         if (res) {
+            (void)Vc7UmdEnsureBoResident(dev, &res->Bo);
             Vc7UmdMaterializePendingClear(dev, res);
             if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u && res->Yuy2ScanoutDirty) {
                 (void)Vc7UmdSyncYuy2MpoScanout(dev, res);
             }
+        }
+    }
+
+    (void)Vc7UmdEndPass(dev);
+    Vc7UmdFlushAllPendingClears(dev);
+    HRESULT hrFlush = Vc7UmdFlushCommandStream(dev, FALSE);
+    if (FAILED(hrFlush)) {
+        return hrFlush;
+    }
+
+    for (UINT i = 0u; i < p->PresentPlaneCount && p->pPresentPlanes != NULL; ++i) {
+        if (!p->pPresentPlanes[i].Enabled) {
+            continue;
+        }
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(p->pPresentPlanes[i].hResource);
+        if (res) {
+            BoostAndEnsureMpoResidency(dev, res);
             if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
                 (void)Vc7UmdWaitHevcFenceCpu(dev, res, p->pPresentPlanes[i].SubResourceIndex);
             }
@@ -579,13 +993,6 @@ static HRESULT __stdcall Vc7DxgiPresentMpo(DXGI_DDI_ARG_PRESENTMULTIPLANEOVERLAY
                 cb.AllocationInfoCount++;
             }
         }
-    }
-
-    (void)Vc7UmdEndPass(dev);
-    Vc7UmdFlushAllPendingClears(dev);
-    HRESULT hrFlush = Vc7UmdFlushCommandStream(dev, FALSE);
-    if (FAILED(hrFlush)) {
-        return hrFlush;
     }
 
     if (!dev->HasDXGICallbacks || !dev->DXGICallbacks.pfnPresentMultiplaneOverlayCb) {
@@ -625,12 +1032,30 @@ static HRESULT PresentMpo1Common(
         }
         VC7_UMD_RESOURCE *res = ResourceFromDxgi(pPresentPlanes[i].hResource);
         if (res) {
-            UINT32 subIdx = pPresentPlanes[i].SubResourceIndex;
-            BOOL attachHevcCtx = FALSE;
+            (void)Vc7UmdEnsureBoResident(Dev, &res->Bo);
             Vc7UmdMaterializePendingClear(Dev, res);
             if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u && res->Yuy2ScanoutDirty) {
                 (void)Vc7UmdSyncYuy2MpoScanout(Dev, res);
             }
+        }
+    }
+
+    (void)Vc7UmdEndPass(Dev);
+    Vc7UmdFlushAllPendingClears(Dev);
+    HRESULT hrFlush = Vc7UmdFlushCommandStream(Dev, FALSE);
+    if (FAILED(hrFlush)) {
+        return hrFlush;
+    }
+
+    for (UINT i = 0u; i < PresentPlaneCount && pPresentPlanes != NULL; ++i) {
+        if (!pPresentPlanes[i].Enabled) {
+            continue;
+        }
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(pPresentPlanes[i].hResource);
+        if (res) {
+            UINT32 subIdx = pPresentPlanes[i].SubResourceIndex;
+            BOOL attachHevcCtx = FALSE;
+            BoostAndEnsureMpoResidency(Dev, res);
             if (res->LastHevcFence != 0 && res->LastHevcWriteFence > 0ull) {
                 UINT64 targetVal = (subIdx < VC7_UMD_MAX_HEVC_DPB_SLICES)
                     ? res->SliceHevcFence[subIdx]
@@ -661,13 +1086,6 @@ static HRESULT PresentMpo1Common(
                 planeInfos[i].pAllocationList = &allocHandles[i];
             }
         }
-    }
-
-    (void)Vc7UmdEndPass(Dev);
-    Vc7UmdFlushAllPendingClears(Dev);
-    HRESULT hrFlush = Vc7UmdFlushCommandStream(Dev, FALSE);
-    if (FAILED(hrFlush)) {
-        return hrFlush;
     }
 
     if (!Dev->HasDXGICallbacks) {
@@ -810,7 +1228,7 @@ extern "C" VOID Vc7UmdPopulateDxgiBaseFuncs(D3D10DDIARG_CREATEDEVICE *pCreateDat
     UINT ver   = pCreateData->Version;
     (void)ver;
 
-    if (iface >= D3DWDDM2_2_DDI_INTERFACE_VERSION &&
+    if (IS_DXGI1_6_1_BASE_FUNCTIONS(iface, ver) &&
         pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1) {
         DXGI1_6_1_DDI_BASE_FUNCTIONS *dx = pCreateData->DXGIBaseDDI.pDXGIDDIBaseFunctions6_1;
         dx->pfnPresent                                = Vc7DxgiPresent;

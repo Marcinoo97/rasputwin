@@ -292,6 +292,8 @@ typedef struct _VC7_QPU_BINARY {
     uint8_t   SampCount;
     uint8_t   SsboSlotMap[VC7_MAX_SSBOS];
     uint8_t   SsboCount;
+    uint8_t   ImgSlotMap[VC7_MAX_UAVS];
+    uint8_t   ImgCount;
 } VC7_QPU_BINARY;
 
 typedef struct _VC7_COMPILED_GRAPHICS {
@@ -337,9 +339,14 @@ typedef struct _VC7_FS_COMPILE_KEY {
     VC7_BLEND_OP     BlendAlphaOp;
     VC7_BLEND_FACTOR BlendSrcAlpha;
     VC7_BLEND_FACTOR BlendDstAlpha;
+    uint8_t          ImageFormats[VC7_MAX_UAVS]; /* VC7_PIXEL_FORMAT per UAV slot u0..u15 (0 when unused) */
 } VC7_FS_COMPILE_KEY;
 
-typedef char _vc7_assert_fs_compile_key_size[(sizeof(VC7_FS_COMPILE_KEY) == 52) ? 1 : -1];
+typedef char _vc7_assert_fs_compile_key_size[(sizeof(VC7_FS_COMPILE_KEY) == 68) ? 1 : -1];
+
+typedef struct _VC7_CS_COMPILE_KEY {
+    uint8_t ImageFormats[VC7_MAX_UAVS]; /* VC7_PIXEL_FORMAT per UAV slot u0..u15 (0 when unused) */
+} VC7_CS_COMPILE_KEY;
 
 /* Image slice layout (exact Broadcom UIF / LT / UBLINEAR / RASTER geometry) */
 typedef struct _VC7_IMAGE_SLICE {
@@ -450,6 +457,7 @@ typedef struct _VC7_BLEND_STATE {
     VC7_BLEND_FACTOR SrcAlpha;
     VC7_BLEND_FACTOR DstAlpha;
     uint8_t          WriteMask; /* bit0=R, bit1=G, bit2=B, bit3=A (default 0xF) */
+    bool             DisableColorWrites; /* true = disable R/G/B/A via COLOR_WRITE_MASKS */
     float            BlendFactor[4];
 } VC7_BLEND_STATE;
 
@@ -505,6 +513,7 @@ typedef struct _VC7_RESOURCE_BINDINGS {
     uint32_t          SrvSsboSize[VC7_MAX_SRVS];
     VC7_BOUND_TEXTURE Textures[VC7_MAX_SRVS];
     VC7_BOUND_SAMPLER Samplers[VC7_MAX_SAMPLERS];
+    VC7_BOUND_TEXTURE Images[VC7_MAX_UAVS];
 } VC7_RESOURCE_BINDINGS;
 
 typedef struct _VC7_DRAW_CALL {
@@ -679,10 +688,32 @@ bool Vc7V3dCompileGraphicsDxbc(
     size_t ErrBufSize
 );
 
+/* Inspect SPIR-V binary for read/write OpTypeImage (Sampled == 2) storage image/texel-buffer types */
+bool Vc7V3dSpirvUsesStorageImages(
+    const uint32_t *SpirvWords,
+    uint32_t WordCount
+);
+
 /* Compile SPIR-V or DXBC compute shader -> V3D 7.1.6 CSD QPU binary */
+bool Vc7V3dCompileComputeSpirvEx(
+    PVC7_V3D_COMPILER Compiler,
+    const uint32_t *CsSpirv, uint32_t CsWords, const char *CsEntry,
+    const VC7_CS_COMPILE_KEY *Key,
+    VC7_COMPILED_COMPUTE *OutProg,
+    char *ErrBuf,
+    size_t ErrBufSize
+);
 bool Vc7V3dCompileComputeSpirv(
     PVC7_V3D_COMPILER Compiler,
     const uint32_t *CsSpirv, uint32_t CsWords, const char *CsEntry,
+    VC7_COMPILED_COMPUTE *OutProg,
+    char *ErrBuf,
+    size_t ErrBufSize
+);
+bool Vc7V3dCompileComputeDxbcEx(
+    PVC7_V3D_COMPILER Compiler,
+    const void *CsDxbc, uint32_t CsDxbcSize,
+    const VC7_CS_COMPILE_KEY *Key,
     VC7_COMPILED_COMPUTE *OutProg,
     char *ErrBuf,
     size_t ErrBufSize

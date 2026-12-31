@@ -1368,23 +1368,50 @@ Vc7Node0DpcProcess(
             {
                 const VC7_CMD_PACKET pkt = job->Packets[job->CurrentPacketIdx];
                 ULONGLONG rootPd         = job->RootPdPhys;
-                if ((pkt.Flags & VC7_CMD_FLAG_DST_CACHED) != 0 && rootPd != 0) {
-                    ULONGLONG dstBytes = (pkt.u.TfuBlit.DstBytesOverride != 0ULL)
-                                             ? pkt.u.TfuBlit.DstBytesOverride
-                                             : ((ULONGLONG)pkt.u.TfuBlit.DstPitchBytes * pkt.u.TfuBlit.HeightPx);
-                    KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-                    Vc7MmuCacheMaintainGpuRange(Ext, rootPd, pkt.u.TfuBlit.DstGpuVa, dstBytes, TRUE);
-                    KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
-                    if (!job->InUse || job->IsAborted) {
+                if (pkt.Opcode == Vc7CmdPagingCopy) {
+                    ULONG chunkBytes    = pkt.u.PagingCopy.Reserved0;
+                    ULONGLONG doneDstVa = pkt.u.PagingCopy.DstGpuVa;
+                    if (chunkBytes > 0UL && rootPd != 0ULL &&
+                        (pkt.Flags & VC7_CMD_FLAG_DST_CACHED) != 0UL) {
                         KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-                        continue;
+                        Vc7MmuCacheMaintainGpuRange(Ext, rootPd, doneDstVa, chunkBytes, TRUE);
+                        KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
+                        if (!job->InUse || job->IsAborted) {
+                            KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                            continue;
+                        }
                     }
+                    (VOID)InterlockedIncrement64(&Ext->Node0TfuJobs);
+                    (VOID)InterlockedIncrement64(&Ext->TfuBlitCount);
+                    job->Stage = Vc7StageIdle;
+                    if (chunkBytes > 0UL && pkt.u.PagingCopy.ByteCount > (ULONGLONG)chunkBytes) {
+                        job->Packets[job->CurrentPacketIdx].u.PagingCopy.SrcGpuVa  += chunkBytes;
+                        job->Packets[job->CurrentPacketIdx].u.PagingCopy.DstGpuVa  += chunkBytes;
+                        job->Packets[job->CurrentPacketIdx].u.PagingCopy.ByteCount -= chunkBytes;
+                        job->Packets[job->CurrentPacketIdx].u.PagingCopy.Reserved0  = 0UL;
+                    } else {
+                        (VOID)InterlockedIncrement64(&Ext->Node0PagingOps);
+                        job->CurrentPacketIdx++;
+                    }
+                } else {
+                    if ((pkt.Flags & VC7_CMD_FLAG_DST_CACHED) != 0 && rootPd != 0) {
+                        ULONGLONG dstBytes = (pkt.u.TfuBlit.DstBytesOverride != 0ULL)
+                                                 ? pkt.u.TfuBlit.DstBytesOverride
+                                                 : ((ULONGLONG)pkt.u.TfuBlit.DstPitchBytes * pkt.u.TfuBlit.HeightPx);
+                        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                        Vc7MmuCacheMaintainGpuRange(Ext, rootPd, pkt.u.TfuBlit.DstGpuVa, dstBytes, TRUE);
+                        KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
+                        if (!job->InUse || job->IsAborted) {
+                            KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                            continue;
+                        }
+                    }
+                    (VOID)InterlockedIncrement64(&Ext->Node0TfuJobs);
+                    (VOID)InterlockedIncrement64(&Ext->TfuBlitCount);
+                    job->Stage = Vc7StageIdle;
+                    job->CurrentPacketIdx++;
                 }
             }
-            (VOID)InterlockedIncrement64(&Ext->Node0TfuJobs);
-            (VOID)InterlockedIncrement64(&Ext->TfuBlitCount);
-            job->Stage = Vc7StageIdle;
-            job->CurrentPacketIdx++;
         } else if (job->Stage == Vc7StageWaitCsd) {
             if ((coreEv & V3D_CTL_INT_CSDDONE_V71) == 0) {
                 KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
@@ -1507,10 +1534,11 @@ Vc7Node0DpcProcess(
 
         /* Execute next packet in current job */
         {
-            BOOLEAN hwKicked    = FALSE;
+            BOOLEAN hwKicked     = FALSE;
             BOOLEAN yieldedToDpc = FALSE;
+            BOOLEAN didWork      = FALSE;
             while (job->CurrentPacketIdx < job->PacketCount && job->Stage == Vc7StageIdle) {
-                if (job->CurrentPacketIdx > 0UL &&
+                if ((job->CurrentPacketIdx > 0UL || didWork) &&
                     InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L) {
                     (VOID)InterlockedExchange(&Ext->DeferNode0Kick, 1L);
                     if (InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L) {
@@ -1520,6 +1548,7 @@ Vc7Node0DpcProcess(
                     }
                     (VOID)InterlockedExchange(&Ext->DeferNode0Kick, 0L);
                 }
+                didWork = TRUE;
                 VC7_CMD_PACKET pkt = job->Packets[job->CurrentPacketIdx];
                 ULONGLONG rootPd = job->RootPdPhys;
 
@@ -1548,22 +1577,99 @@ Vc7Node0DpcProcess(
                 }
 
                 if (pkt.Opcode == Vc7CmdFill32 || pkt.Opcode == Vc7CmdPagingFill) {
+                    const ULONGLONG kFillSliceBytes = 524288ULL; /* 512 KB slice (~60 us) so Node0Dpc yields cleanly to Vc7DpcRoutine */
+                    ULONGLONG remFill   = pkt.u.Fill32.ByteCount;
+                    ULONGLONG chunkFill = (pkt.Opcode == Vc7CmdPagingFill && remFill > kFillSliceBytes)
+                                              ? kFillSliceBytes
+                                              : remFill;
                     KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-                    (VOID)Vc7MmuFillGpuVa32(Ext, rootPd, pkt.u.Fill32.DstGpuVa, pkt.u.Fill32.ByteCount, pkt.u.Fill32.FillPattern);
-                    if (pkt.Opcode == Vc7CmdPagingFill) {
-                        (VOID)InterlockedIncrement64(&Ext->Node0PagingOps);
+                    if (chunkFill > 0ULL) {
+                        (VOID)Vc7MmuFillGpuVa32(Ext, rootPd, pkt.u.Fill32.DstGpuVa, chunkFill, pkt.u.Fill32.FillPattern);
                     }
                     KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
                     if (!job->InUse || job->IsAborted) {
                         break;
                     }
-                    job->CurrentPacketIdx++;
+                    if (remFill > chunkFill) {
+                        job->Packets[job->CurrentPacketIdx].u.Fill32.DstGpuVa  += chunkFill;
+                        job->Packets[job->CurrentPacketIdx].u.Fill32.ByteCount -= chunkFill;
+                    } else {
+                        if (pkt.Opcode == Vc7CmdPagingFill) {
+                            (VOID)InterlockedIncrement64(&Ext->Node0PagingOps);
+                        }
+                        job->CurrentPacketIdx++;
+                    }
                     continue;
                 }
 
                 if (pkt.Opcode == Vc7CmdPagingCopy) {
+                    ULONGLONG srcVa    = pkt.u.PagingCopy.SrcGpuVa;
+                    ULONGLONG dstVa    = pkt.u.PagingCopy.DstGpuVa;
+                    ULONGLONG remBytes = pkt.u.PagingCopy.ByteCount;
+                    BOOLEAN hwReady    = (Ext->TfuReady &&
+                                          InterlockedCompareExchange(&Ext->V3dMmioActive, 0, 0) != 0);
+
+                    if (remBytes == 0ULL) {
+                        (VOID)InterlockedIncrement64(&Ext->Node0PagingOps);
+                        job->CurrentPacketIdx++;
+                        continue;
+                    }
+
+                    if (hwReady && rootPd != 0ULL &&
+                        srcVa >= 4096ULL && dstVa >= 4096ULL &&
+                        ((srcVa | dstVa | remBytes) & 3ULL) == 0ULL &&
+                        srcVa < VC7_USER_GPU_VA_LIMIT && dstVa < VC7_USER_GPU_VA_LIMIT &&
+                        remBytes <= (VC7_USER_GPU_VA_LIMIT - srcVa) &&
+                        remBytes <= (VC7_USER_GPU_VA_LIMIT - dstVa) &&
+                        ((srcVa + remBytes <= dstVa) || (dstVa + remBytes <= srcVa))) {
+                        ULONGLONG remDwords = remBytes >> 2;
+                        ULONG w             = (remDwords >= 1024ULL) ? 1024UL : (ULONG)remDwords;
+                        ULONG h             = (remDwords >= 1024ULL)
+                                                  ? (ULONG)min(remDwords / 1024ULL, 4096ULL)
+                                                  : 1UL;
+                        ULONG chunkBytes    = w * h * 4UL;
+                        ULONG zeroCoef[4]   = { 0UL, 0UL, 0UL, 0UL };
+                        BOOLEAN mmuSynced;
+
+                        KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                        mmuSynced = Vc7MmuSyncProcessToHw(Ext, rootPd, FALSE);
+                        if (mmuSynced && (pkt.Flags & (VC7_CMD_FLAG_SRC_CACHED | VC7_CMD_FLAG_DST_CACHED)) != 0UL) {
+                            if ((pkt.Flags & VC7_CMD_FLAG_SRC_CACHED) != 0UL) {
+                                Vc7MmuCacheMaintainGpuRange(Ext, rootPd, srcVa, chunkBytes, FALSE);
+                            }
+                            if ((pkt.Flags & VC7_CMD_FLAG_DST_CACHED) != 0UL) {
+                                Vc7MmuCacheMaintainGpuRange(Ext, rootPd, dstVa, chunkBytes, FALSE);
+                            }
+                        }
+                        KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
+                        if (!job->InUse || job->IsAborted) {
+                            break;
+                        }
+                        if (mmuSynced && Ext->TfuReady &&
+                            InterlockedCompareExchange(&Ext->V3dMmioActive, 0, 0) != 0) {
+                            job->Packets[job->CurrentPacketIdx].u.PagingCopy.Reserved0 = chunkBytes;
+                            job->Stage = Vc7StageWaitTfu;
+                            KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
+                            Vc7Node0KickTfuHw(
+                                Ext,
+                                (ULONG)srcVa,
+                                (ULONG)dstVa,
+                                w,
+                                h,
+                                w * 4UL,
+                                w * 4UL,
+                                0UL,
+                                0UL,
+                                0UL,
+                                zeroCoef
+                            );
+                            hwKicked = TRUE;
+                            break;
+                        }
+                    }
+
                     KeReleaseSpinLock(&Ext->Node0Lock, oldIrql);
-                    (VOID)Vc7MmuCopyGpuToGpuSw(Ext, rootPd, pkt.u.PagingCopy.SrcGpuVa, pkt.u.PagingCopy.DstGpuVa, pkt.u.PagingCopy.ByteCount);
+                    (VOID)Vc7MmuCopyGpuToGpuSw(Ext, rootPd, srcVa, dstVa, remBytes);
                     (VOID)InterlockedIncrement64(&Ext->Node0PagingOps);
                     KeAcquireSpinLock(&Ext->Node0Lock, &oldIrql);
                     if (!job->InUse || job->IsAborted) {
@@ -2236,12 +2342,19 @@ Vc7Node0ValidateSubmit(
                                              ? ctx->Process
                                              : ((ctx->Device != NULL) ? ctx->Device->Process : NULL);
             HANDLE ownerPid = PsGetCurrentProcessId();
+            ULONG clCount   = 0UL;
 
             for (ULONG i = 0; i < hdr.PacketCount; i++) {
                 st = Vc7Node0ValidateUserPacket(Ext, rootPdPhys, ownerProc, ownerPid, &pkts[i], &validCache);
                 if (!NT_SUCCESS(st)) {
                     break;
                 }
+                if (pkts[i].Opcode == Vc7CmdClSubmit) {
+                    clCount++;
+                }
+            }
+            if (NT_SUCCESS(st) && ownerProc != NULL && clCount > 0UL) {
+                (VOID)InterlockedAdd64(&ownerProc->Node0ClJobs, (LONG64)clCount);
             }
 
             if (NT_SUCCESS(st)) {
@@ -2457,7 +2570,8 @@ Vc7Node0SubmitVirtual(
 
     if (Submit->pDmaBufferPrivateData != NULL &&
         Submit->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV)) {
-        priv = (PVC7_DMA_PRIV)Submit->pDmaBufferPrivateData;
+        ULONG privCount = Submit->DmaBufferPrivateDataSize / (ULONG)sizeof(VC7_DMA_PRIV);
+        priv = &((PVC7_DMA_PRIV)Submit->pDmaBufferPrivateData)[privCount - 1UL];
         if (priv->Magic == VC7_DMA_PRIV_MAGIC && (priv->Flags & VC7_DMA_PRIV_FLAG_KERNEL) != 0) {
             isKernelBuf = TRUE;
             kernelEndVa = priv->LastEndCpuVa;

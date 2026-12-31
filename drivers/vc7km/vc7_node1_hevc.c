@@ -4314,7 +4314,8 @@ Vc7Node1SubmitVirtual(
 
     if (Submit->pDmaBufferPrivateData != NULL &&
         Submit->DmaBufferPrivateDataSize >= sizeof(VC7_DMA_PRIV)) {
-        priv = (PVC7_DMA_PRIV)Submit->pDmaBufferPrivateData;
+        ULONG privCount = Submit->DmaBufferPrivateDataSize / (ULONG)sizeof(VC7_DMA_PRIV);
+        priv = &((PVC7_DMA_PRIV)Submit->pDmaBufferPrivateData)[privCount - 1UL];
         if (priv->Magic == VC7_DMA_PRIV_MAGIC && (priv->Flags & VC7_DMA_PRIV_FLAG_KERNEL) != 0UL) {
             isKernelBuf = TRUE;
             kernelEndVa = priv->LastEndCpuVa;

@@ -491,6 +491,12 @@ Vc7HvsFlipDpcRoutine(
         return;
     }
 
+    if (InterlockedCompareExchange(&ext->InDxgkDpc, 0L, 0L) != 0L) {
+        /* Defer slow 27 MHz Display APB MMIO & HvsLock until Vc7DpcRoutine finishes;
+         * Vc7DpcRoutine's epilogue re-queues HvsFlipDpc when InDxgkDpc reaches 0. */
+        return;
+    }
+
     if (InterlockedExchange(&ext->PendingPvIrqSync, 0L) != 0L) {
         Vc7SyncVsyncHwAndTimer(ext);
         if (InterlockedExchange(&ext->DeferNode0Kick, 0L) != 0L && ext->Node0Ready) {
@@ -972,6 +978,7 @@ Vc7AddDevice(
     ext->TfuBusy = 0;
     KeInitializeEvent(&ext->MboxLockEvent, SynchronizationEvent, TRUE);
     KeInitializeEvent(&ext->TfuDoneEvent, NotificationEvent, FALSE);
+    KeInitializeSpinLock(&ext->MpoSlotLock);
     KeInitializeMutex(&ext->ModeLock, 0);
 
     ext->SynthVsyncPeriod100ns = 166667LL;
@@ -2539,14 +2546,40 @@ Vc7Escape(
                 ULONGLONG physPage = 0ULL;
                 BOOLEAN writeable  = FALSE;
                 ULONGLONG vramBase = (ULONGLONG)ext->LocalVramPhys.QuadPart;
-                if (!Vc7MmuLookupGpuVa(ext, callerPd, stEsc.MetaGpuVa, &physPage, &writeable) ||
-                    physPage < vramBase ||
-                    (physPage + 4096ULL) > (vramBase + (ULONGLONG)ext->LocalVramBytes)) {
+                ULONG opMode       = stEsc.Reserved;
+                BOOLEAN inSeg1;
+                if (opMode == 3UL) {
+                    BOOLEAN mapped = Vc7MmuLookupGpuVa(ext, callerPd, stEsc.MetaGpuVa, &physPage, &writeable);
+                    inSeg1 = (mapped &&
+                              physPage >= vramBase &&
+                              (physPage + 4096ULL) <= (vramBase + (ULONGLONG)ext->LocalVramBytes))
+                                 ? TRUE : FALSE;
+                    Vc7MpoMasterSlotBindGpuVa(
+                        ext,
+                        stEsc.TagWords[0],
+                        stEsc.TagWords[1],
+                        callerPd,
+                        stEsc.MetaGpuVa,
+                        (stEsc.TagWords[2] != 0UL) ? TRUE : FALSE,
+                        inSeg1,
+                        inSeg1 ? (physPage - vramBase) : 0ULL
+                    );
+                    stEsc.Reserved = mapped ? (inSeg1 ? 1UL : 2UL) : 0UL;
+                    RtlCopyMemory(pEscape->pPrivateDriverData, &stEsc, sizeof(stEsc));
+                    return STATUS_SUCCESS;
+                }
+                if (!Vc7MmuLookupGpuVa(ext, callerPd, stEsc.MetaGpuVa, &physPage, &writeable)) {
                     return STATUS_ACCESS_DENIED;
                 }
-                {
+                inSeg1 = (physPage >= vramBase &&
+                          (physPage + 4096ULL) <= (vramBase + (ULONGLONG)ext->LocalVramBytes))
+                             ? TRUE : FALSE;
+                stEsc.Reserved = inSeg1 ? 1UL : 2UL;
+                if (opMode == 2UL) {
+                    /* BD-09: Lightweight residency probe (1 = Segment 1, 2 = Segment 2) */
+                } else if (inSeg1) {
                     volatile ULONG *dstTag = (volatile ULONG *)((UCHAR *)ext->LocalVramVirt + (SIZE_T)(physPage - vramBase));
-                    if (stEsc.Reserved == 1UL) {
+                    if (opMode == 1UL) {
                         if (!writeable) {
                             return STATUS_ACCESS_DENIED;
                         }
@@ -2561,6 +2594,20 @@ Vc7Escape(
                         stEsc.TagWords[1] = dstTag[1];
                         stEsc.TagWords[2] = dstTag[2];
                         stEsc.TagWords[3] = dstTag[3];
+                    }
+                } else if (opMode == 1UL) {
+                    NTSTATUS stCp;
+                    if (!writeable) {
+                        return STATUS_ACCESS_DENIED;
+                    }
+                    stCp = Vc7MmuCopyToGpuVa(ext, callerPd, stEsc.MetaGpuVa, stEsc.TagWords, sizeof(stEsc.TagWords));
+                    if (!NT_SUCCESS(stCp)) {
+                        return stCp;
+                    }
+                } else {
+                    NTSTATUS stCp = Vc7MmuCopyFromGpuVa(ext, callerPd, stEsc.MetaGpuVa, stEsc.TagWords, sizeof(stEsc.TagWords));
+                    if (!NT_SUCCESS(stCp)) {
+                        return stCp;
                     }
                 }
             }
@@ -2598,6 +2645,7 @@ Vc7Escape(
         (VOID)InterlockedExchange(&ext->MpoFlips, 0);
         (VOID)InterlockedExchange(&ext->MpoCheckCalls, 0);
         (VOID)InterlockedExchange(&ext->MpoCheckRejected, 0);
+        (VOID)InterlockedExchange(&ext->LastMpoRejectInfo, 0);
         (VOID)InterlockedExchange(&ext->HvsMpoPeakPlanes,
                                   InterlockedCompareExchange(&ext->HvsMpoActivePlanes, 0, 0));
         return STATUS_SUCCESS;
@@ -2702,10 +2750,12 @@ Vc7Escape(
     case Vc7EscapeQueryWddm2Telemetry: {
         PVC7_WDDM2_ESCAPE_PACKET w2;
         ULONG minLegacySize = (ULONG)FIELD_OFFSET(VC7_WDDM2_ESCAPE_PACKET, HsmClockHz);
+        BOOLEAN perProcCl;
         if (pEscape->PrivateDriverDataSize < minLegacySize) {
             return STATUS_BUFFER_TOO_SMALL;
         }
         w2 = (PVC7_WDDM2_ESCAPE_PACKET)pEscape->pPrivateDriverData;
+        perProcCl = (w2->Base.Param0 == 1UL) ? TRUE : FALSE;
         (VOID)Vc7FillEscapeTelemetry(ext, &w2->Base);
         w2->FullWddmActive      = ext->FullWddmMode ? 1UL : 0UL;
         w2->V3dCore0Ident0      = ext->V3dCore0Ident0;
@@ -2718,6 +2768,19 @@ Vc7Escape(
         w2->Node0TfuJobs        = (ULONGLONG)InterlockedCompareExchange64(&ext->Node0TfuJobs, 0, 0);
         w2->Node0CsdJobs        = (ULONGLONG)InterlockedCompareExchange64(&ext->Node0CsdJobs, 0, 0);
         w2->Node0ClJobs         = (ULONGLONG)InterlockedCompareExchange64(&ext->Node0ClJobs, 0, 0);
+        if (perProcCl && ext->FullWddmMode) {
+            HANDLE curPid = PsGetCurrentProcessId();
+            KIRQL mIrql;
+            KeAcquireSpinLock(&ext->MmuLock, &mIrql);
+            for (PLIST_ENTRY e = ext->ProcessList.Flink; e != &ext->ProcessList; e = e->Flink) {
+                PVC7_PROCESS_CTX pr = CONTAINING_RECORD(e, VC7_PROCESS_CTX, ListEntry);
+                if (pr->ProcessId == curPid) {
+                    w2->Node0ClJobs = (ULONGLONG)InterlockedCompareExchange64(&pr->Node0ClJobs, 0, 0);
+                    break;
+                }
+            }
+            KeReleaseSpinLock(&ext->MmuLock, mIrql);
+        }
         w2->Node0GdiJobs        = (ULONGLONG)InterlockedCompareExchange64(&ext->Node0GdiJobs, 0, 0);
         w2->Node0PagingOps      = (ULONGLONG)InterlockedCompareExchange64(&ext->Node0PagingOps, 0, 0);
         w2->OutomemSpillCount   = (ULONGLONG)InterlockedCompareExchange64(&ext->OutomemSpillCount, 0, 0);

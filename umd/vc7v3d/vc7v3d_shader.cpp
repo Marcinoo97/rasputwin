@@ -462,11 +462,39 @@ Vc7V3dDxbcToSpirv(
     return true;
 }
 
+extern "C" bool
+Vc7V3dSpirvUsesStorageImages(
+    const uint32_t *SpirvWords,
+    uint32_t WordCount
+)
+{
+    if (SpirvWords == nullptr || WordCount < 5u || SpirvWords[0] != 0x07230203u) {
+        return false;
+    }
+    uint32_t off = 5u;
+    while (off < WordCount) {
+        uint32_t w0 = SpirvWords[off];
+        uint32_t wc = w0 >> 16;
+        uint32_t op = w0 & 0xFFFFu;
+        if (wc == 0u || off + wc > WordCount) {
+            break;
+        }
+        /* SpvOpTypeImage (25): [0]=hdr, [1]=id, [2]=sampledType, [3]=dim, [4]=depth,
+         * [5]=arrayed, [6]=ms, [7]=sampled (2 = storage image / RWTexture / RWBuffer), [8]=format */
+        if (op == 25u && wc >= 9u && SpirvWords[off + 7u] == 2u) {
+            return true;
+        }
+        off += wc;
+    }
+    return false;
+}
+
 /* =========================================================================
  * NIR Lowering & V3D 7.1.6 Descriptor Remapping
  * ========================================================================= */
 
 struct Vc7StageMaps {
+    uint8_t ImageFormats[VC7_MAX_UAVS];
     uint8_t UboSlot[VC7_MAX_CBVS];
     uint8_t UboCount;
     uint8_t TexSlot[VC7_MAX_SRVS];
@@ -475,7 +503,68 @@ struct Vc7StageMaps {
     uint8_t SampCount;
     uint8_t SsboSlot[VC7_MAX_SSBOS];
     uint8_t SsboCount;
+    uint8_t ImgSlot[VC7_MAX_UAVS];
+    uint8_t ImgCount;
 };
+
+static enum pipe_format
+Vc7ToImagePipeFormat(VC7_PIXEL_FORMAT Fmt, const nir_intrinsic_instr *Intr)
+{
+    switch (Fmt) {
+    case VC7_FMT_B8G8R8A8_UNORM:
+    case VC7_FMT_B8G8R8X8_UNORM:
+    case VC7_FMT_R8G8B8A8_UNORM:     return PIPE_FORMAT_R8G8B8A8_UNORM;
+    case VC7_FMT_R8G8B8A8_SNORM:     return PIPE_FORMAT_R8G8B8A8_SNORM;
+    case VC7_FMT_R8G8B8A8_UINT:      return PIPE_FORMAT_R8G8B8A8_UINT;
+    case VC7_FMT_R8G8B8A8_SINT:      return PIPE_FORMAT_R8G8B8A8_SINT;
+    case VC7_FMT_R10G10B10A2_UNORM:  return PIPE_FORMAT_R10G10B10A2_UNORM;
+    case VC7_FMT_R10G10B10A2_UINT:   return PIPE_FORMAT_R10G10B10A2_UINT;
+    case VC7_FMT_R11G11B10_FLOAT:    return PIPE_FORMAT_R11G11B10_FLOAT;
+    case VC7_FMT_B5G6R5_UNORM:       return PIPE_FORMAT_B5G6R5_UNORM;
+    case VC7_FMT_B5G5R5A1_UNORM:     return PIPE_FORMAT_B5G5R5A1_UNORM;
+    case VC7_FMT_B4G4R4A4_UNORM:     return PIPE_FORMAT_B4G4R4A4_UNORM;
+    case VC7_FMT_R16G16B16A16_FLOAT: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+    case VC7_FMT_R16G16B16A16_UNORM: return PIPE_FORMAT_R16G16B16A16_UNORM;
+    case VC7_FMT_R16G16B16A16_SNORM: return PIPE_FORMAT_R16G16B16A16_SNORM;
+    case VC7_FMT_R16G16B16A16_UINT:  return PIPE_FORMAT_R16G16B16A16_UINT;
+    case VC7_FMT_R16G16B16A16_SINT:  return PIPE_FORMAT_R16G16B16A16_SINT;
+    case VC7_FMT_R32G32B32A32_FLOAT: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    case VC7_FMT_R32G32B32A32_UINT:  return PIPE_FORMAT_R32G32B32A32_UINT;
+    case VC7_FMT_R32G32B32A32_SINT:  return PIPE_FORMAT_R32G32B32A32_SINT;
+    case VC7_FMT_R32G32_FLOAT:       return PIPE_FORMAT_R32G32_FLOAT;
+    case VC7_FMT_R32G32_UINT:        return PIPE_FORMAT_R32G32_UINT;
+    case VC7_FMT_R32G32_SINT:        return PIPE_FORMAT_R32G32_SINT;
+    case VC7_FMT_R16G16_FLOAT:       return PIPE_FORMAT_R16G16_FLOAT;
+    case VC7_FMT_R16G16_UNORM:       return PIPE_FORMAT_R16G16_UNORM;
+    case VC7_FMT_R16G16_SNORM:       return PIPE_FORMAT_R16G16_SNORM;
+    case VC7_FMT_R16G16_UINT:        return PIPE_FORMAT_R16G16_UINT;
+    case VC7_FMT_R16G16_SINT:        return PIPE_FORMAT_R16G16_SINT;
+    case VC7_FMT_R32_FLOAT:          return PIPE_FORMAT_R32_FLOAT;
+    case VC7_FMT_R32_UINT:           return PIPE_FORMAT_R32_UINT;
+    case VC7_FMT_R32_SINT:           return PIPE_FORMAT_R32_SINT;
+    case VC7_FMT_R16_FLOAT:          return PIPE_FORMAT_R16_FLOAT;
+    case VC7_FMT_R16_UNORM:          return PIPE_FORMAT_R16_UNORM;
+    case VC7_FMT_R16_SNORM:          return PIPE_FORMAT_R16_SNORM;
+    case VC7_FMT_R16_UINT:           return PIPE_FORMAT_R16_UINT;
+    case VC7_FMT_R16_SINT:           return PIPE_FORMAT_R16_SINT;
+    case VC7_FMT_R8G8_UNORM:         return PIPE_FORMAT_R8G8_UNORM;
+    case VC7_FMT_R8G8_SNORM:         return PIPE_FORMAT_R8G8_SNORM;
+    case VC7_FMT_R8G8_UINT:          return PIPE_FORMAT_R8G8_UINT;
+    case VC7_FMT_R8G8_SINT:          return PIPE_FORMAT_R8G8_SINT;
+    case VC7_FMT_R8_UNORM:
+    case VC7_FMT_A8_UNORM:           return PIPE_FORMAT_R8_UNORM;
+    case VC7_FMT_R8_SNORM:           return PIPE_FORMAT_R8_SNORM;
+    case VC7_FMT_R8_UINT:            return PIPE_FORMAT_R8_UINT;
+    case VC7_FMT_R8_SINT:            return PIPE_FORMAT_R8_SINT;
+    default: {
+        nir_alu_type st   = Intr ? nir_intrinsic_src_type(Intr) : nir_type_float32;
+        nir_alu_type base = nir_alu_type_get_base_type(st);
+        if (base == nir_type_uint) return PIPE_FORMAT_R32G32B32A32_UINT;
+        if (base == nir_type_int)  return PIPE_FORMAT_R32G32B32A32_SINT;
+        return PIPE_FORMAT_R32G32B32A32_FLOAT;
+    }
+    }
+}
 
 static uint8_t
 AddSlotUnique(uint8_t *Map, uint8_t *Count, uint8_t MaxCount, uint8_t Slot)
@@ -592,6 +681,79 @@ LowerVc7DescriptorsInstr(nir_builder *b, nir_instr *instr, void *data)
             intr->intrinsic == nir_intrinsic_load_base_workgroup_id) {
             b->cursor = nir_before_instr(instr);
             nir_def_replace(&intr->def, nir_imm_zero(b, intr->def.num_components, intr->def.bit_size));
+            return true;
+        }
+        /* BD-08: Lower D3D11/SPIR-V RWTexture / RWBuffer image_deref_* intrinsics to V3D 7.1 TMU image ops */
+        if (intr->intrinsic == nir_intrinsic_image_deref_samples) {
+            b->cursor = nir_before_instr(instr);
+            nir_def_replace(&intr->def, nir_imm_int(b, 1));
+            return true;
+        }
+        if (intr->intrinsic == nir_intrinsic_image_deref_load ||
+            intr->intrinsic == nir_intrinsic_image_deref_store ||
+            intr->intrinsic == nir_intrinsic_image_deref_atomic ||
+            intr->intrinsic == nir_intrinsic_image_deref_atomic_swap ||
+            intr->intrinsic == nir_intrinsic_image_deref_size) {
+            nir_deref_instr *deref = nir_src_as_deref(intr->src[0]);
+            uint32_t baseIdx       = 0u;
+            uint32_t arrayElements = 1u;
+            while (deref && deref->deref_type != nir_deref_type_var) {
+                nir_deref_instr *parent = nir_deref_instr_parent(deref);
+                if (!parent) {
+                    break;
+                }
+                if (deref->deref_type == nir_deref_type_array && nir_src_is_const(deref->arr.index)) {
+                    baseIdx += nir_src_as_uint(deref->arr.index) * arrayElements;
+                }
+                if (glsl_type_is_array(parent->type)) {
+                    arrayElements *= glsl_get_length(parent->type);
+                }
+                deref = parent;
+            }
+            nir_variable *var = deref ? nir_deref_instr_get_variable(deref) : nullptr;
+            uint8_t slot = var
+                ? (uint8_t)BindingToD3dSlot(var->data.binding + baseIdx, VC7_BIND_UAV_BASE, VC7_MAX_UAVS)
+                : 0u;
+
+            b->cursor = nir_before_instr(instr);
+            if (intr->intrinsic == nir_intrinsic_image_deref_store) {
+                VC7_PIXEL_FORMAT boundFmt = (slot < VC7_MAX_UAVS)
+                    ? (VC7_PIXEL_FORMAT)maps->ImageFormats[slot]
+                    : VC7_FMT_UNKNOWN;
+                enum pipe_format curFmt = nir_intrinsic_format(intr);
+                bool isBgraStore = (boundFmt == VC7_FMT_B8G8R8A8_UNORM ||
+                                    boundFmt == VC7_FMT_B8G8R8X8_UNORM ||
+                                    curFmt == PIPE_FORMAT_B8G8R8A8_UNORM ||
+                                    curFmt == PIPE_FORMAT_B8G8R8X8_UNORM);
+                if (isBgraStore) {
+                    nir_def *val = intr->src[3].ssa;
+                    if (val->num_components >= 3u) {
+                        unsigned swiz[4] = { 2u, 1u, 0u, (val->num_components >= 4u) ? 3u : 0u };
+                        nir_def *swz = nir_swizzle(b, val, swiz, val->num_components);
+                        if (val->num_components >= 4u &&
+                            (boundFmt == VC7_FMT_B8G8R8X8_UNORM || curFmt == PIPE_FORMAT_B8G8R8X8_UNORM)) {
+                            swz = nir_vector_insert_imm(b, swz, nir_imm_float(b, 1.0f), 3u);
+                        }
+                        nir_src_rewrite(&intr->src[3], swz);
+                    }
+                    nir_intrinsic_set_format(intr, PIPE_FORMAT_R8G8B8A8_UNORM);
+                } else if (boundFmt == VC7_FMT_A8_UNORM) {
+                    nir_def *val = intr->src[3].ssa;
+                    if (val->num_components >= 4u) {
+                        unsigned swiz[4] = { 3u, 3u, 3u, 3u };
+                        nir_src_rewrite(&intr->src[3], nir_swizzle(b, val, swiz, val->num_components));
+                    }
+                    nir_intrinsic_set_format(intr, PIPE_FORMAT_R8_UNORM);
+                } else if (curFmt == PIPE_FORMAT_NONE) {
+                    nir_intrinsic_set_format(intr, Vc7ToImagePipeFormat(boundFmt, intr));
+                }
+            }
+
+            uint8_t imgIdx = AddSlotUnique(maps->ImgSlot, &maps->ImgCount, VC7_MAX_UAVS, slot);
+            if ((uint8_t)(imgIdx + 1u) > b->shader->info.num_images) {
+                b->shader->info.num_images = (uint8_t)(imgIdx + 1u);
+            }
+            nir_rewrite_image_intrinsic(intr, nir_imm_int(b, (int)imgIdx), nir_image_intrinsic_type_default);
             return true;
         }
     } else if (instr->type == nir_instr_type_tex) {
@@ -804,6 +966,7 @@ SpirvToPreparedNir(
     const char *EntryPoint,
     bool DualSourceBlend,
     uint8_t AlphaOnlyMask,
+    const uint8_t *ImageFormats,
     Vc7StageMaps *OutMaps,
     char *ErrBuf,
     size_t ErrBufSize
@@ -908,6 +1071,9 @@ SpirvToPreparedNir(
 
     /* Remap Vulkan descriptor bindings -> flat V3D indices */
     memset(OutMaps, 0, sizeof(*OutMaps));
+    if (ImageFormats != nullptr) {
+        memcpy(OutMaps->ImageFormats, ImageFormats, VC7_MAX_UAVS);
+    }
     nir_shader_instructions_pass(nir, LowerVc7DescriptorsInstr, nir_metadata_control_flow, OutMaps);
 
     /* Lower compute system values (SV_DispatchThreadID / SV_GroupID) with zero base offset,
@@ -1097,6 +1263,8 @@ CopyProgDataToBinary(
         OutBin->SampCount = Maps->SampCount;
         memcpy(OutBin->SsboSlotMap, Maps->SsboSlot, sizeof(OutBin->SsboSlotMap));
         OutBin->SsboCount = Maps->SsboCount;
+        memcpy(OutBin->ImgSlotMap, Maps->ImgSlot, sizeof(OutBin->ImgSlotMap));
+        OutBin->ImgCount = Maps->ImgCount;
     }
     return true;
 }
@@ -1222,7 +1390,7 @@ Vc7V3dCompileGraphicsSpirvEx(
 
     Vc7StageMaps vsMaps = {}, gsMaps = {}, fsMaps = {};
     nir_shader *vsNir = SpirvToPreparedNir(
-        Compiler->Compiler, VsSpirv, VsWords, MESA_SHADER_VERTEX, VsEntry, false, 0u, &vsMaps, ErrBuf, ErrBufSize);
+        Compiler->Compiler, VsSpirv, VsWords, MESA_SHADER_VERTEX, VsEntry, false, 0u, nullptr, &vsMaps, ErrBuf, ErrBufSize);
     if (!vsNir) {
         ReleaseSRWLockExclusive(&Compiler->Lock);
         return false;
@@ -1231,7 +1399,7 @@ Vc7V3dCompileGraphicsSpirvEx(
     nir_shader *gsNir = nullptr;
     if (hasGs) {
         gsNir = SpirvToPreparedNir(
-            Compiler->Compiler, GsSpirv, GsWords, MESA_SHADER_GEOMETRY, GsEntry, false, 0u, &gsMaps, ErrBuf, ErrBufSize);
+            Compiler->Compiler, GsSpirv, GsWords, MESA_SHADER_GEOMETRY, GsEntry, false, 0u, nullptr, &gsMaps, ErrBuf, ErrBufSize);
         if (!gsNir) {
             ralloc_free(vsNir);
             ReleaseSRWLockExclusive(&Compiler->Lock);
@@ -1240,7 +1408,8 @@ Vc7V3dCompileGraphicsSpirvEx(
     }
 
     nir_shader *fsNir = SpirvToPreparedNir(
-        Compiler->Compiler, FsSpirv, FsWords, MESA_SHADER_FRAGMENT, FsEntry, swBlend, alphaOnlyMask, &fsMaps, ErrBuf, ErrBufSize);
+        Compiler->Compiler, FsSpirv, FsWords, MESA_SHADER_FRAGMENT, FsEntry, swBlend, alphaOnlyMask,
+        Key ? Key->ImageFormats : nullptr, &fsMaps, ErrBuf, ErrBufSize);
     if (!fsNir) {
         if (gsNir) ralloc_free(gsNir);
         ralloc_free(vsNir);
@@ -1696,23 +1865,26 @@ Vc7V3dCompileGraphicsDxbc(
 }
 
 extern "C" bool
-Vc7V3dCompileComputeSpirv(
+Vc7V3dCompileComputeSpirvEx(
     PVC7_V3D_COMPILER Compiler,
     const uint32_t *CsSpirv, uint32_t CsWords, const char *CsEntry,
+    const VC7_CS_COMPILE_KEY *Key,
     VC7_COMPILED_COMPUTE *OutProg,
     char *ErrBuf,
     size_t ErrBufSize
 )
 {
     if (!Compiler || !CsSpirv || !OutProg) {
-        SetErr(ErrBuf, ErrBufSize, "Invalid arguments to Vc7V3dCompileComputeSpirv");
+        SetErr(ErrBuf, ErrBufSize, "Invalid arguments to Vc7V3dCompileComputeSpirvEx");
         return false;
     }
     memset(OutProg, 0, sizeof(*OutProg));
 
     AcquireSRWLockExclusive(&Compiler->Lock);
     Vc7StageMaps csMaps = {};
-    nir_shader *csNir = SpirvToPreparedNir(Compiler->Compiler, CsSpirv, CsWords, MESA_SHADER_COMPUTE, CsEntry, false, 0u, &csMaps, ErrBuf, ErrBufSize);
+    nir_shader *csNir = SpirvToPreparedNir(
+        Compiler->Compiler, CsSpirv, CsWords, MESA_SHADER_COMPUTE, CsEntry, false, 0u,
+        Key ? Key->ImageFormats : nullptr, &csMaps, ErrBuf, ErrBufSize);
     if (!csNir) {
         ReleaseSRWLockExclusive(&Compiler->Lock);
         return false;
@@ -1757,9 +1929,22 @@ Vc7V3dCompileComputeSpirv(
 }
 
 extern "C" bool
-Vc7V3dCompileComputeDxbc(
+Vc7V3dCompileComputeSpirv(
+    PVC7_V3D_COMPILER Compiler,
+    const uint32_t *CsSpirv, uint32_t CsWords, const char *CsEntry,
+    VC7_COMPILED_COMPUTE *OutProg,
+    char *ErrBuf,
+    size_t ErrBufSize
+)
+{
+    return Vc7V3dCompileComputeSpirvEx(Compiler, CsSpirv, CsWords, CsEntry, nullptr, OutProg, ErrBuf, ErrBufSize);
+}
+
+extern "C" bool
+Vc7V3dCompileComputeDxbcEx(
     PVC7_V3D_COMPILER Compiler,
     const void *CsDxbc, uint32_t CsDxbcSize,
+    const VC7_CS_COMPILE_KEY *Key,
     VC7_COMPILED_COMPUTE *OutProg,
     char *ErrBuf,
     size_t ErrBufSize
@@ -1770,9 +1955,21 @@ Vc7V3dCompileComputeDxbc(
     if (!Vc7V3dDxbcToSpirv(CsDxbc, CsDxbcSize, &csSpv, &csWords, ErrBuf, ErrBufSize)) {
         return false;
     }
-    bool ok = Vc7V3dCompileComputeSpirv(Compiler, csSpv, csWords, "main", OutProg, ErrBuf, ErrBufSize);
+    bool ok = Vc7V3dCompileComputeSpirvEx(Compiler, csSpv, csWords, "main", Key, OutProg, ErrBuf, ErrBufSize);
     free(csSpv);
     return ok;
+}
+
+extern "C" bool
+Vc7V3dCompileComputeDxbc(
+    PVC7_V3D_COMPILER Compiler,
+    const void *CsDxbc, uint32_t CsDxbcSize,
+    VC7_COMPILED_COMPUTE *OutProg,
+    char *ErrBuf,
+    size_t ErrBufSize
+)
+{
+    return Vc7V3dCompileComputeDxbcEx(Compiler, CsDxbc, CsDxbcSize, nullptr, OutProg, ErrBuf, ErrBufSize);
 }
 
 extern "C" bool
@@ -1791,7 +1988,7 @@ Vc7V3dValidateGeometrySpirv(
     Vc7StageMaps gsMaps = {};
     nir_shader *gsNir = SpirvToPreparedNir(
         Compiler->Compiler, GsSpirv, GsWords, MESA_SHADER_GEOMETRY, GsEntry, false, 0u,
-        &gsMaps, ErrBuf, ErrBufSize);
+        nullptr, &gsMaps, ErrBuf, ErrBufSize);
     if (!gsNir) {
         ReleaseSRWLockExclusive(&Compiler->Lock);
         return false;
@@ -1832,7 +2029,7 @@ Vc7V3dFreeBuffer(void *Ptr)
  * ========================================================================= */
 
 #define VC7_BLOB_MAGIC   0x42513756u /* 'V7QB' */
-#define VC7_BLOB_VERSION 4u
+#define VC7_BLOB_VERSION 5u
 
 struct Vc7BlobHeader {
     uint32_t Magic;
@@ -1997,7 +2194,7 @@ Vc7V3dDeserializeGraphics(const void *Blob, uint32_t Bytes, VC7_COMPILED_GRAPHIC
 }
 
 #define VC7_COMPUTE_BLOB_MAGIC   0x43513756u /* 'V7QC' */
-#define VC7_COMPUTE_BLOB_VERSION 3u
+#define VC7_COMPUTE_BLOB_VERSION 4u
 
 struct Vc7ComputeBlobHeader {
     uint32_t Magic;

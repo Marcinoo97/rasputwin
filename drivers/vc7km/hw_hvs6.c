@@ -1855,6 +1855,9 @@ Vc7HvsFillMpoTelemetry(
     Pkt->MpoFlips           = (ULONG)InterlockedCompareExchange(&Ext->MpoFlips, 0L, 0L);
     Pkt->MpoCheckCalls      = (ULONG)InterlockedCompareExchange(&Ext->MpoCheckCalls, 0L, 0L);
     Pkt->MpoCheckRejected   = (ULONG)InterlockedCompareExchange(&Ext->MpoCheckRejected, 0L, 0L);
+    if (Pkt->SubOp == Vc7MpoEscQueryTelemetry) {
+        Pkt->TestFailingPlane = (ULONG)InterlockedCompareExchange(&Ext->LastMpoRejectInfo, 0L, 0L);
+    }
     Pkt->ActiveLbmWords[0]  = Ext->Targets[0].ActiveLbmWords;
     Pkt->ActiveLbmWords[1]  = Ext->Targets[1].ActiveLbmWords;
     Pkt->ActiveUpmWords[0]  = Ext->Targets[0].ActiveUpmWords;
@@ -2050,146 +2053,174 @@ Vc7Hvs6EscapeMpoTest(
         }
 
         rgbBytes = ((SIZE_T)dstW * (SIZE_T)dstH * 4ULL + 4095ULL) & ~4095ULL;
-        yuvVirt  = Vc7AllocContiguous40Bit(yuvBytes, MmWriteCombined, &yuvPhys);
-        rgbVirt  = Vc7AllocContiguous40Bit(rgbBytes, MmWriteCombined, &rgbPhys);
-        if (yuvVirt == NULL || rgbVirt == NULL) {
-            if (yuvVirt != NULL) { MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined); }
-            if (rgbVirt != NULL) { MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined); }
-            return STATUS_INSUFFICIENT_RESOURCES;
-        }
-
-        /* Fill deterministic test pattern + premultiplied alpha RGB border cutout */
-        if (fmtCase == 4UL) {
-            PULONG p10 = (PULONG)yuvVirt;
-            ULONG strideDW = yPitch / 4UL;
-            for (ULONG y = 0UL; y < srcH; y++) {
-                for (ULONG x = 0UL; x < srcW; x++) {
-                    /* [9:0]=R, [19:10]=G, [29:20]=B, [31:30]=A */
-                    p10[(SIZE_T)y * strideDW + x] = (3UL << 30) | (768UL << 20) | (512UL << 10) | 256UL;
-                }
-            }
-        } else {
-            RtlFillMemory(yuvVirt, yuvBytes, 0x80);
-            if (fmtCase == 2UL && uvOff <= yuvBytes) {
-                RtlFillMemory(yuvVirt, uvOff, 0x20);
-            }
-        }
         {
-            PULONG px = (PULONG)rgbVirt;
-            for (ULONG y = 0UL; y < dstH; y++) {
-                for (ULONG x = 0UL; x < dstW; x++) {
-                    BOOLEAN border = (x < 16UL || x >= (dstW - 16UL) || y < 16UL || y >= (dstH - 16UL));
-                    px[(SIZE_T)y * dstW + x] = border ? 0xC00060C0UL : 0x00000000UL;
-                }
-            }
-        }
-        __dsb(_ARM64_BARRIER_SY);
-
-        RtlZeroMemory(planes, sizeof(planes));
-        /* Layer 0 (top): Per-pixel alpha RGBA cutout overlay */
-        planes[0].Enabled        = TRUE;
-        planes[0].LayerIndex     = 0UL;
-        planes[0].PhysAddrY      = (ULONGLONG)rgbPhys.QuadPart;
-        planes[0].PitchY         = dstW * 4UL;
-        planes[0].SurfWidth      = dstW;
-        planes[0].SurfHeight     = dstH;
-        planes[0].DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
-        planes[0].TilingMode     = VC7_TILING_RASTER;
-        planes[0].SrcRect.right  = (LONG)dstW;
-        planes[0].SrcRect.bottom = (LONG)dstH;
-        planes[0].DstRect.left   = (LONG)((targetW - dstW) / 2UL);
-        planes[0].DstRect.top    = (LONG)((targetH - dstH) / 2UL);
-        planes[0].DstRect.right  = planes[0].DstRect.left + (LONG)dstW;
-        planes[0].DstRect.bottom = planes[0].DstRect.top + (LONG)dstH;
-        planes[0].AlphaBlend     = TRUE;
-
-        /* Layer 1 (underlay): YUV or RGB10A2 video/HDR plane */
-        planes[1].Enabled        = TRUE;
-        planes[1].LayerIndex     = 1UL;
-        planes[1].PhysAddrY      = (ULONGLONG)yuvPhys.QuadPart;
-        planes[1].PhysAddrUV     = (fmtCase == 4UL) ? 0ULL : ((ULONGLONG)yuvPhys.QuadPart + (ULONGLONG)uvOff);
-        planes[1].PitchY         = yPitch;
-        planes[1].PitchUV        = uvPitch;
-        planes[1].SurfWidth      = srcW;
-        planes[1].SurfHeight     = srcH;
-        planes[1].DxgiFormat     = (fmtCase == 4UL)
-                                       ? VC7_DXGI_FMT_R10G10B10A2_UNORM
-                                       : ((fmtCase == 2UL || fmtCase == 3UL) ? VC7_DXGI_FMT_P010 : VC7_DXGI_FMT_NV12);
-        planes[1].TilingMode     = (fmtCase == 1UL || fmtCase == 2UL) ? VC7_TILING_SAND128 : VC7_TILING_RASTER;
-        planes[1].IsP030         = (fmtCase == 2UL) ? TRUE : FALSE;
-        planes[1].SrcRect.right  = (LONG)srcW;
-        planes[1].SrcRect.bottom = (LONG)srcH;
-        planes[1].DstRect        = planes[0].DstRect;
-        planes[1].AlphaBlend     = FALSE;
-        planes[1].CscSlot        = (fmtCase == 4UL) ? 0UL : cscSlot;
-
-        supported = Vc7Hvs6CheckMpoBudget(Ext, tid, planes, 2UL, &failIdx);
-        MpoPkt->TestSupported    = supported ? 1UL : 0UL;
-        MpoPkt->TestFailingPlane = failIdx;
-
-        if (supported) {
-            ULONG hd0, hd1;
+            BOOLEAN borrowedReserve = FALSE;
             Vc7AcquireModeLock(Ext);
-            KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
-            savedMpoActive = Ext->Sources[sid].MpoActive;
-            RtlCopyMemory(savedPlanes, Ext->Sources[sid].MpoPlanes, sizeof(savedPlanes));
-            RtlZeroMemory(Ext->Sources[sid].MpoPlanes, sizeof(Ext->Sources[sid].MpoPlanes));
-            Ext->Sources[sid].MpoPlanes[0] = planes[0];
-            Ext->Sources[sid].MpoPlanes[1] = planes[1];
-            Ext->Sources[sid].MpoActive    = TRUE;
-            KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
-
-            vs0 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
-            hd0 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
-            Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, FALSE);
-            (VOID)InterlockedIncrement(&Ext->MpoFlips);
-
-            /* Let HVS6 scan out >= 2..3 complete hardware frames (~48 ms at 60 Hz) */
-            {
-                LARGE_INTEGER delay;
-                delay.QuadPart = -480000LL;
-                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
-            }
-            vs1 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
-            hd1 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
-
-            MpoPkt->TestPlanesActive = (ULONG)InterlockedCompareExchange(&Ext->HvsMpoActivePlanes, 0L, 0L);
-            {
-                ULONG vsDelta = (vs1 >= vs0) ? (ULONG)(vs1 - vs0) : 0UL;
-                ULONG hdDelta = hd1 - hd0; /* Hardware HDMI frame counter increments even when VidSch masks PV_INTEN */
-                MpoPkt->TestVsyncDelta = (hdDelta > vsDelta && hdDelta < 1000UL) ? hdDelta : vsDelta;
-            }
-            {
-                ULONG slotIdx = Ext->Targets[tid].LastLptrsSlot % VC7_DLIST_RING_SLOTS;
-                MpoPkt->TestDlistWords  = Ext->Targets[tid].SlotWordCount[slotIdx];
-                MpoPkt->TestCtxWordMask = Ext->Targets[tid].SlotCtxWordMask[slotIdx];
-            }
-
-            /* Restore original desktop scanout cleanly BEFORE freeing temporary buffers.
-             * Preserve Layer 0 if DWM concurrently flipped a newer surface during the test window. */
-            KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
-            if (Ext->Sources[sid].MpoPlanes[0].PhysAddrY == (ULONGLONG)rgbPhys.QuadPart) {
-                Ext->Sources[sid].MpoActive = savedMpoActive;
-                RtlCopyMemory(Ext->Sources[sid].MpoPlanes, savedPlanes, sizeof(savedPlanes));
+            if (Ext->FullWddmMode &&
+                Ext->Sources[0].PrimarySurface.PhysAddr != 0ULL &&
+                Ext->Sources[0].ScanoutVirt != NULL &&
+                Ext->Sources[0].ScanoutPhys.QuadPart != 0LL &&
+                (yuvBytes + rgbBytes) <= Ext->Sources[0].ScanoutAllocBytes) {
+                /* Reuse idle WDDM GOP/BSOD reserve buffer under ModeLock to avoid 64x
+                 * MmAllocateContiguousMemorySpecifyCache cross-CPU TLBI/DC CIVAC stalls! */
+                borrowedReserve  = TRUE;
+                yuvVirt          = Ext->Sources[0].ScanoutVirt;
+                yuvPhys          = Ext->Sources[0].ScanoutPhys;
+                rgbVirt          = (PUCHAR)Ext->Sources[0].ScanoutVirt + yuvBytes;
+                rgbPhys.QuadPart = Ext->Sources[0].ScanoutPhys.QuadPart + (LONGLONG)yuvBytes;
             } else {
-                Ext->Sources[sid].MpoPlanes[1] = savedPlanes[1];
-                if (!savedMpoActive && !Ext->Sources[sid].MpoPlanes[0].Enabled) {
-                    Ext->Sources[sid].MpoActive = FALSE;
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                yuvVirt = Vc7AllocContiguous40Bit(yuvBytes, MmWriteCombined, &yuvPhys);
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                rgbVirt = Vc7AllocContiguous40Bit(rgbBytes, MmWriteCombined, &rgbPhys);
+                if (yuvVirt == NULL || rgbVirt == NULL) {
+                    if (yuvVirt != NULL) { MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined); }
+                    if (rgbVirt != NULL) { MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined); }
+                    Vc7ReleaseModeLock(Ext);
+                    return STATUS_INSUFFICIENT_RESOURCES;
                 }
             }
-            KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
-            Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, !Ext->Sources[sid].Visible);
+
+            /* Fill deterministic test pattern + premultiplied alpha RGB border cutout */
+            if (fmtCase == 4UL) {
+                PULONG p10 = (PULONG)yuvVirt;
+                ULONG strideDW = yPitch / 4UL;
+                for (ULONG y = 0UL; y < srcH; y++) {
+                    for (ULONG x = 0UL; x < srcW; x++) {
+                        /* [9:0]=R, [19:10]=G, [29:20]=B, [31:30]=A */
+                        p10[(SIZE_T)y * strideDW + x] = (3UL << 30) | (768UL << 20) | (512UL << 10) | 256UL;
+                    }
+                }
+            } else {
+                RtlFillMemory(yuvVirt, yuvBytes, 0x80);
+                if (fmtCase == 2UL && uvOff <= yuvBytes) {
+                    RtlFillMemory(yuvVirt, uvOff, 0x20);
+                }
+            }
             {
-                /* Wait 2 hardware frames (~36 ms) so HVS6 latches restored desktop dlist before freeing buffers */
-                LARGE_INTEGER settle;
-                settle.QuadPart = -360000LL;
-                (VOID)KeDelayExecutionThread(KernelMode, FALSE, &settle);
+                PULONG px = (PULONG)rgbVirt;
+                for (ULONG y = 0UL; y < dstH; y++) {
+                    for (ULONG x = 0UL; x < dstW; x++) {
+                        BOOLEAN border = (x < 16UL || x >= (dstW - 16UL) || y < 16UL || y >= (dstH - 16UL));
+                        px[(SIZE_T)y * dstW + x] = border ? 0xC00060C0UL : 0x00000000UL;
+                    }
+                }
+            }
+            __dsb(_ARM64_BARRIER_SY);
+
+            RtlZeroMemory(planes, sizeof(planes));
+            /* Layer 0 (top): Per-pixel alpha RGBA cutout overlay */
+            planes[0].Enabled        = TRUE;
+            planes[0].LayerIndex     = 0UL;
+            planes[0].PhysAddrY      = (ULONGLONG)rgbPhys.QuadPart;
+            planes[0].PitchY         = dstW * 4UL;
+            planes[0].SurfWidth      = dstW;
+            planes[0].SurfHeight     = dstH;
+            planes[0].DxgiFormat     = VC7_DXGI_FMT_B8G8R8A8_UNORM;
+            planes[0].TilingMode     = VC7_TILING_RASTER;
+            planes[0].SrcRect.right  = (LONG)dstW;
+            planes[0].SrcRect.bottom = (LONG)dstH;
+            planes[0].DstRect.left   = (LONG)((targetW - dstW) / 2UL);
+            planes[0].DstRect.top    = (LONG)((targetH - dstH) / 2UL);
+            planes[0].DstRect.right  = planes[0].DstRect.left + (LONG)dstW;
+            planes[0].DstRect.bottom = planes[0].DstRect.top + (LONG)dstH;
+            planes[0].AlphaBlend     = TRUE;
+
+            /* Layer 1 (underlay): YUV or RGB10A2 video/HDR plane */
+            planes[1].Enabled        = TRUE;
+            planes[1].LayerIndex     = 1UL;
+            planes[1].PhysAddrY      = (ULONGLONG)yuvPhys.QuadPart;
+            planes[1].PhysAddrUV     = (fmtCase == 4UL) ? 0ULL : ((ULONGLONG)yuvPhys.QuadPart + (ULONGLONG)uvOff);
+            planes[1].PitchY         = yPitch;
+            planes[1].PitchUV        = uvPitch;
+            planes[1].SurfWidth      = srcW;
+            planes[1].SurfHeight     = srcH;
+            planes[1].DxgiFormat     = (fmtCase == 4UL)
+                                           ? VC7_DXGI_FMT_R10G10B10A2_UNORM
+                                           : ((fmtCase == 2UL || fmtCase == 3UL) ? VC7_DXGI_FMT_P010 : VC7_DXGI_FMT_NV12);
+            planes[1].TilingMode     = (fmtCase == 1UL || fmtCase == 2UL) ? VC7_TILING_SAND128 : VC7_TILING_RASTER;
+            planes[1].IsP030         = (fmtCase == 2UL) ? TRUE : FALSE;
+            planes[1].SrcRect.right  = (LONG)srcW;
+            planes[1].SrcRect.bottom = (LONG)srcH;
+            planes[1].DstRect        = planes[0].DstRect;
+            planes[1].AlphaBlend     = FALSE;
+            planes[1].CscSlot        = (fmtCase == 4UL) ? 0UL : cscSlot;
+
+            supported = Vc7Hvs6CheckMpoBudget(Ext, tid, planes, 2UL, &failIdx);
+            MpoPkt->TestSupported    = supported ? 1UL : 0UL;
+            MpoPkt->TestFailingPlane = failIdx;
+
+            if (supported) {
+                ULONG hd0, hd1;
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+                savedMpoActive = Ext->Sources[sid].MpoActive;
+                RtlCopyMemory(savedPlanes, Ext->Sources[sid].MpoPlanes, sizeof(savedPlanes));
+                RtlZeroMemory(Ext->Sources[sid].MpoPlanes, sizeof(Ext->Sources[sid].MpoPlanes));
+                Ext->Sources[sid].MpoPlanes[0] = planes[0];
+                Ext->Sources[sid].MpoPlanes[1] = planes[1];
+                Ext->Sources[sid].MpoActive    = TRUE;
+                KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+
+                vs0 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
+                hd0 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, FALSE);
+                (VOID)InterlockedIncrement(&Ext->MpoFlips);
+
+                /* Let HVS6 scan out >= 2..3 complete hardware frames (~48 ms at 60 Hz) */
+                {
+                    LARGE_INTEGER delay;
+                    delay.QuadPart = -480000LL;
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &delay);
+                }
+                vs1 = InterlockedCompareExchange64(&Ext->VsyncCount[tid], 0LL, 0LL);
+                hd1 = Vc7MmioRead32(Ext, Vc7MmioMaiHd, HD_FRAME_COUNT(tid));
+
+                MpoPkt->TestPlanesActive = (ULONG)InterlockedCompareExchange(&Ext->HvsMpoActivePlanes, 0L, 0L);
+                {
+                    ULONG vsDelta = (vs1 >= vs0) ? (ULONG)(vs1 - vs0) : 0UL;
+                    ULONG hdDelta = hd1 - hd0; /* Hardware HDMI frame counter increments even when VidSch masks PV_INTEN */
+                    MpoPkt->TestVsyncDelta = (hdDelta > vsDelta && hdDelta < 1000UL) ? hdDelta : vsDelta;
+                }
+                {
+                    ULONG slotIdx = Ext->Targets[tid].LastLptrsSlot % VC7_DLIST_RING_SLOTS;
+                    MpoPkt->TestDlistWords  = Ext->Targets[tid].SlotWordCount[slotIdx];
+                    MpoPkt->TestCtxWordMask = Ext->Targets[tid].SlotCtxWordMask[slotIdx];
+                }
+
+                /* Restore original desktop scanout cleanly BEFORE releasing reserve / freeing buffers.
+                 * Preserve Layer 0 if DWM concurrently flipped a newer surface during the test window. */
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                KeAcquireSpinLock(&Ext->HvsLock, &oldIrql);
+                if (Ext->Sources[sid].MpoPlanes[0].PhysAddrY == (ULONGLONG)rgbPhys.QuadPart) {
+                    Ext->Sources[sid].MpoActive = savedMpoActive;
+                    RtlCopyMemory(Ext->Sources[sid].MpoPlanes, savedPlanes, sizeof(savedPlanes));
+                } else {
+                    Ext->Sources[sid].MpoPlanes[1] = savedPlanes[1];
+                    if (!savedMpoActive && !Ext->Sources[sid].MpoPlanes[0].Enabled) {
+                        Ext->Sources[sid].MpoActive = FALSE;
+                    }
+                }
+                KeReleaseSpinLock(&Ext->HvsLock, oldIrql);
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                Vc7Hvs6UpdateChannelPlanes(Ext, tid, sid, !Ext->Sources[sid].Visible);
+                {
+                    /* Wait 2 hardware frames (~36 ms) so HVS6 latches restored desktop dlist before freeing buffers */
+                    LARGE_INTEGER settle;
+                    settle.QuadPart = -360000LL;
+                    (VOID)KeDelayExecutionThread(KernelMode, FALSE, &settle);
+                }
+            }
+
+            if (!borrowedReserve) {
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined);
+                for (ULONG sp = 0UL; sp < 512UL && InterlockedCompareExchange(&Ext->InDxgkDpc, 0L, 0L) != 0L; sp++) { __yield(); }
+                MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined);
             }
             Vc7ReleaseModeLock(Ext);
         }
-
-        MmFreeContiguousMemorySpecifyCache(rgbVirt, rgbBytes, MmWriteCombined);
-        MmFreeContiguousMemorySpecifyCache(yuvVirt, yuvBytes, MmWriteCombined);
 
         Vc7HvsFillMpoTelemetry(Ext, MpoPkt);
         return STATUS_SUCCESS;

@@ -265,10 +265,12 @@ static void CreateGraphicsShaderCommon(
         }
     }
 
-    sh->SpirvWords     = spirvWords;
-    sh->SpirvWordCount = wordCount;
-    sh->StageKeyValid  = TRUE;
-    sh->Valid          = TRUE;
+    sh->SpirvWords         = spirvWords;
+    sh->SpirvWordCount     = wordCount;
+    sh->StageKeyValid      = TRUE;
+    sh->UsesTypedUavImages = (Stage == Vc7ShaderStagePixel &&
+                              Vc7V3dSpirvUsesStorageImages(spirvWords, wordCount)) ? TRUE : FALSE;
+    sh->Valid              = TRUE;
 }
 
 static void SetStageConstantBuffersCommon(
@@ -725,8 +727,24 @@ extern "C" VOID APIENTRY Vc7CreateComputeShader(
     }
 
     char errBuf[256] = { 0 };
-    sh->CompiledCompute = Vc7UmdShaderCacheGetOrCompileCompute(
-        dev, sh->DxbcBytes, sh->DxbcSize, errBuf, sizeof(errBuf));
+    if (!Vc7UmdShaderCacheGetOrTranslateDxbc(
+            &dev->ShaderCache, 0x53433756u,
+            sh->DxbcBytes, sh->DxbcSize,
+            &sh->StageKey, &sh->SpirvWords, &sh->SpirvWordCount,
+            errBuf, sizeof(errBuf))) {
+        Vc7V3dFreeBuffer(sh->DxbcBytes);
+        sh->DxbcBytes = NULL;
+        sh->DxbcSize  = 0u;
+        Vc7UmdSetError(dev, E_INVALIDARG);
+        return;
+    }
+    sh->StageKeyValid      = TRUE;
+    sh->UsesTypedUavImages = Vc7V3dSpirvUsesStorageImages(sh->SpirvWords, sh->SpirvWordCount)
+                                 ? TRUE : FALSE;
+
+    sh->CompiledCompute = Vc7UmdShaderCacheGetOrCompileComputeEx(
+        dev, &sh->StageKey, sh->DxbcBytes, sh->DxbcSize,
+        sh->SpirvWords, sh->SpirvWordCount, NULL, errBuf, sizeof(errBuf));
     if (!sh->CompiledCompute) {
         Vc7V3dFreeBuffer(sh->DxbcBytes);
         sh->DxbcBytes = NULL;
@@ -735,6 +753,7 @@ extern "C" VOID APIENTRY Vc7CreateComputeShader(
         return;
     }
 
+    sh->LastCompiledCompute = sh->CompiledCompute;
     sh->Valid = TRUE;
 }
 
@@ -772,9 +791,12 @@ extern "C" VOID APIENTRY Vc7DestroyShader(D3D10DDI_HDEVICE hDevice, D3D10DDI_HSH
         sh->DxbcBytes = NULL;
         sh->DxbcSize  = 0u;
     }
-    sh->CompiledCompute = NULL;
-    sh->Valid           = FALSE;
-    sh->Magic           = 0u;
+    sh->SpirvWords          = NULL;
+    sh->SpirvWordCount      = 0u;
+    sh->CompiledCompute     = NULL;
+    sh->LastCompiledCompute = NULL;
+    sh->Valid               = FALSE;
+    sh->Magic               = 0u;
 }
 
 /* =========================================================================
@@ -1808,14 +1830,15 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets11(
     _In_reads_(NumUAVs) CONST UINT *pUAVInitialCounts,
     UINT UAVIndex, UINT NumUAVs, UINT UAVFirsttoSet, UINT UAVNumberUpdated)
 {
-    (void)pUAVInitialCounts; (void)UAVFirsttoSet; (void)UAVNumberUpdated;
+    (void)pUAVInitialCounts;
     VC7_UMD_DEVICE *dev = (VC7_UMD_DEVICE *)hDevice.pDrvPrivate;
     if (!dev || dev->Magic != VC7_UMD_DEVICE_MAGIC) {
         return;
     }
 
-    BOOL changed = FALSE;
-    UINT boundRtvs = (NumRTVs < VC7_UMD_MAX_RTVS) ? NumRTVs : VC7_UMD_MAX_RTVS;
+    BOOL changed    = FALSE;
+    BOOL uavChanged = FALSE;
+    UINT boundRtvs  = (NumRTVs < VC7_UMD_MAX_RTVS) ? NumRTVs : VC7_UMD_MAX_RTVS;
     if (dev->State.NumRtvs != boundRtvs) {
         dev->State.NumRtvs = boundRtvs;
         changed = TRUE;
@@ -1850,6 +1873,20 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets11(
         changed = TRUE;
     }
 
+    if (UAVNumberUpdated > 0u) {
+        UINT rangeEnd = UAVFirsttoSet + UAVNumberUpdated;
+        if (rangeEnd > VC7_UMD_MAX_UAV_SLOTS) {
+            rangeEnd = VC7_UMD_MAX_UAV_SLOTS;
+        }
+        for (UINT slot = UAVFirsttoSet; slot < rangeEnd; ++slot) {
+            if (slot < UAVIndex || slot >= (UAVIndex + NumUAVs)) {
+                if (dev->State.OmUavs[slot] != NULL) {
+                    dev->State.OmUavs[slot] = NULL;
+                    uavChanged = TRUE;
+                }
+            }
+        }
+    }
     for (UINT i = 0u; i < NumUAVs; ++i) {
         UINT slot = UAVIndex + i;
         if (slot >= VC7_UMD_MAX_UAV_SLOTS) {
@@ -1861,12 +1898,15 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets11(
         }
         if (dev->State.OmUavs[slot] != uav) {
             dev->State.OmUavs[slot] = uav;
-            changed = TRUE;
+            uavChanged = TRUE;
         }
     }
 
     if (changed) {
         dev->DirtyFlags |= VC7_DIRTY_RT;
+    }
+    if (uavChanged) {
+        dev->DirtyFlags |= (VC7_DIRTY_RT | VC7_DIRTY_UAV);
     }
 }
 
@@ -1875,7 +1915,8 @@ extern "C" VOID APIENTRY Vc7SetRenderTargets10(
     _In_reads_(NumRTVs) CONST D3D10DDI_HRENDERTARGETVIEW *phRTVs,
     UINT NumRTVs, UINT ClearSlots, D3D10DDI_HDEPTHSTENCILVIEW hDSV)
 {
-    Vc7SetRenderTargets11(hDevice, phRTVs, NumRTVs, ClearSlots, hDSV, NULL, NULL, 0u, 0u, 0u, 0u);
+    Vc7SetRenderTargets11(hDevice, phRTVs, NumRTVs, ClearSlots, hDSV,
+                          NULL, NULL, 0u, 0u, 0u, VC7_UMD_MAX_UAV_SLOTS);
 }
 
 extern "C" VOID APIENTRY Vc7SetBlendState(

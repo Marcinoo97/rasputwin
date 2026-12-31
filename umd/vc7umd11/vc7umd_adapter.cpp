@@ -77,6 +77,7 @@ extern "C" HRESULT APIENTRY Vc7GetSupportedVersions(
     _Out_writes_opt_(*puEntries) UINT64 *pSupportedDDIInterfaceVersions)
 {
     static const UINT64 kSupportedVersions[] = {
+        D3DWDDM2_3_DDI_SUPPORTED,
         D3DWDDM2_2_DDI_SUPPORTED,
         D3DWDDM2_0_DDI_SUPPORTED,
         D3D11_1_DDI_SUPPORTED,
@@ -139,7 +140,8 @@ extern "C" HRESULT APIENTRY Vc7GetCaps(
          * d3d11.dll hands native SM 4.0 SHDR + ISGN/OSGN tokens to our dxbc-spirv
          * pipeline, and advertise SM 4.x compute + raw/structured buffers via V3D CSD.
          */
-        caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X;
+        caps->Caps = D3D11DDICAPS_SHADER_COMPUTE_PLUS_RAW_AND_STRUCTURED_BUFFERS_IN_SHADER_4_X |
+                     D3D11DDICAPS_SHADER_TYPED_UAV_LOAD_ADDITIONAL_FORMATS;
         return S_OK;
     }
 

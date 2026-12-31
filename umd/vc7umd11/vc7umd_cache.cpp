@@ -1012,15 +1012,19 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileGraphics(
         Dev, VsDxbc, VsDxbcSize, NULL, 0u, FsDxbc, FsDxbcSize, Key, ErrBuf, ErrBufSize);
 }
 
-extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
+extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileComputeEx(
     VC7_UMD_DEVICE *Dev,
+    const VC7_BLAKE3_HASH *CsStageKey,
     const VOID *CsDxbc,
     UINT32 CsDxbcSize,
+    const UINT32 *CsSpirv,
+    UINT32 CsSpirvWords,
+    const VC7_CS_COMPILE_KEY *Key,
     char *ErrBuf,
     SIZE_T ErrBufSize)
 {
     if (!Dev || !Dev->Adapter || !CsDxbc || CsDxbcSize == 0) {
-        SetErr(ErrBuf, ErrBufSize, "Invalid argument to GetOrCompileCompute");
+        SetErr(ErrBuf, ErrBufSize, "Invalid argument to GetOrCompileComputeEx");
         return NULL;
     }
 
@@ -1030,18 +1034,20 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
         UINT32 csTag = 0x53433756u; /* 'V7CS' */
         UINT32 pgTag = 0x50433756u; /* 'V7CP' */
 
-        Blake3Hasher hc;
-        HasherInit(&hc);
-        HasherUpdate(&hc, cache->BuildSalt, sizeof(cache->BuildSalt));
-        HasherUpdate(&hc, &csTag, sizeof(csTag));
-        HasherUpdate(&hc, CsDxbc, CsDxbcSize);
-        HasherFinalize(&hc, &csStageKey);
+        if (CsStageKey) {
+            csStageKey = *CsStageKey;
+        } else {
+            Vc7UmdShaderCacheComputeStageKey(cache, csTag, CsDxbc, CsDxbcSize, &csStageKey);
+        }
 
         Blake3Hasher hp;
         HasherInit(&hp);
         HasherUpdate(&hp, cache->BuildSalt, sizeof(cache->BuildSalt));
         HasherUpdate(&hp, &pgTag, sizeof(pgTag));
         HasherUpdate(&hp, csStageKey.Bytes, sizeof(csStageKey.Bytes));
+        if (Key != NULL) {
+            HasherUpdate(&hp, Key->ImageFormats, sizeof(Key->ImageFormats));
+        }
         HasherFinalize(&hp, &progKey);
     }
 
@@ -1092,10 +1098,11 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
     }
 
     if (!fromRuntimeCache && !fromAdapterCache) {
-        const UINT32 *csSpirv = NULL;
-        UINT32 csWords = 0;
+        const UINT32 *csSpirv = (CsSpirv && CsSpirvWords > 0u) ? CsSpirv : NULL;
+        UINT32 csWords        = csSpirv ? CsSpirvWords : 0u;
         VC7_BLAKE3_HASH tmpKey;
-        if (!Vc7UmdShaderCacheGetOrTranslateDxbc(cache, 0x53433756u, CsDxbc, CsDxbcSize,
+        if (!csSpirv &&
+            !Vc7UmdShaderCacheGetOrTranslateDxbc(cache, 0x53433756u, CsDxbc, CsDxbcSize,
                                                  &tmpKey, &csSpirv, &csWords, ErrBuf, ErrBufSize)) {
             return NULL;
         }
@@ -1107,8 +1114,8 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
         }
 
         AcquireSRWLockExclusive(&Dev->Adapter->CompilerLock);
-        bool ok = Vc7V3dCompileComputeSpirv(comp, csSpirv, csWords, "main",
-                                            &prog, ErrBuf, ErrBufSize);
+        bool ok = Vc7V3dCompileComputeSpirvEx(comp, csSpirv, csWords, "main", Key,
+                                              &prog, ErrBuf, ErrBufSize);
         ReleaseSRWLockExclusive(&Dev->Adapter->CompilerLock);
         if (!ok) {
             return NULL;
@@ -1164,6 +1171,17 @@ extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
         InterlockedIncrement64((volatile LONG64 *)&cache->Stats.ProgMisses);
     }
     return newEntry;
+}
+
+extern "C" const VC7_PROG_CACHE_ENTRY *Vc7UmdShaderCacheGetOrCompileCompute(
+    VC7_UMD_DEVICE *Dev,
+    const VOID *CsDxbc,
+    UINT32 CsDxbcSize,
+    char *ErrBuf,
+    SIZE_T ErrBufSize)
+{
+    return Vc7UmdShaderCacheGetOrCompileComputeEx(
+        Dev, NULL, CsDxbc, CsDxbcSize, NULL, 0u, NULL, ErrBuf, ErrBufSize);
 }
 
 /* =========================================================================
