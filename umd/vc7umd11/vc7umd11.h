@@ -326,6 +326,7 @@ typedef struct _VC7_UMD_RESOURCE {
     UINT32                 RuntimeSandUvOffBytes;   /* BD-04: Active SAND128 chroma offset in swapchain BO */
     UINT32                 RuntimeSandWriteSeq;
     BOOL                   RuntimeSand128Active;    /* BD-04: Swapchain BO currently holds deferred SAND128 */
+    BOOL                   LinearBoStaleFromUif;    /* VLC/MPV: ShadowUifBo holds latest YUV, linear Bo deferred */
     BOOL                   Yuy2ScanoutDirty;        /* BD-06: YUY2 MPO co-located NV12 scanout needs unpack */
     BOOL                   IsHevcDpb;
     UINT32                 HevcAllocSlot;
@@ -1445,6 +1446,10 @@ BOOL Vc7UmdSyncSharedSandRuntimeTag(
     VC7_UMD_RESOURCE *Res);
 
 HRESULT Vc7UmdSyncYuy2MpoScanout(
+    VC7_UMD_DEVICE *Dev,
+    VC7_UMD_RESOURCE *Res);
+
+HRESULT Vc7UmdSyncStaleLinearYuvFromUif(
     VC7_UMD_DEVICE *Dev,
     VC7_UMD_RESOURCE *Res);
 

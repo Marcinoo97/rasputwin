@@ -327,6 +327,7 @@ static HRESULT __stdcall Vc7DxgiRotateResourceIdentities(DXGI_DDI_ARG_ROTATE_RES
         dst->RuntimeSandUvOffBytes   = src->RuntimeSandUvOffBytes;
         dst->RuntimeSandWriteSeq     = src->RuntimeSandWriteSeq;
         dst->RuntimeSand128Active    = src->RuntimeSand128Active;
+        dst->LinearBoStaleFromUif    = src->LinearBoStaleFromUif;
         dst->Yuy2ScanoutDirty        = src->Yuy2ScanoutDirty;
         dst->IsHevcDpb               = src->IsHevcDpb;
         dst->HevcAllocSlot           = src->HevcAllocSlot;

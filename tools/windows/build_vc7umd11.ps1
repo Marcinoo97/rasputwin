@@ -409,30 +409,32 @@ float4 DetileSand8UVPS(VSOut i) : SV_Target {
 }
 
 float4 DetileSand30YPS(VSOut i) : SV_Target {
-    uint x    = (uint)i.pos.x;
-    uint y    = (uint)i.pos.y;
-    uint col  = x / 96u;
-    uint s    = x - col * 96u;
-    uint widx = s / 3u;
-    uint comp = s - widx * 3u;
-    uint addr = gLayout.x + ((col * gLayout.y + y) << 7u) + (widx << 2u);
+    uint x     = (uint)i.pos.x;
+    uint y     = (uint)i.pos.y;
+    uint q3    = (x * 43691u) >> 17u; /* exact floor(x / 3) for 0 <= x < 131070 */
+    uint col   = q3 >> 5u;
+    uint widx  = q3 & 31u;
+    uint comp  = x - q3 * 3u;
+    uint addr  = gLayout.x + ((col * gLayout.y + y) << 7u) + (widx << 2u);
     uint val10 = (gSrcBuf.Load(addr) >> (comp * 10u)) & 0x3FFu;
     return float4((float)(val10 << 6u) * (1.0 / 65535.0), 0.0, 0.0, 1.0);
 }
 
 float4 DetileSand30UVPS(VSOut i) : SV_Target {
-    uint cx = (uint)i.pos.x;
-    uint cy = (uint)i.pos.y;
-    uint col = cx / 48u;
-    uint su  = (cx - col * 48u) << 1u;
-    uint sv  = su + 1u;
-    uint wu  = su / 3u;
-    uint cu  = su - wu * 3u;
-    uint wv  = sv / 3u;
-    uint cv  = sv - wv * 3u;
+    uint cx      = (uint)i.pos.x;
+    uint cy      = (uint)i.pos.y;
+    uint s0      = cx << 1u;
+    uint q3      = (s0 * 43691u) >> 17u; /* exact floor(2*cx / 3) for 0 <= cx < 65535 */
+    uint col     = q3 >> 5u;
+    uint wu      = q3 & 31u;
+    uint cu      = s0 - q3 * 3u;
+    uint wv      = wu + (cu >> 1u);
+    uint cv      = (cu == 2u) ? 0u : (cu + 1u);
     uint rowBase = gLayout.z + ((col * gLayout.w + cy) << 7u);
-    uint u10 = (gSrcBuf.Load(rowBase + (wu << 2u)) >> (cu * 10u)) & 0x3FFu;
-    uint v10 = (gSrcBuf.Load(rowBase + (wv << 2u)) >> (cv * 10u)) & 0x3FFu;
+    uint w0      = gSrcBuf.Load(rowBase + (wu << 2u));
+    uint w1      = (cu == 2u) ? gSrcBuf.Load(rowBase + (wv << 2u)) : w0;
+    uint u10     = (w0 >> (cu * 10u)) & 0x3FFu;
+    uint v10     = (w1 >> (cv * 10u)) & 0x3FFu;
     return float4((float)(u10 << 6u) * (1.0 / 65535.0), (float)(v10 << 6u) * (1.0 / 65535.0), 0.0, 1.0);
 }
 "@

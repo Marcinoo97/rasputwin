@@ -485,7 +485,9 @@ static void ComputeLinearSubInfoLocal(
             rows = by;
         } else {
             UINT32 rawRow = mw * bpp;
-            if (Res->IsPrimary && m == 0u) {
+            if (m == 0u && Res->RowPitch >= rawRow) {
+                rowPitch = Res->RowPitch;
+            } else if (Res->IsPrimary && m == 0u && (rawRow & 63u) == 0u) {
                 rowPitch = rawRow;
             } else {
                 rowPitch = AlignUp32(rawRow, 64u);
@@ -719,7 +721,11 @@ static const VC7_PROG_CACHE_ENTRY *GetBuiltinClearProgram(VC7_UMD_DEVICE *Dev, V
     VC7_FS_COMPILE_KEY key;
     memset(&key, 0, sizeof(key));
     key.CbufMask       = 1u;
-    key.F32ColorRbMask = IsFloat32PixelFormat(RtFmt) ? 1u : 0u;
+    key.F32ColorRbMask = (IsFloat32PixelFormat(RtFmt) ||
+                          IsPureIntPixelFormat(RtFmt) ||
+                          IsNorm16PixelFormat(RtFmt)) ? 1u : 0u;
+    key.Norm16Mask     = IsNorm16PixelFormat(RtFmt) ? 1u : 0u;
+    key.SnormMask      = IsSnormPixelFormat(RtFmt) ? 1u : 0u;
     key.AlphaOnlyMask  = (RtFmt == VC7_FMT_A8_UNORM) ? 1u : 0u;
     key.SamplerIs32b   = 0xFFFFFFFFu;
     char errBuf[256] = { 0 };
@@ -737,7 +743,11 @@ static const VC7_PROG_CACHE_ENTRY *GetBuiltinBlitProgram(VC7_UMD_DEVICE *Dev, VC
     VC7_FS_COMPILE_KEY key;
     memset(&key, 0, sizeof(key));
     key.CbufMask       = 1u;
-    key.F32ColorRbMask = IsFloat32PixelFormat(RtFmt) ? 1u : 0u;
+    key.F32ColorRbMask = (IsFloat32PixelFormat(RtFmt) ||
+                          IsPureIntPixelFormat(RtFmt) ||
+                          IsNorm16PixelFormat(RtFmt)) ? 1u : 0u;
+    key.Norm16Mask     = IsNorm16PixelFormat(RtFmt) ? 1u : 0u;
+    key.SnormMask      = IsSnormPixelFormat(RtFmt) ? 1u : 0u;
     key.AlphaOnlyMask  = (RtFmt == VC7_FMT_A8_UNORM) ? 1u : 0u;
     key.SamplerIs32b   = 0xFFFFFFFFu;
     char errBuf[256] = { 0 };
@@ -899,6 +909,10 @@ static BOOL EnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE 
 {
     if (!Dev || !Res || !Res->IsLinear) {
         return FALSE;
+    }
+    if (Res->LinearBoStaleFromUif && Res->ShadowUifValid) {
+        Res->ShadowUifDirty = FALSE;
+        return TRUE;
     }
 
     Vc7UmdMaterializePendingClear(Dev, Res);
@@ -1535,13 +1549,17 @@ static BOOL EnsureActivePassForCurrentTargets(VC7_UMD_DEVICE *Dev)
             if (r->PendingColorClear &&
                 r->PendingClearColorMip == rtMip[i] &&
                 r->PendingClearColorLayer == rtLayer[i]) {
-                r->PendingColorClear = FALSE;
+                r->PendingColorClear      = FALSE;
+                r->LinearBoStaleFromUif   = FALSE;
                 if (!r->PendingDepthClear && !r->PendingStencilClear) {
                     UntrackPendingClear(Dev, r);
                 }
                 rts[i].LoadExisting = false;
                 PackClearColorForRt(&rts[i], rtFmt[i], r->PendingClearColor);
             } else {
+                if (r->LinearBoStaleFromUif) {
+                    (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, r);
+                }
                 rts[i].LoadExisting = true;
             }
         } else {
@@ -3766,6 +3784,9 @@ extern "C" VOID APIENTRY Vc7ClearRenderTargetView(
      * so back-to-back ClearRenderTargetView(rtvY) + ClearRenderTargetView(rtvUV) never collide. */
     if (Vc7UmdIsPlanarYuvFormat(res->DxgiFormat) && dev->RingInitialized) {
         Vc7UmdMaterializePendingClear(dev, res);
+        if (res->LinearBoStaleFromUif) {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(dev, res);
+        }
         (void)Vc7UmdEndPass(dev);
         if (EnsureQtsCapacity(dev, EstimateQtsBytes(rtv->Width, rtv->Height, 1u, 1u))) {
             VC7_RING_SLOT *slot = &dev->Ring[dev->CurRingSlot];
@@ -4400,11 +4421,21 @@ static BOOL CopyPlanarYuvRegion(
     if (Src->RuntimeSand128Active) {
         (void)Vc7UmdMaterializeDeferredSandLinear(Dev, Src);
     }
+    if (Src->LinearBoStaleFromUif) {
+        (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, Src);
+    }
     if (Dst->RuntimeSand128Active) {
         if (pSrcBox != NULL || DstX != 0u || DstY != 0u) {
             (void)Vc7UmdMaterializeDeferredSandLinear(Dev, Dst);
         } else {
             Vc7UmdClearSandRuntimeTag(Dev, Dst);
+        }
+    }
+    if (Dst->LinearBoStaleFromUif) {
+        if (pSrcBox != NULL || DstX != 0u || DstY != 0u) {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, Dst);
+        } else {
+            Dst->LinearBoStaleFromUif = FALSE;
         }
     }
 
@@ -4537,6 +4568,141 @@ static BOOL CopyPlanarYuvRegion(
 extern "C" BOOL Vc7UmdEnsureLinearResourceShadowUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
 {
     return EnsureLinearResourceShadowUif(Dev, Res);
+}
+
+extern "C" HRESULT Vc7UmdSyncStaleLinearYuvFromUif(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res)
+{
+    if (!Dev || !Res || !Res->LinearBoStaleFromUif) {
+        return S_OK;
+    }
+    Res->LinearBoStaleFromUif = FALSE;
+    if (!Res->ShadowUifValid || !Vc7UmdIsPlanarYuvFormat(Res->DxgiFormat) || !Dev->RingInitialized) {
+        return S_OK;
+    }
+
+    (void)Vc7UmdEndPass(Dev);
+    BOOL isP010 = (Res->DxgiFormat == DXGI_FORMAT_P010);
+
+    for (UINT32 p = 0u; p < 2u; ++p) {
+        UINT32 pw = (p == 0u) ? Res->Width  : ((Res->Width  + 1u) / 2u);
+        UINT32 ph = (p == 0u) ? Res->Height : ((Res->Height + 1u) / 2u);
+        VC7_PIXEL_FORMAT fmt = (p == 0u)
+            ? (isP010 ? VC7_FMT_R16_UNORM   : VC7_FMT_R8_UNORM)
+            : (isP010 ? VC7_FMT_R16G16_UNORM : VC7_FMT_R8G8_UNORM);
+        const VC7_IMAGE_LAYOUT *srcLay = (p == 0u) ? &Res->ShadowUifLayout : &Res->ShadowPlane1UifLayout;
+        UINT32 srcVa = (UINT32)(Res->ShadowUifBo.GpuVa + ((p == 0u) ? 0u : Res->ShadowPlane1OffsetBytes));
+        UINT32 dstVa = (UINT32)(Res->Bo.GpuVa + ((p == 0u) ? 0u : Res->Plane1OffsetBytes));
+        UINT32 dstRp = (p == 0u) ? Res->RowPitch : Res->Plane1PitchBytes;
+
+        const VC7_PROG_CACHE_ENTRY *prog = GetBuiltinBlitProgram(Dev, fmt);
+        if (!prog || !prog->Uploaded) {
+            return E_FAIL;
+        }
+        if (!EnsureQtsCapacity(Dev, EstimateQtsBytes(pw, ph, 1u, 1u))) {
+            return E_OUTOFMEMORY;
+        }
+        VC7_RING_SLOT *slot = &Dev->Ring[Dev->CurRingSlot];
+        if (slot->PacketCount + 4u > VC7_CMD_MAX_PACKETS) {
+            HRESULT hrF = Vc7UmdFlushCommandStream(Dev, FALSE);
+            if (FAILED(hrF)) return hrF;
+            slot = &Dev->Ring[Dev->CurRingSlot];
+        }
+        if (slot->Arena.Capacity - slot->Arena.Offset < 128u * 1024u) {
+            HRESULT hrG = Vc7UmdFlushAndGrowArena(Dev, 128u * 1024u);
+            if (FAILED(hrG)) return hrG;
+            slot = &Dev->Ring[Dev->CurRingSlot];
+        }
+
+        VC7_IMAGE_LAYOUT viewLay = *srcLay;
+        viewLay.Format    = fmt;
+        viewLay.ArraySize = 1u;
+        viewLay.IsCube    = false;
+        UINT32 texStateVa = 0u, vbVa = 0u, cbVa = 0u;
+        UINT8 *texStateCpu = Vc7V3dArenaAlloc(&slot->Arena, 32u, 32u, &texStateVa);
+        VC7_BLIT_VERTEX *verts = (VC7_BLIT_VERTEX *)Vc7V3dArenaAlloc(&slot->Arena, 4u * sizeof(VC7_BLIT_VERTEX), 64u, &vbVa);
+        FLOAT *cb = (FLOAT *)Vc7V3dArenaAlloc(&slot->Arena, 16u, 64u, &cbVa);
+        if (!texStateCpu || !verts || !cb ||
+            !Vc7V3dPackTextureState71(&viewLay, srcVa, 0u, 1u, texStateCpu)) {
+            return E_OUTOFMEMORY;
+        }
+        memset(cb, 0, 16u);
+        verts[0] = { -1.0f,  1.0f, 0.0f, 0.0f, 0.0f };
+        verts[1] = {  1.0f,  1.0f, 0.0f, 1.0f, 0.0f };
+        verts[2] = { -1.0f, -1.0f, 0.0f, 0.0f, 1.0f };
+        verts[3] = {  1.0f, -1.0f, 0.0f, 1.0f, 1.0f };
+
+        VC7_RT_DESC rt;
+        memset(&rt, 0, sizeof(rt));
+        rt.GpuVa        = dstVa;
+        rt.Width        = pw;
+        rt.Height       = ph;
+        rt.Format       = fmt;
+        rt.SampleCount  = 1u;
+        rt.Tiling       = VC7_TILING_RASTER;
+        rt.StrideBytes  = dstRp;
+        rt.LoadExisting = false;
+        rt.StoreResult  = true;
+
+        VC7_PASS_BUILDER pass;
+        if (!Vc7V3dPassBeginEx(&pass, &slot->Arena, &rt, NULL, 16384u)) {
+            return E_FAIL;
+        }
+
+        VC7_DRAW_CALL draw;
+        memset(&draw, 0, sizeof(draw));
+        draw.Program                       = &prog->Graphics;
+        draw.CoordCodeGpuVa                = prog->CoordCodeGpuVa;
+        draw.VsCodeGpuVa                   = prog->VsCodeGpuVa;
+        draw.FsCodeGpuVa                   = prog->FsCodeGpuVa;
+        draw.Viewport                      = { 0.0f, 0.0f, (FLOAT)pw, (FLOAT)ph, 0.0f, 1.0f, true };
+        draw.Scissor                       = { 0u, 0u, pw, ph };
+        draw.Raster.CullMode               = VC7_CULL_NONE;
+        draw.Raster.DepthClipEnable        = true;
+        draw.Blend.Enabled                 = false;
+        draw.Blend.WriteMask               = 0xFu;
+        draw.AttrCount                     = 2u;
+        draw.Attrs[0]                      = { 0u, vbVa, 4u * sizeof(VC7_BLIT_VERTEX), 0u,  sizeof(VC7_BLIT_VERTEX), 0u, VC7_VFMT_R32G32B32_FLOAT };
+        draw.Attrs[1]                      = { 1u, vbVa, 4u * sizeof(VC7_BLIT_VERTEX), 12u, sizeof(VC7_BLIT_VERTEX), 0u, VC7_VFMT_R32G32_FLOAT };
+        draw.FsBindings.UboGpuVa[0]        = cbVa;
+        draw.FsBindings.UboSize[0]         = 16u;
+        draw.FsBindings.Textures[0].StateGpuVa = texStateVa;
+        draw.FsBindings.Textures[0].Width      = pw;
+        draw.FsBindings.Textures[0].Height     = ph;
+        draw.FsBindings.Textures[0].Depth      = 1u;
+        draw.FsBindings.Textures[0].MipLevels  = 1u;
+        draw.FsBindings.Samplers[0].StateGpuVa = (UINT32)(Dev->DummyBo.GpuVa + VC7_DUMMY_SAMP_POINT_OFF);
+        draw.Topology                      = VC7_PRIM_TRIANGLE_STRIP;
+        draw.IndexOrVertexCount            = 4u;
+        draw.InstanceCount                 = 1u;
+
+        if (!Vc7V3dPassEmitDraw(&pass, &draw)) {
+            return E_FAIL;
+        }
+        UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
+        if (!EnsureQtsCapacity(Dev, reqQts)) {
+            return E_OUTOFMEMORY;
+        }
+        VC7_CMD_PACKET pkt;
+        if (!Vc7V3dPassEndEx(
+                &pass,
+                (UINT32)Dev->QmaBo.GpuVa, (UINT32)Dev->QmaBo.SizeBytes,
+                (UINT32)Dev->QtsBo.GpuVa, (UINT32)Dev->QtsBo.SizeBytes,
+                (Res->Bo.Tier == Vc7TierCachedReadback),
+                &pkt)) {
+            return E_FAIL;
+        }
+        pkt.u.Cl.TargetBytes = (UINT64)dstRp * (UINT64)ph;
+        HRESULT hr = Vc7UmdAppendPacket(Dev, &pkt);
+        if (FAILED(hr)) {
+            return hr;
+        }
+    }
+
+    if (Res->Bo.Tier == Vc7TierCachedReadback) {
+        Res->GpuWroteNeedsCacheInval = TRUE;
+    }
+    Res->LastWriteFence = Dev->NextFenceValue + 1ull;
+    return S_OK;
 }
 
 extern "C" UINT32 Vc7UmdEstimateQtsBytes(UINT32 Width, UINT32 Height, UINT32 RtCount, UINT32 SampleCount)
@@ -4947,6 +5113,16 @@ extern "C" VOID APIENTRY Vc7ResourceUpdateSubresourceUP11_1(
 
     if (res->RuntimeSand128Active) {
         Vc7UmdClearSandRuntimeTag(dev, res);
+    }
+    if (res->LinearBoStaleFromUif) {
+        if (pDstBox != NULL) {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(dev, res);
+            if (res->LastWriteFence > 0ull) {
+                (void)Vc7UmdWaitFenceValue(dev, res->LastWriteFence);
+            }
+        } else {
+            res->LinearBoStaleFromUif = FALSE;
+        }
     }
     if (res->DxgiFormat == DXGI_FORMAT_YUY2 && res->Plane1OffsetBytes > 0u) {
         res->Yuy2ScanoutDirty = TRUE;

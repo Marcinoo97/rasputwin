@@ -744,6 +744,9 @@ static HRESULT ExecuteVpPlanePass(
         if (srcRes->IsOpened && srcRes->SandSwapMetaPage4K != 0u) {
             (void)Vc7UmdSyncSharedSandRuntimeTag(Dev, srcRes);
         }
+        if (srcRes->LinearBoStaleFromUif) {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, srcRes);
+        }
         const VC7_VP_STREAM_STATE *ssPre = &Vp->Streams[si];
         BOOL preSand128 = (srcRes->TilingMode == VC7_TILING_SAND128 ||
                            srcRes->RuntimeSand128Active ||
@@ -827,6 +830,13 @@ static HRESULT ExecuteVpPlanePass(
         }
     }
     BOOL fullTargetCover = (trX0 == 0u && trY0 == 0u && trX1 == rtW && trY1 == rtH);
+    if (DstRes->LinearBoStaleFromUif) {
+        if (!fullTargetCover) {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(Dev, DstRes);
+        } else {
+            DstRes->LinearBoStaleFromUif = FALSE;
+        }
+    }
 
     /* Configure destination RT */
     VC7_RT_DESC rt;
@@ -2575,15 +2585,19 @@ extern "C" HRESULT Vc7UmdDetileSandToLinear(
     BOOL isP010 = (DstRes->DxgiFormat == DXGI_FORMAT_P010);
     UINT64 sliceBase = (UINT64)DstSlice * (UINT64)DstRes->DepthPitch;
 
-    /* Fast Path: SRV-only DEFAULT single-slice YUV destination (e.g. mpv hwdec_d3d11va subtexture):
-     * Lazily allocate ShadowUifBo on Frame 0 and detile SAND128 -> UIF ONCE directly on GPU,
-     * eliminating both the unused 12.4..24.9 MB linear render pass and the Frame-0 tmpCached BO! */
+    /* Fast Path: Private single-slice DEFAULT YUV destination with SHADER_RESOURCE (including
+     * VLC's D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET intermediate quad texture and
+     * mpv's hwdec_d3d11va subtexture):
+     * Detile SAND128 -> ShadowUifBo ONCE directly on GPU (2 passes instead of 4, saving ~3.0 GB/s
+     * at 4Kp60 10-bit!) and mark LinearBoStaleFromUif=TRUE so linear Bo is only materialized if
+     * a caller ever binds DstRes as an RTV/VPOV or maps/copies it linearly. */
     const UINT kCrossProcShareMask =
         D3D10_DDI_RESOURCE_MISC_SHARED | 0x100u | 0x800u | 0x1000u | 0x2000u;
     if ((DstRes->BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0u &&
-        (DstRes->BindFlags & (D3D10_DDI_BIND_RENDER_TARGET | D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_DECODER)) == 0u &&
+        (DstRes->BindFlags & (D3D11_DDI_BIND_UNORDERED_ACCESS | D3D11_DDI_BIND_DECODER)) == 0u &&
         DstRes->Usage == D3D10_DDI_USAGE_DEFAULT &&
         (DstRes->MiscFlags & kCrossProcShareMask) == 0u && !DstRes->IsOpened &&
+        DstRes->SandSwapMetaPage4K == 0u &&
         (DstRes->AllocPriv.Flags & VC7_ALLOC_FLAG_PRIMARY) == 0u &&
         DstSlice == 0u && DstRes->ArraySize == 1u) {
         if (!DstRes->ShadowUifValid) {
@@ -2635,6 +2649,7 @@ extern "C" HRESULT Vc7UmdDetileSandToLinear(
             if (SUCCEEDED(hrUif)) {
                 UINT64 pf = Dev->NextFenceValue + 1ull;
                 DstRes->LastWriteFence        = pf;
+                DstRes->LinearBoStaleFromUif  = TRUE;
                 DstRes->ShadowUifDirty        = FALSE;
                 DstRes->ShadowUifRefreshedSeq = pf;
                 Dev->DirtyFlags              |= VC7_DIRTY_SRV;

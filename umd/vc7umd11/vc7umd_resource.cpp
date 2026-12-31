@@ -135,7 +135,9 @@ static void ComputeLinearSubresourceInfo(
             rows = by;
         } else {
             UINT32 rawRow = mw * bpp;
-            if (Res->IsPrimary && m == 0u && (rawRow & 63u) == 0u) {
+            if (m == 0u && Res->RowPitch >= rawRow) {
+                rowPitch = Res->RowPitch;
+            } else if (Res->IsPrimary && m == 0u && (rawRow & 63u) == 0u) {
                 /* Primary scanout matches StandardAllocation Width * Cpp */
                 rowPitch = rawRow;
             } else {
@@ -539,11 +541,10 @@ static void CreateResourceCommon(
                          (BindFlags & D3D10_DDI_BIND_RENDER_TARGET) == 0u) &&
                         Dev->Adapter != NULL &&
                         (Dev->Adapter->Info.FeatureFlags & VC7_FEAT_HEVC_NODE1) != 0u);
-    BOOL isSrvOnlyPrivateYuv = (isPlanarYuv &&
-                                !res->IsShared &&
-                                !isOptFlipPrimary &&
-                                (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) != 0u &&
-                                (BindFlags & D3D10_DDI_BIND_RENDER_TARGET) == 0u);
+    BOOL isPrivateNonMpoYuv = (isPlanarYuv &&
+                               !res->IsShared &&
+                               !isOptFlipPrimary &&
+                               res->ArraySize == 1u);
     BOOL isExactModePrimary = (pPrimaryDesc != NULL &&
                                pPrimaryDesc->ModeDesc.Width > 0u &&
                                pPrimaryDesc->ModeDesc.Height > 0u &&
@@ -569,7 +570,7 @@ static void CreateResourceCommon(
                            (res->IsShared || isOptFlipPrimary || (BindFlags & D3D10_DDI_BIND_SHADER_RESOURCE) == 0u ||
                             (MiscFlags & 0x20000u /* DISPLAYABLE_SURFACE */) != 0u));
     BOOL wantMpoOverlay = (!isBuffer &&
-                           ((isPlanarYuv && !isSrvOnlyPrivateYuv) || wantRgb10Mpo || wantYuy2Mpo) &&
+                           ((isPlanarYuv && !isPrivateNonMpoYuv) || wantRgb10Mpo || wantYuy2Mpo) &&
                            Dimension == D3D10DDIRESOURCE_TEXTURE2D &&
                            !res->IsCube &&
                            !wantHevcDpb &&
@@ -809,7 +810,7 @@ static void CreateResourceCommon(
                 tier = Vc7TierCachedReadback;
                 allocFlags |= VC7_ALLOC_FLAG_CPU_READBACK;
             }
-        } else if (res->ArraySize <= 2u && !isSrvOnlyPrivateYuv &&
+        } else if (res->ArraySize <= 2u && !isPrivateNonMpoYuv &&
                    res->Width <= 4096u && res->Height <= 4096u) {
             allocFlags |= VC7_ALLOC_FLAG_VIDEO_MPO | VC7_ALLOC_FLAG_CONTIGUOUS_40BIT;
         }
@@ -3302,6 +3303,13 @@ extern "C" VOID APIENTRY Vc7ResourceMap(
             Vc7UmdClearSandRuntimeTag(dev, res);
         } else {
             (void)Vc7UmdMaterializeDeferredSandLinear(dev, res);
+        }
+    }
+    if (res->LinearBoStaleFromUif) {
+        if (MapType == D3D10_DDI_MAP_WRITE_DISCARD) {
+            res->LinearBoStaleFromUif = FALSE;
+        } else {
+            (void)Vc7UmdSyncStaleLinearYuvFromUif(dev, res);
         }
     }
     Vc7UmdEndPassIfReferencing(dev, res);
