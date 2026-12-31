@@ -852,6 +852,15 @@ bool Vc7V3dPassBegin(
     const VC7_RT_DESC *Rt,
     const VC7_DS_DESC *Ds
 );
+uint32_t Vc7V3dEstimateMaxQtsBytes(
+    uint32_t Width,
+    uint32_t Height,
+    uint32_t RtCount,
+    uint32_t SampleCount
+);
+uint32_t Vc7V3dPassRequiredQtsBytes(
+    const VC7_PASS_BUILDER *Pass
+);
 bool Vc7V3dPassEmitDraw(
     VC7_PASS_BUILDER *Pass,
     const VC7_DRAW_CALL *Draw

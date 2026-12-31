@@ -585,6 +585,11 @@ static HRESULT __stdcall Vc7DxgiSetResourcePriority(DXGI_DDI_ARG_SETRESOURCEPRIO
             if (dev->RingInitialized && dev->Ring[dev->CurRingSlot].PacketCount > 0u) {
                 (void)Vc7UmdFlushCommandStream(dev, FALSE);
             }
+            UINT64 wf = (res->LastWriteFence > res->LastReadFence)
+                            ? res->LastWriteFence : res->LastReadFence;
+            if (wf > 0ull) {
+                (void)Vc7UmdWaitFenceValue(dev, wf);
+            }
             if (res->Bo.Locked && res->MapRefCount == 0u && dev->KTCallbacks.pfnUnlock2Cb) {
                 D3DDDICB_UNLOCK2 ulk;
                 memset(&ulk, 0, sizeof(ulk));
@@ -684,6 +689,22 @@ static HRESULT OfferResourcesCommon(
 
     if (touchedAny && Dev->RingInitialized && Dev->Ring[Dev->CurRingSlot].PacketCount > 0u) {
         (void)Vc7UmdFlushCommandStream(Dev, FALSE);
+    }
+    UINT64 maxOfferFence = 0ull;
+    for (UINT i = 0u; i < Resources; ++i) {
+        VC7_UMD_RESOURCE *res = ResourceFromDxgi(pResources[i]);
+        if (!res || !res->Bo.hAllocation || IsPinnedDesktopPrimary(res) || res->IsHevcDpb ||
+            res->MapRefCount > 0u || res->IsOffered) {
+            continue;
+        }
+        UINT64 rf = (res->LastWriteFence > res->LastReadFence)
+                        ? res->LastWriteFence : res->LastReadFence;
+        if (rf > maxOfferFence) {
+            maxOfferFence = rf;
+        }
+    }
+    if (maxOfferFence > 0ull) {
+        (void)Vc7UmdWaitFenceValue(Dev, maxOfferFence);
     }
 
     const BOOL canOffer2 = (UseOffer2 &&

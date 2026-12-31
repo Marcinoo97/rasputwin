@@ -342,6 +342,14 @@ static VOID DestroyResourceAllocation(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOURCE *Res
         Res->ShadowLinearMirrorBytes = 0;
     }
 
+    if (!Dev->DeviceLost) {
+        UINT64 wf = (Res->LastWriteFence > Res->LastReadFence)
+                        ? Res->LastWriteFence : Res->LastReadFence;
+        if (wf > 0ull) {
+            (void)Vc7UmdWaitFenceValue(Dev, wf);
+        }
+    }
+
     if (Res->ShadowUifValid) {
         Vc7UmdBoDestroy(Dev, &Res->ShadowUifBo);
         Res->ShadowUifValid = FALSE;

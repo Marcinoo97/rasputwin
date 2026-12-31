@@ -597,17 +597,7 @@ static void UntrackPendingClear(VC7_UMD_DEVICE *Dev, const VC7_UMD_RESOURCE *Res
 
 static UINT32 EstimateQtsBytes(UINT32 Width, UINT32 Height, UINT32 RtCount, UINT32 SampleCount)
 {
-    UINT32 tileW = 64u, tileH = 64u;
-    if (RtCount > 4u) {
-        tileW = 16u;
-        tileH = 16u;
-    } else if (SampleCount == 4u || RtCount > 1u) {
-        tileW = 32u;
-        tileH = 32u;
-    }
-    UINT32 tx = (Width  + tileW - 1u) / tileW;
-    UINT32 ty = (Height + tileH - 1u) / tileH;
-    UINT32 req = AlignUp32(tx * ty * 256u, 4096u);
+    UINT32 req = Vc7V3dEstimateMaxQtsBytes(Width, Height, RtCount, SampleCount);
     return (req > VC7_UMD_QTS_INIT_BYTES) ? req : VC7_UMD_QTS_INIT_BYTES;
 }
 
@@ -626,6 +616,14 @@ static BOOL EnsureQtsCapacity(VC7_UMD_DEVICE *Dev, UINT32 ReqBytes)
     UINT32 wantBytes = (ReqBytes > VC7_UMD_QTS_INIT_BYTES) ? ReqBytes : VC7_UMD_QTS_INIT_BYTES;
     if (Dev->QtsBo.hAllocation != 0 && Dev->QtsBo.SizeBytes >= (UINT64)wantBytes) {
         return TRUE;
+    }
+
+    /* Close any open pass BEFORE flushing/rotating command ring slots */
+    if (Dev->ActivePass.Active) {
+        (void)Vc7UmdEndPass(Dev);
+        if (Dev->QtsBo.hAllocation != 0 && Dev->QtsBo.SizeBytes >= (UINT64)wantBytes) {
+            return TRUE;
+        }
     }
 
     /* Grow QtsBo cleanly after retiring in-flight commands */
@@ -1593,7 +1591,7 @@ static HRESULT SyncLinearRgbFromShadowUif(
             return E_FAIL;
         }
         UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
-        if (!EnsureQtsCapacity(Dev, reqQts)) {
+        if (Dev->QtsBo.hAllocation == 0 || Dev->QtsBo.SizeBytes < (UINT64)reqQts) {
             return E_OUTOFMEMORY;
         }
         VC7_CMD_PACKET pkt;
@@ -3307,7 +3305,7 @@ extern "C" HRESULT Vc7UmdEndPass(VC7_UMD_DEVICE *Dev)
     Dev->ActivePass.Active = FALSE;
 
     UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&ap.Builder);
-    if (!EnsureQtsCapacity(Dev, reqQts)) {
+    if (Dev->QtsBo.hAllocation == 0 || Dev->QtsBo.SizeBytes < (UINT64)reqQts) {
         return E_OUTOFMEMORY;
     }
 
@@ -3446,7 +3444,7 @@ extern "C" VOID Vc7UmdMaterializePendingClear(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOU
             if (Vc7V3dPassBeginEx(&pass, &slot->Arena, &rt, NULL, 16384u)) {
                 UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
                 VC7_CMD_PACKET pkt;
-                if (EnsureQtsCapacity(Dev, reqQts) &&
+                if (Dev->QtsBo.hAllocation != 0 && Dev->QtsBo.SizeBytes >= (UINT64)reqQts &&
                     Vc7V3dPassEndEx(&pass, (UINT32)Dev->QmaBo.GpuVa, (UINT32)Dev->QmaBo.SizeBytes,
                                     (UINT32)Dev->QtsBo.GpuVa, reqQts,
                                     (Res->Bo.Tier == Vc7TierCachedReadback), &pkt)) {
@@ -3549,7 +3547,7 @@ extern "C" VOID Vc7UmdMaterializePendingClear(VC7_UMD_DEVICE *Dev, VC7_UMD_RESOU
                 }
                 UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
                 VC7_CMD_PACKET pkt;
-                if (EnsureQtsCapacity(Dev, reqQts) &&
+                if (Dev->QtsBo.hAllocation != 0 && Dev->QtsBo.SizeBytes >= (UINT64)reqQts &&
                     Vc7V3dPassEndEx(&pass, (UINT32)Dev->QmaBo.GpuVa, (UINT32)Dev->QmaBo.SizeBytes,
                                     (UINT32)Dev->QtsBo.GpuVa, reqQts, false, &pkt)) {
                     if (SUCCEEDED(Vc7UmdAppendPacket(Dev, &pkt))) {
@@ -3975,7 +3973,7 @@ extern "C" HRESULT Vc7UmdGpuBlitSubresource(
     }
 
     UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
-    if (!EnsureQtsCapacity(Dev, reqQts)) {
+    if (Dev->QtsBo.hAllocation == 0 || Dev->QtsBo.SizeBytes < (UINT64)reqQts) {
         return E_OUTOFMEMORY;
     }
 
@@ -4558,7 +4556,7 @@ extern "C" VOID APIENTRY Vc7ClearView(
 
         UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
         VC7_CMD_PACKET pkt;
-        if (EnsureQtsCapacity(dev, reqQts) &&
+        if (dev->QtsBo.hAllocation != 0 && dev->QtsBo.SizeBytes >= (UINT64)reqQts &&
             Vc7V3dPassEndEx(&pass, (UINT32)dev->QmaBo.GpuVa, (UINT32)dev->QmaBo.SizeBytes,
                             (UINT32)dev->QtsBo.GpuVa, reqQts,
                             (res->Bo.Tier == Vc7TierCachedReadback), &pkt)) {
@@ -4796,7 +4794,7 @@ static void ClearUavCommon(
         if (Vc7V3dPassBeginEx(&pass, &slot->Arena, &rt, NULL, 16384u)) {
             UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
             VC7_CMD_PACKET pkt;
-            if (EnsureQtsCapacity(Dev, reqQts) &&
+            if (Dev->QtsBo.hAllocation != 0 && Dev->QtsBo.SizeBytes >= (UINT64)reqQts &&
                 Vc7V3dPassEndEx(&pass, (UINT32)Dev->QmaBo.GpuVa, (UINT32)Dev->QmaBo.SizeBytes,
                                 (UINT32)Dev->QtsBo.GpuVa, reqQts,
                                 (res->Bo.Tier == Vc7TierCachedReadback), &pkt)) {
@@ -5237,7 +5235,7 @@ extern "C" HRESULT Vc7UmdSyncStaleLinearYuvFromUif(VC7_UMD_DEVICE *Dev, VC7_UMD_
             return E_FAIL;
         }
         UINT32 reqQts = Vc7V3dPassRequiredQtsBytes(&pass);
-        if (!EnsureQtsCapacity(Dev, reqQts)) {
+        if (Dev->QtsBo.hAllocation == 0 || Dev->QtsBo.SizeBytes < (UINT64)reqQts) {
             return E_OUTOFMEMORY;
         }
         VC7_CMD_PACKET pkt;

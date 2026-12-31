@@ -1576,6 +1576,39 @@ PackClearColorCanonical(const VC7_RT_DESC *Rt)
 }
 
 uint32_t
+Vc7V3dEstimateMaxQtsBytes(
+    uint32_t Width,
+    uint32_t Height,
+    uint32_t RtCount,
+    uint32_t SampleCount
+)
+{
+    struct v3d_device_info devInfo = { 0 };
+    uint32_t effRts = (RtCount == 0u) ? 1u : ((RtCount > VC7_MAX_RENDER_TARGETS) ? VC7_MAX_RENDER_TARGETS : RtCount);
+    uint32_t w = (Width  > 0u) ? Width  : 1u;
+    uint32_t h = (Height > 0u) ? Height : 1u;
+    uint32_t tileW = 32u, tileH = 32u;
+    uint32_t tilesX, tilesY;
+
+    devInfo.ver = 71;
+    /* Size QTS conservatively for V3D_INTERNAL_BPP_128 (16 B/px) so 64-bpp/128-bpp
+     * (FP16, RGB10A2, RGBA32F) passes never trigger mid-pass QtsBo growth after PassBegin! */
+    v3d_choose_tile_size(
+        &devInfo,
+        effRts,
+        (uint32_t)V3D_INTERNAL_BPP_128,
+        effRts * 16u,
+        (SampleCount == 4u),
+        false,
+        &tileW,
+        &tileH
+    );
+    tilesX = (w + tileW - 1u) / tileW;
+    tilesY = (h + tileH - 1u) / tileH;
+    return align(tilesX * tilesY * 256u, 4096u);
+}
+
+uint32_t
 Vc7V3dPassRequiredQtsBytes(const VC7_PASS_BUILDER *Pass)
 {
     if (!Pass || Pass->TilesX == 0u || Pass->TilesY == 0u) {

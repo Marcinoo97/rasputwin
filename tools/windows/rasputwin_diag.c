@@ -309,7 +309,7 @@ static int CheckVc7Gpu(void)
                 "L2T", "PTB", "PSE", "TLB", "CLE", "TFU", "MMU", "GMP"
             };
             static const char *const kStages[6] = {
-                "IDLE", "TFU", "CSD", "BCL", "RCL", "HANG"
+                "IDLE", "TFU", "BCL", "RCL", "CSD", "HANG"
             };
             ULONG vaBits = 30UL + ((escPkt.V3dMmuDebugInfo >> 4) & 0xFUL);
             ULONG vaShift = (vaBits > 32UL && vaBits <= 48UL) ? (vaBits - 32UL) : 0UL;
